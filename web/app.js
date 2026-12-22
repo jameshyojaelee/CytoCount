@@ -228,7 +228,7 @@ function init() {
   refreshHistoryCount();
   resizeCanvas();
   window.addEventListener("resize", resizeCanvas);
-  if ("serviceWorker" in navigator) {
+  if ("serviceWorker" in navigator && !window.__OSI_HOST__) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
 }
