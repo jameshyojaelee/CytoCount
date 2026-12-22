@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .models import (
+    CLIP_COVERAGE,
     ChamberType,
     CountSummary,
     DetectionParams,
@@ -32,9 +33,15 @@ class CountingEngine:
         - In FULL_GRID_3MM mode: returns 0..8 (row-major 3x3) if inside [origin, origin + 3000um), else None.
         - In CENTER_5X5_SUBSQUARES mode: returns 0..24 (row-major 5x5) if inside [origin, origin + 1000um), else None.
         - In FREE_FOV mode: returns 0 (all cells in FOV count toward calibrated area).
+        - On a partial grid: returns the row-major index of the sub-square, else None.
         """
         if calibration.grid_mode == GridMode.FREE_FOV:
             return 0
+        if calibration.is_partial_grid:
+            col = math.floor(round((x_px - calibration.sub_square_origin_x) / calibration.sub_square_step_x, 9))
+            row = math.floor(round((y_px - calibration.sub_square_origin_y) / calibration.sub_square_step_y, 9))
+            inside = 0 <= col < calibration.sub_grid_cols and 0 <= row < calibration.sub_grid_rows
+            return row * calibration.sub_grid_cols + col if inside else None
 
         ppm = max(calibration.px_per_micron, 1e-6)
         # Rounding to 1e-6 um keeps float noise from moving a cell across an exact border
@@ -53,6 +60,32 @@ class CountingEngine:
         col = min(n_squares - 1, int(u_um // square_um))
         row = min(n_squares - 1, int(v_um // square_um))
         return row * n_squares + col
+
+    @staticmethod
+    def _select_squares(requested: Optional[List[int]], calibration: GridCalibration, clipped: Set[int]) -> List[int]:
+        """Squares to count. Clipped squares are skipped unless the user picked them in a 3x3 or 5x5 grid."""
+        mode = calibration.grid_mode
+        if calibration.is_partial_grid:
+            n_cells = calibration.sub_grid_rows * calibration.sub_grid_cols
+            intact = [i for i in range(n_cells) if i not in clipped]
+            # A list equal to a mode's default was filled in automatically, not chosen
+            chosen = sorted(set(requested or []))
+            if any(chosen == m.default_selected_squares for m in GridMode):
+                return intact
+            return [i for i in chosen if 0 <= i < n_cells and i not in clipped] or intact
+        if mode.squares_per_side == 1:
+            return [0]
+
+        selected = mode.resolve_selected_squares(requested)
+        default = mode.default_selected_squares
+        if selected != default or not clipped.intersection(default):
+            return selected
+        n = mode.squares_per_side
+        corners = {0, n - 1, n * (n - 1), n * n - 1}
+        if len(corners - clipped) >= 2:
+            return [i for i in default if i not in clipped]
+        # Too few corners left: count every intact square, or keep the default if there is none
+        return [i for i in range(n * n) if i not in clipped] or default
 
     @staticmethod
     def robust_inliers(values: List[float], threshold: float = 2.5) -> List[bool]:
@@ -82,15 +115,20 @@ class CountingEngine:
         ``viability_available=None`` infers it from the cells' own color, for recounts without the image.
         """
         mode = calibration.grid_mode
-        n_grid = mode.squares_per_side
-        total_squares = n_grid * n_grid
+        partial = calibration.is_partial_grid
+        n_cols = calibration.sub_grid_cols if partial else mode.squares_per_side
+        total_squares = n_cols * (calibration.sub_grid_rows if partial else mode.squares_per_side)
+        square_area = calibration.sub_square_area_mm2 if partial else mode.square_area_mm2
+        coverages = calibration.square_coverages
+        if len(coverages) != total_squares:
+            coverages = [1.0] * total_squares
+        clipped = {i for i, c in enumerate(coverages) if c < CLIP_COVERAGE}
+        # An intact square counts in full, a clipped one only for its visible part (floored so slivers stay sane)
+        weight = [max(c, 0.05) if i in clipped else 1.0 for i, c in enumerate(coverages)]
         if viability_available is None:
             viability_available = not CountingEngine._cells_are_colorless(cells)
 
-        if n_grid > 1:
-            selected_set = set(mode.resolve_selected_squares(params.selected_squares))
-        else:
-            selected_set = {0}
+        selected_set = set(CountingEngine._select_squares(params.selected_squares, calibration, clipped))
 
         live_by_sq: Dict[int, int] = {i: 0 for i in range(total_squares)}
         dead_by_sq: Dict[int, int] = {i: 0 for i in range(total_squares)}
@@ -113,13 +151,14 @@ class CountingEngine:
 
         # Important bugfix over v1: include zero-count selected squares in the mean!
         selected_indices = sorted(selected_set)
-        selected_totals = [float(live_by_sq[i] + dead_by_sq[i]) for i in selected_indices]
-        inlier_mask = CountingEngine.robust_inliers(selected_totals, threshold=2.8)
+        selected_totals = [(live_by_sq[i] + dead_by_sq[i]) / weight[i] for i in selected_indices]
+        # Partial-grid squares hold too few cells for the MAD test, which would often fire by chance
+        inlier_mask = [True] * len(selected_indices) if partial else CountingEngine.robust_inliers(selected_totals, threshold=2.8)
         outlier_set = {idx for idx, ok in zip(selected_indices, inlier_mask) if not ok}
 
         per_square: List[SquareCount] = []
         for idx in range(total_squares):
-            row, col = divmod(idx, n_grid)
+            row, col = divmod(idx, n_cols)
             l_cnt = live_by_sq[idx]
             d_cnt = dead_by_sq[idx]
             per_square.append(
@@ -132,6 +171,8 @@ class CountingEngine:
                     total=l_cnt + d_cnt,
                     selected=idx in selected_set,
                     is_outlier=idx in outlier_set,
+                    is_clipped=idx in clipped,
+                    fov_coverage=coverages[idx],
                 )
             )
 
@@ -143,8 +184,9 @@ class CountingEngine:
         if calibration.grid_mode == GridMode.FREE_FOV:
             ppm = max(calibration.px_per_micron, 1e-6)
             area_mm2 = (image_size[0] / (ppm * 1000.0)) * (image_size[1] / (ppm * 1000.0))
-            equiv_large_squares = max(area_mm2, 1e-4)
-            mean_per_sq = included_total / equiv_large_squares
+            # Dark eyepiece corners hold no visible cells, so they must not add area
+            counted_area = max(area_mm2 * max(calibration.fov_area_fraction, 0.1), 1e-4)
+            mean_per_sq = included_total / counted_area
             mean_per_mm2 = mean_per_sq
             squares_counted = 1
         else:
@@ -152,11 +194,16 @@ class CountingEngine:
             # 5x5 mode only flags outliers: with 5 small squares, about 1 in 4 evenly mixed samples trips the
             # MAD test by chance, and dropping that square makes the estimate noisier.
             dropped = set() if mode == GridMode.CENTER_5X5_SUBSQUARES else outlier_set
-            inlier_counts = [live_by_sq[i] + dead_by_sq[i] for i in selected_indices if i not in dropped]
-            used_counts = inlier_counts if len(inlier_counts) >= 2 else [live_by_sq[i] + dead_by_sq[i] for i in selected_indices]
-            mean_per_sq = sum(used_counts) / max(len(used_counts), 1)
-            mean_per_mm2 = mean_per_sq / mode.square_area_mm2
-            squares_counted = len(used_counts)
+            used = [i for i in selected_indices if i not in dropped]
+            if len(used) < 2:
+                used = selected_indices
+            visible_squares = sum(weight[i] for i in used)
+            mean_per_sq = sum(live_by_sq[i] + dead_by_sq[i] for i in used) / visible_squares
+            mean_per_mm2 = mean_per_sq / square_area
+            squares_counted = len(used)
+            counted_area = visible_squares * square_area
+            if partial:
+                mean_per_sq = mean_per_mm2  # sub-squares are too small to judge density by; report per 1x1 mm
 
         # Concentration (cells/mL) = cells per mm^2 / (depth in mm / 1000 mm^3 per mL) * dilution_factor
         depth_mm = params.effective_depth_mm
@@ -202,6 +249,27 @@ class CountingEngine:
                 f"Grid is tilted {calibration.rotation_deg:.1f}°, so cells may be assigned to a neighboring 0.2 mm square. "
                 "Straighten the photo or mark the grid corners."
             )
+        if partial:
+            size_mm = [s / (calibration.px_per_micron * 1000.0) for s in (calibration.sub_square_step_x, calibration.sub_square_step_y)]
+            size = " x ".join(dict.fromkeys(f"{s:.2g}" for s in size_mm))
+            warnings.append(
+                f"Partial grid: counted {squares_counted} complete {size} mm sub-squares ({counted_area:.2f} mm²); clipped edges excluded."
+            )
+            if abs(calibration.rotation_deg) >= 1.0:
+                warnings.append(
+                    f"Grid is tilted {calibration.rotation_deg:.1f}°, so sub-squares do not line up exactly with the ruling. "
+                    "Straighten the photo to match them."
+                )
+        elif clipped.intersection(selected_indices):
+            warnings.append(
+                f"Clipped grid: square(s) {sorted(clipped.intersection(selected_indices))} are cut off by the image or eyepiece edge; "
+                f"only the visible area ({counted_area:.2f} mm² in total) was used. Retake the photo with whole squares in view."
+            )
+        elif clipped.intersection(mode.resolve_selected_squares(params.selected_squares)):
+            warnings.append(
+                f"Clipped grid: square(s) {sorted(clipped)} are cut off by the image or eyepiece edge and were excluded; "
+                f"counted {squares_counted} intact square(s) {used} ({counted_area:.2f} mm²)."
+            )
         if not viability_available:
             warnings.append("Viability unavailable: the image has no color, so Trypan Blue staining cannot be seen.")
 
@@ -227,6 +295,9 @@ class CountingEngine:
             warnings=warnings,
             chamber_depth_mm=depth_mm,
             viability_available=viability_available,
+            counted_area_mm2=round(counted_area, 6),
+            is_partial_grid=partial,
+            clipped_squares=len(clipped),
         )
 
     @staticmethod

@@ -23,6 +23,8 @@ export const CHAMBERS = {
   countess_3: { name: "Countess 3", depth: 0.1 },
 };
 
+const roundArea = (v) => Math.round(v * 1e6) / 1e6;
+
 export const chamberDepth = (type, customDepth) => (customDepth > 0 ? customDepth : CHAMBERS[type]?.depth ?? null);
 
 // ---------- Replicate pooling ----------
@@ -71,6 +73,8 @@ export function poolReplicateRecords(records) {
       custom_depth_mm: s.custom_depth_mm ?? paramsOf(r).custom_depth_mm ?? null,
       squares_counted: s.squares_counted || 1,
       mean_per_large_square: s.mean_per_large_square,
+      counted_area_mm2: s.counted_area_mm2 ?? null,
+      is_partial_grid: !!s.is_partial_grid,
       is_outlier: false,
     };
   });
@@ -123,6 +127,9 @@ export function poolReplicateRecords(records) {
     concentration_ci95_high: r1(mean + half),
     mean_per_large_square: r2(sum(reps.map((r) => r.mean_per_large_square || 0)) / n),
     squares_counted: sum(reps.map((r) => r.squares_counted)),
+    // Photos counted before areas were recorded leave the total unknown.
+    counted_area_mm2: reps.every((r) => r.counted_area_mm2 > 0) ? roundArea(sum(reps.map((r) => r.counted_area_mm2))) : null,
+    is_partial_grid: reps.some((r) => r.is_partial_grid),
     dilution_factor: same("dilution_factor"), chamber_type: same("chamber_type"),
     custom_depth_mm: same("custom_depth_mm"), grid_mode: same("grid_mode"),
     per_square: [],
@@ -257,14 +264,14 @@ export function buildSummaryCSV(analysis, { sampleName = "Sample", project = "",
   const c = analysis.calibration;
   const headers = [
     "timestamp_utc", "sample_name", "project", "operator", "chamber_type", "grid_mode",
-    "dilution_factor", "squares_counted", "included_live", "included_dead", "included_total",
+    "dilution_factor", "squares_counted", "counted_area_mm2", "is_partial_grid", "included_live", "included_dead", "included_total",
     "viability_percent", "mean_per_large_square", "concentration_cells_per_ml",
     "ci95_low_cells_per_ml", "ci95_high_cells_per_ml", "poisson_cv_percent",
     "px_per_micron", "focus_score", "glare_ratio", "qc_status",
   ];
   const row = [
     new Date().toISOString(), sampleName, project, operator, s.chamber_type, s.grid_mode,
-    s.dilution_factor, s.squares_counted, s.included_live, s.included_dead, s.included_total,
+    s.dilution_factor, s.squares_counted, s.counted_area_mm2 ?? "", !!s.is_partial_grid, s.included_live, s.included_dead, s.included_total,
     viabilityOf(s) ?? "", s.mean_per_large_square, s.concentration_per_ml.toExponential(4),
     s.concentration_ci95_low.toExponential(4), s.concentration_ci95_high.toExponential(4),
     s.poisson_cv_percent, c.px_per_micron, q.focus_score, q.glare_ratio, q.qc_status,
@@ -300,6 +307,8 @@ export function buildBulkHistoryCSV(records) {
       grid_mode: s.grid_mode,
       dilution_factor: s.dilution_factor,
       squares_counted: s.squares_counted,
+      counted_area_mm2: hasConc ? num(s.counted_area_mm2) : "",
+      is_partial_grid: !!s.is_partial_grid,
       live: noStain ? "" : s.included_live,
       dead: noStain ? "" : s.included_dead,
       total: f ? f.total : s.included_total,
@@ -350,18 +359,46 @@ export function buildDetectionsCSV(analysis) {
   return lines.join("\n") + "\n";
 }
 
-/** Mark the counted small squares of the 5×5 center grid. */
-export function drawSelectedSquares(ctx, cal, summary, { lineWidth = 1.2, stroke = "#0071e3", fill = "rgba(0, 113, 227, 0.07)" } = {}) {
-  const w = cal.grid_width_px / 5, h = cal.grid_height_px / 5;
-  ctx.lineWidth = lineWidth;
-  ctx.strokeStyle = stroke;
-  ctx.fillStyle = fill;
-  for (const sq of summary.per_square || []) {
-    if (!sq.selected) continue;
-    const x = cal.origin_x + (sq.index % 5) * w, y = cal.origin_y + Math.floor(sq.index / 5) * h;
-    ctx.fillRect(x, y, w, h);
-    ctx.strokeRect(x, y, w, h);
+/** Every counting square with its rectangle in image px, cut to the photo. */
+function squareRects({ calibration: cal, summary, image_width: imgW, image_height: imgH }) {
+  const side = { full_grid_3mm: 3, center_5x5_1mm: 5 }[cal.grid_mode] || 1;
+  const cols = cal.is_partial_grid ? cal.sub_grid_cols : side;
+  const [ox, oy, w, h] = cal.is_partial_grid
+    ? [cal.sub_square_origin_x, cal.sub_square_origin_y, cal.sub_square_step_x, cal.sub_square_step_y]
+    : [cal.origin_x, cal.origin_y, cal.grid_width_px / side, cal.grid_height_px / side];
+  const clamp = (v, max) => Math.max(0, Math.min(max, v));
+  return (summary.per_square || []).map((sq) => {
+    const x = ox + (sq.index % cols) * w, y = oy + Math.floor(sq.index / cols) * h;
+    const x0 = clamp(x, imgW), y0 = clamp(y, imgH);
+    return { sq, x: x0, y: y0, w: clamp(x + w, imgW) - x0, h: clamp(y + h, imgH) - y0 };
+  }).filter((r) => r.w > 0 && r.h > 0);
+}
+
+/** Tint the counted squares and dim the uncounted ones cut off by the frame or eyepiece. */
+export function drawSquares(ctx, analysis, { lineWidth = 1.2, stroke = "#0071e3" } = {}) {
+  const cal = analysis.calibration;
+  const partial = !!cal.is_partial_grid;
+  const rects = squareRects(analysis);
+  ctx.save();
+  ctx.setLineDash([]);
+  if (partial) {
+    ctx.lineWidth = lineWidth * 0.7;
+    ctx.strokeStyle = "rgba(110, 110, 115, 0.45)";
+    for (const r of rects) ctx.strokeRect(r.x, r.y, r.w, r.h);
   }
+  ctx.fillStyle = "rgba(16, 16, 18, 0.3)";
+  for (const r of rects) if (r.sq.is_clipped && !r.sq.selected) ctx.fillRect(r.x, r.y, r.w, r.h);
+  if (partial || cal.grid_mode === "center_5x5_1mm") {
+    ctx.lineWidth = lineWidth;
+    ctx.strokeStyle = stroke;
+    ctx.fillStyle = "rgba(10, 132, 255, 0.08)";
+    for (const r of rects) {
+      if (!r.sq.selected) continue;
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+    }
+  }
+  ctx.restore();
 }
 
 export function renderAnnotatedCanvas(baseImage, analysis) {
@@ -373,7 +410,10 @@ export function renderAnnotatedCanvas(baseImage, analysis) {
 
   const cal = analysis.calibration;
   const lw = Math.max(1.8, canvas.width / 460);
-  if (cal.grid_mode !== "free_fov" && cal.grid_width_px > 10) {
+  if (cal.is_partial_grid) {
+    drawSquares(ctx, analysis, { lineWidth: lw * 0.7 });
+  } else if (cal.grid_mode !== "free_fov" && cal.grid_width_px > 10) {
+    drawSquares(ctx, analysis, { lineWidth: lw * 0.7 });
     const ox = cal.origin_x, oy = cal.origin_y, gw = cal.grid_width_px, gh = cal.grid_height_px;
     ctx.lineWidth = lw;
     ctx.strokeStyle = "#248a3d";
@@ -387,7 +427,6 @@ export function renderAnnotatedCanvas(baseImage, analysis) {
     ctx.moveTo(ox + gw, oy); ctx.lineTo(ox + gw, oy + gh); ctx.lineTo(ox, oy + gh);
     ctx.stroke();
     ctx.setLineDash([]);
-    if (cal.grid_mode === "center_5x5_1mm") drawSelectedSquares(ctx, cal, analysis.summary, { lineWidth: lw * 0.7 });
   }
 
   if (analysis.summary.fluorescence) {
@@ -450,8 +489,12 @@ export async function buildPDFBlob(baseImage, analysis, { sampleName = "Sample",
     lines.push("/F2 12 Tf 0 -22 Td (" + esc(viabilityOf(s) === null
       ? `Viability: N/A (grayscale image)   (Total: ${s.included_total})`
       : `Viability: ${s.viability_percent.toFixed(1)}%   (Live: ${s.included_live}   |   Dead: ${s.included_dead}   |   Total: ${s.included_total})`) + ") Tj");
-    lines.push("/F1 10 Tf 0 -16 Td (" + esc(`Mean per ${s.grid_mode === "center_5x5_1mm" ? "0.2x0.2" : "1x1"} mm square: ${s.mean_per_large_square.toFixed(1)}   |   Dilution: ${s.dilution_factor}x   |   Chamber: ${s.chamber_type}${analysis.params?.custom_depth_mm > 0 ? ` (${analysis.params.custom_depth_mm} mm)` : ""}`) + ") Tj");
+    lines.push("/F1 10 Tf 0 -16 Td (" + esc(`Mean per ${s.is_partial_grid ? "mm2" : s.grid_mode === "center_5x5_1mm" ? "0.2x0.2 mm square" : "1x1 mm square"}: ${s.mean_per_large_square.toFixed(1)}   |   Dilution: ${s.dilution_factor}x   |   Chamber: ${s.chamber_type}${analysis.params?.custom_depth_mm > 0 ? ` (${analysis.params.custom_depth_mm} mm)` : ""}`) + ") Tj");
     lines.push("/F1 9.5 Tf 0 -16 Td (" + esc(`Calibration: ${cal.px_per_micron.toFixed(4)} px/um   |   Focus: ${q.focus_score.toFixed(0)}   |   Glare: ${(q.glare_ratio * 100).toFixed(1)}%   |   Uniformity: ${Math.round(q.illumination_uniformity * 100)}%`) + ") Tj");
+    if (s.counted_area_mm2 > 0) {
+      dividerY -= 16;
+      lines.push("/F1 9.5 Tf 0 -16 Td (" + esc(`Counted area: ${s.counted_area_mm2.toFixed(2)} mm2${s.is_partial_grid ? `   (partial grid, ${s.squares_counted} squares)` : ""}`) + ") Tj");
+    }
     if (notes) {
       lines.push("/F1 9.5 Tf 0 -16 Td (" + esc(`Notes: ${notes.slice(0, 110)}`) + ") Tj");
     }

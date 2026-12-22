@@ -70,6 +70,62 @@ private func exportResult(_ summary: CountSummary, params: DetectionParams = .ce
     return result
 }
 
+/// Calibration for 0.8-luma ruling lines at the given columns and rows, seen through an optional round eyepiece.
+private func ruledCalibration(
+    x xs: [Int], y ys: [Int], mode: GridMode = .singleSquare1mm, chamber: ChamberType = .neubauerImproved,
+    manualPxPerMicron: Double? = nil, eyepieceRadius: Double? = nil, size: Int = 640
+) -> GridCalibration {
+    var luma = [Float](repeating: 1, count: size * size)
+    for i in 0 ..< size {
+        for x in xs { for k in x - 1 ... x + 1 { luma[i * size + k] = 0.8 } }
+        for y in ys { for k in y - 1 ... y + 1 { luma[k * size + i] = 0.8 } }
+    }
+    let center = Double(size) / 2
+    let mask = (0 ..< size * size).map { i in
+        eyepieceRadius.map { hypot(Double(i % size) + 0.5 - center, Double(i / size) + 0.5 - center) <= $0 } ?? true
+    }
+    return GridDetector.analyze(
+        flatLuma: luma, fovMask: mask, width: size, height: size, gridMode: mode, manualPxPerMicron: manualPxPerMicron,
+        chamberType: chamber
+    ).calibration
+}
+
+/// Part of a synthetic slide, as if the photo had been zoomed in, with cell positions moved to match.
+private func cropped(
+    _ slide: SyntheticSlide, x: Int, y: Int, width: Int, height: Int
+) -> (buffer: RGBImageBuffer, cells: [(x: Double, y: Double)]) {
+    func cut(_ channel: [Float]) -> [Float] {
+        (y ..< y + height).flatMap { channel[($0 * slide.buffer.width + x) ..< ($0 * slide.buffer.width + x + width)] }
+    }
+    let buffer = RGBImageBuffer(
+        width: width, height: height, r: cut(slide.buffer.r), g: cut(slide.buffer.g), b: cut(slide.buffer.b)
+    )
+    return (buffer, slide.groundTruth.map { ($0.x - Double(x), $0.y - Double(y)) })
+}
+
+/// `count` live cells at the center of each given square of a 3×3 grid.
+private func cells3x3(_ counts: [Int: Int], _ cal: GridCalibration) -> [DetectedCell] {
+    let side = 1000 * cal.pxPerMicron
+    return counts.flatMap { sq, n in
+        (0 ..< n).map {
+            DetectedCell(
+                id: $0, x: cal.originX + (Double(sq % 3) + 0.5) * side, y: cal.originY + (Double(sq / 3) + 0.5) * side,
+                radiusPx: 6, diameterUm: 12, areaPx: 113, circularity: 1, solidity: 1, isLive: true, confidence: 1
+            )
+        }
+    }
+}
+
+private func selected(_ summary: CountSummary) -> [Int] { summary.perSquare.filter(\.selected).map(\.index) }
+
+/// Encodes a value, removes the given keys and decodes it again, like a file saved by an older version.
+private func decodedWithout<T: Codable>(_ keys: [String], _ value: T) -> T? {
+    guard let data = try? JSONEncoder().encode(value),
+          var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    for key in keys { json[key] = nil }
+    return try? JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: json))
+}
+
 print("=== CytoCountCore Swift End-to-End Verification ===")
 
 // 1. Blank Control
@@ -344,6 +400,224 @@ do {
     check(
         current == gray && legacy?.viabilityAvailable == true,
         "Summaries saved without viabilityAvailable decode as true"
+    )
+}
+
+// 11. Partial 10x photo counts complete sub-squares
+do {
+    // Zoomed in on part of the 1x1 mm square, off phase with the ruling. The second photo is also downscaled for analysis.
+    for (width, x, y, w, h, expected) in [(1400, 346, 326, 640, 600, 2), (2800, 700, 660, 1800, 1500, 6)] {
+        let whole = SyntheticMicrograph.generate(
+            width: width, height: width, numLive: 150, numDead: 50, clumpPairs: 0, eyepieceVignette: false, seed: 11
+        )
+        let photo = cropped(whole, x: x, y: y, width: w, height: h)
+        let res = CellDetector.analyze(image: photo.buffer, params: .standard10x)
+        let cal = res.calibration, s = res.summary
+        let counted = Set(selected(s))
+        let truth = photo.cells.filter { c in
+            CountingEngine.mapToSquare(xPx: c.x, yPx: c.y, calibration: cal).map(counted.contains) ?? false
+        }.count
+        let trueConcentration = Double(truth) / (Double(expected) * 0.0625) * 1e4 * 2
+        var again = res.cells
+        let recount = CountingEngine.summarize(cells: &again, calibration: cal, params: res.params, imageSize: (w, h))
+        check(
+            cal.isPartialGrid && s.isPartialGrid && abs(cal.pxPerMicron / whole.pxPerMicron - 1) < 0.01,
+            "\(w)x\(h) crop: partial grid with the right scale"
+        )
+        check(
+            s.squaresCounted == expected && s.countedAreaMm2 == Double(expected) * 0.0625 && cal.subSquareAreaMm2 == 0.0625,
+            "\(w)x\(h) crop: \(expected) complete 0.0625 mm² squares counted (got \(s.squaresCounted))"
+        )
+        check(
+            s.perSquare.count == cal.subGridRows * cal.subGridCols && s.perSquare.allSatisfy { $0.isClipped == ($0.fovCoverage < 0.92) && $0.selected == !$0.isClipped }
+                    && s.clippedSquares == s.perSquare.count - expected,
+            "\(w)x\(h) crop: cut-off squares are marked and left out"
+        )
+        check(
+            abs(s.concentrationPerML / trueConcentration - 1) < 0.12,
+            "\(w)x\(h) crop: \(s.includedTotal) cells counted of \(truth) in those squares"
+        )
+        check(
+            recount == s && s.warnings.contains { $0.contains("cut off") },
+            "\(w)x\(h) crop: warns, and a recount gives the same summary"
+        )
+    }
+}
+
+// 12. Partial grid rulings
+do {
+    let neubauer = ruledCalibration(x: [60, 310, 560], y: [120, 370, 620])
+    let missed = ruledCalibration(x: [30, 200, 370, 540], y: [100, 440])
+    let manual = ruledCalibration(x: [60, 310, 560], y: [120, 370, 620], manualPxPerMicron: 1.0)
+    let makler = ruledCalibration(x: [55, 185, 315, 445, 575], y: [20, 150, 280, 410, 540], chamber: .makler)
+    let kova = ruledCalibration(x: [30, 310, 590], y: [50, 330, 610], chamber: .kova)
+    let malassez = ruledCalibration(x: [70, 270, 470], y: [10, 170, 330, 490], chamber: .malassez)
+    let turned = ruledCalibration(x: [10, 170, 330, 490], y: [70, 270, 470], chamber: .malassez)
+    let whole = ruledCalibration(x: [90, 205, 320, 435, 550], y: [90, 205, 320, 435, 550])
+    let unruled = ruledCalibration(x: [60, 310, 560], y: [120, 370, 620], chamber: .countess3)
+    let rimSlide = SyntheticMicrograph.generate(width: 480, height: 480, numLive: 30, numDead: 10, clumpPairs: 2, seed: 1)
+    let rim = CellDetector.analyze(image: rimSlide.buffer, params: .standard10x)
+    func complete(_ c: GridCalibration) -> Int { c.squareCoverages.filter { $0 >= 0.92 }.count }
+    func onLine(_ line: Double, _ origin: Double, _ step: Double) -> Bool {
+        let k = (line - origin) / step
+        return abs(k - k.rounded()) * step < 1.5
+    }
+    check(
+        neubauer.isPartialGrid && near(neubauer.pxPerMicron, 1, 0.005) && complete(neubauer) == 4 && near(neubauer.subSquareAreaMm2, 0.0625, 1e-12),
+        "Spacing at 39% of the frame is read as 0.25 mm squares"
+    )
+    check(
+        onLine(60, neubauer.subSquareOriginX, neubauer.subSquareStepX) && onLine(120, neubauer.subSquareOriginY, neubauer.subSquareStepY)
+            && neubauer.subSquareOriginX <= 0 && neubauer.subSquareOriginY <= 0,
+        "Sub-squares line up with the ruling and cover the whole photo"
+    )
+    check(
+        missed.isPartialGrid && near(missed.pxPerMicron, 0.68, 0.005),
+        "A missed line does not double the scale"
+    )
+    check(
+        manual.isPartialGrid && !manual.autoDetected && manual.pxPerMicron == 1 && complete(manual) == 4,
+        "A manual scale also falls back to sub-squares"
+    )
+    check(
+        makler.isPartialGrid && near(makler.pxPerMicron, 1.3, 0.01) && near(makler.subSquareAreaMm2, 0.01, 1e-12) && complete(makler) == 16,
+        "Makler counts 0.1 mm squares"
+    )
+    check(
+        kova.isPartialGrid && near(kova.pxPerMicron, 0.84, 0.005) && near(kova.subSquareAreaMm2, 1.0 / 9, 1e-9) && complete(kova) == 4,
+        "KOVA counts 0.33 mm squares"
+    )
+    check(
+        malassez.isPartialGrid && near(malassez.pxPerMicron, 0.8, 0.005) && near(malassez.subSquareStepX, 200, 1) && near(malassez.subSquareStepY, 160, 1)
+            && near(malassez.subSquareAreaMm2, 0.05, 1e-12),
+        "Malassez counts 0.25 x 0.20 mm rectangles"
+    )
+    check(
+        near(turned.subSquareStepX, 160, 1) && near(turned.subSquareStepY, 200, 1) && near(turned.pxPerMicron, 0.8, 0.005),
+        "A Malassez photo turned by 90 degrees works the same"
+    )
+    check(
+        !whole.isPartialGrid && whole.squareCoverages == [1] && whole.subGridRows == 0 && near(whole.gridWidthPx, 460, 3),
+        "A fully visible 1x1 mm square is counted as before"
+    )
+    check(
+        rim.calibration.vLinePositions.first.map { $0 < 40 } == true && !rim.calibration.isPartialGrid
+            && near(rim.calibration.originX, 67.2, 2) && near(rim.calibration.originY, 67.2, 2) && rim.calibration.squareCoverages[0] >= 0.92
+            && rim.summary.countedAreaMm2 == 1 && !rim.summary.warnings.contains { $0.contains("cut off") },
+        "A false line at the eyepiece rim does not make a visible 1x1 mm square look cut off"
+    )
+    check(
+        !unruled.isPartialGrid && unruled.squareCoverages[0] < 0.92,
+        "Slides without a ruling never get sub-squares"
+    )
+}
+
+// 13. Clipped 3x3 squares
+do {
+    let round = ruledCalibration(x: [35, 225, 415, 605], y: [35, 225, 415, 605], mode: .fullGrid3mm, eyepieceRadius: 310)
+    var params = DetectionParams.full3x3
+    params.dilutionFactor = 1
+    func count(_ cells: [Int: Int], _ cal: GridCalibration, _ picked: [Int] = [0, 2, 6, 8]) -> CountSummary {
+        var list = cells3x3(cells, cal)
+        params.selectedSquares = picked
+        return CountingEngine.summarize(cells: &list, calibration: cal, params: params, imageSize: (640, 640))
+    }
+    var oneCorner = GridCalibration(
+        pxPerMicron: 0.2, gridMode: .fullGrid3mm, originX: 0, originY: 0, gridWidthPx: 600, gridHeightPx: 600
+    )
+    let unmeasured = count([0: 5, 2: 10, 6: 10, 8: 10], oneCorner)
+    oneCorner.squareCoverages = [0.5, 1, 1, 1, 1, 1, 1, 1, 1]
+    let allCorners = count([0: 3, 1: 30, 2: 3, 3: 30, 4: 30, 5: 30, 6: 3, 7: 30, 8: 3], round)
+    let skipped = count([0: 5, 2: 10, 6: 10, 8: 10], oneCorner)
+    let picked = count([0: 5, 1: 10], oneCorner, [0, 1])
+    oneCorner.squareCoverages = [Double](repeating: 0.5, count: 9)
+    let nothingIntact = count([0: 5, 2: 5, 6: 5, 8: 5], oneCorner)
+    check(
+        round.squareCoverages.count == 9 && allCorners.perSquare.filter(\.isClipped).map(\.index) == [0, 2, 6, 8] && allCorners.clippedSquares == 4,
+        "A round eyepiece clips the four corners"
+    )
+    check(
+        selected(allCorners) == [1, 3, 4, 5, 7] && near(allCorners.concentrationPerML, 30 * 1e4) && allCorners.countedAreaMm2 == 5,
+        "Intact squares replace four clipped corners"
+    )
+    check(
+        selected(skipped) == [2, 6, 8] && near(skipped.concentrationPerML, 1e5) && skipped.countedAreaMm2 == 3 && skipped.warnings.contains { $0.contains("cut off") },
+        "One clipped corner is dropped with a warning"
+    )
+    check(
+        selected(picked) == [0, 1] && picked.countedAreaMm2 == 1.5 && near(picked.concentrationPerML, 1e5) && picked.warnings.contains { $0.contains("visible area") },
+        "A hand-picked clipped square adds only its visible area"
+    )
+    check(
+        selected(nothingIntact) == [0, 2, 6, 8] && nothingIntact.countedAreaMm2 == 2 && near(nothingIntact.concentrationPerML, 1e5),
+        "With no intact square the default is kept and weighted"
+    )
+    check(
+        unmeasured.clippedSquares == 0 && unmeasured.squaresCounted == 4 && !unmeasured.warnings.contains { $0.contains("cut off") },
+        "Calibrations without coverage data count as fully visible"
+    )
+}
+
+// 14. Round eyepiece free FOV area
+do {
+    let slide = SyntheticMicrograph.generate(width: 640, height: 640, numLive: 24, numDead: 8, clumpPairs: 0, seed: 202)
+    let res = CellDetector.analyze(image: slide.buffer, params: DetectionParams(gridMode: .freeFOV))
+    let round = ruledCalibration(x: [160, 320, 480], y: [160, 320, 480], mode: .freeFOV, eyepieceRadius: 300)
+    let frame = pow(640 / (res.calibration.pxPerMicron * 1000), 2)
+    let visible = frame * res.calibration.fovAreaFraction
+    var full = res.calibration
+    full.fovAreaFraction = 1
+    var cells = res.cells
+    let uncorrected = CountingEngine.summarize(cells: &cells, calibration: full, params: res.params, imageSize: (640, 640))
+    full.fovAreaFraction = 0
+    let floor = CountingEngine.summarize(cells: &cells, calibration: full, params: res.params, imageSize: (640, 640))
+    check(
+        near(round.fovAreaFraction, .pi * 300 * 300 / (640 * 640), 0.002) && !round.isPartialGrid,
+        "Visible fraction matches the circle"
+    )
+    check(
+        res.calibration.fovAreaFraction < 0.8 && near(res.summary.countedAreaMm2, visible, 1e-9),
+        "Dark corners are left out of the area"
+    )
+    check(
+        near(res.summary.concentrationPerML, Double(res.summary.includedTotal) / visible * 1e4 * 2, 1) && near(uncorrected.countedAreaMm2, frame, 1e-9),
+        "Concentration uses the visible area"
+    )
+    check(
+        near(floor.countedAreaMm2, frame * 0.1, 1e-9),
+        "The visible fraction is never taken below 0.1"
+    )
+}
+
+// 15. Saved results and CSV with partial-grid fields
+do {
+    let cal = ruledCalibration(x: [60, 310, 560], y: [120, 370, 620])
+    var none: [DetectedCell] = []
+    let summary = CountingEngine.summarize(cells: &none, calibration: cal, params: .standard10x, imageSize: (640, 640))
+    let oldCal = decodedWithout([
+        "fovAreaFraction", "isPartialGrid", "subGridRows", "subGridCols", "subSquareAreaMm2", "subSquareOriginX",
+        "subSquareOriginY", "subSquareStepX", "subSquareStepY", "squareCoverages",
+    ], cal)
+    let oldSummary = decodedWithout(["countedAreaMm2", "isPartialGrid", "clippedSquares"], summary)
+    let oldSquare = decodedWithout(["isClipped", "fovCoverage"], summary.perSquare[0])
+    let rows = ExportFormatter.summaryCSV(result: exportResult(summary, params: .standard10x), sampleName: "S")
+        .split(separator: "\n").map { $0.split(separator: ",", omittingEmptySubsequences: false) }
+    let column = rows[0].firstIndex(of: "counted_area_mm2")
+    check(
+        decodedWithout([], cal) == cal && decodedWithout([], summary) == summary,
+        "New fields survive a save"
+    )
+    check(
+        oldCal?.isPartialGrid == false && oldCal?.fovAreaFraction == 1 && oldCal?.squareCoverages == [] && oldCal?.originX == cal.originX && oldCal?.subGridRows == 0,
+        "Older calibrations load as a full grid"
+    )
+    check(
+        oldSummary?.countedAreaMm2 == 1 && oldSummary?.isPartialGrid == false && oldSummary?.clippedSquares == 0 && oldSquare?.isClipped == false && oldSquare?.fovCoverage == 1,
+        "Older summaries and squares load as unclipped"
+    )
+    check(
+        column.map { rows[1][$0] } == "0.2500" && rows[0].count == rows[1].count,
+        "CSV has the counted area"
     )
 }
 

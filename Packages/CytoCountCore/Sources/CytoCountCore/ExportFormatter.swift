@@ -34,7 +34,7 @@ public enum ExportFormatter {
 
     private static let summaryHeaders = [
         "timestamp_utc", "sample_name", "project", "operator", "chamber_type", "grid_mode",
-        "dilution_factor", "squares_counted", "included_live", "included_dead", "included_total",
+        "dilution_factor", "squares_counted", "counted_area_mm2", "included_live", "included_dead", "included_total",
         "viability_percent", "mean_per_large_square", "concentration_cells_per_ml",
         "ci95_low_cells_per_ml", "ci95_high_cells_per_ml", "poisson_cv_percent",
         "px_per_micron", "focus_score", "glare_ratio", "qc_status",
@@ -52,6 +52,7 @@ public enum ExportFormatter {
             s.gridMode.rawValue,
             String(format: "%.2f", s.dilutionFactor),
             String(s.squaresCounted),
+            String(format: "%.4f", s.countedAreaMm2),
             String(s.includedLive),
             String(s.includedDead),
             String(s.includedTotal),

@@ -5,6 +5,17 @@ public enum CountingEngine {
     public static func mapToSquare(xPx: Double, yPx: Double, calibration: GridCalibration) -> Int? {
         if calibration.gridMode == .freeFOV { return 0 }
 
+        if calibration.isPartialGrid {
+            guard calibration.subSquareStepX > 0, calibration.subSquareStepY > 0 else { return nil }
+            // Same rounding guard as below, in fractions of a square.
+            let u = ((xPx - calibration.subSquareOriginX) / calibration.subSquareStepX * 1e9).rounded() / 1e9
+            let v = ((yPx - calibration.subSquareOriginY) / calibration.subSquareStepY * 1e9).rounded() / 1e9
+            guard u >= 0, v >= 0, u < Double(calibration.subGridCols), v < Double(calibration.subGridRows) else {
+                return nil
+            }
+            return Int(v) * calibration.subGridCols + Int(u)
+        }
+
         let ppm = max(calibration.pxPerMicron, 1e-6)
         // Rounding to 1e-6 µm keeps float noise from moving a cell across an exact border.
         let uUm = ((xPx - calibration.originX) / ppm * 1e6).rounded() / 1e6
@@ -45,6 +56,24 @@ public enum CountingEngine {
         return valid.isEmpty || isLegacyDefault ? Set(gridMode.defaultSelectedSquares) : valid
     }
 
+    /// Small squares to count on a partial grid: complete ones only. A list equal to a grid mode's default
+    /// was filled in automatically, so it does not narrow the selection. Matches the Python engine.
+    private static func resolvePartialSelection(_ requested: [Int], intact: Set<Int>) -> Set<Int> {
+        let chosen = Set(requested)
+        let isAutomatic = GridMode.allCases.contains { Set($0.defaultSelectedSquares) == chosen }
+        let usable = chosen.intersection(intact)
+        return isAutomatic || usable.isEmpty ? intact : usable
+    }
+
+    /// Drops clipped squares from a default selection. With fewer than two complete corners left, every
+    /// complete square is used instead. Hand-picked selections are returned unchanged.
+    private static func replacingClippedDefaults(_ selected: Set<Int>, intact: Set<Int>, gridMode: GridMode) -> Set<Int> {
+        let n = gridMode.squaresPerSide
+        guard n > 1, !intact.isEmpty, selected == Set(gridMode.defaultSelectedSquares) else { return selected }
+        let corners = intact.intersection([0, n - 1, n * (n - 1), n * n - 1])
+        return corners.count >= 2 ? selected.intersection(intact) : intact
+    }
+
     public static func summarize(
         cells: inout [DetectedCell],
         calibration: GridCalibration,
@@ -52,10 +81,24 @@ public enum CountingEngine {
         imageSize: (width: Int, height: Int),
         viabilityAvailable: Bool = true
     ) -> CountSummary {
-        let nGrid = calibration.gridMode.squaresPerSide
-        let totalSquares = nGrid * nGrid
+        let isPartial = calibration.isPartialGrid
+        let nCols = isPartial ? calibration.subGridCols : calibration.gridMode.squaresPerSide
+        let nRows = isPartial ? calibration.subGridRows : calibration.gridMode.squaresPerSide
+        let totalSquares = nRows * nCols
 
-        let selectedSet = resolveSelection(params.selectedSquares, gridMode: calibration.gridMode)
+        func coverage(_ idx: Int) -> Double {
+            calibration.squareCoverages.indices.contains(idx) ? calibration.squareCoverages[idx] : 1.0
+        }
+        func isClipped(_ idx: Int) -> Bool { coverage(idx) < GridCalibration.minCompleteCoverage }
+        /// Whole squares of visible area: a clipped square that has to be counted adds only what is visible.
+        func weight(_ idx: Int) -> Double { isClipped(idx) ? max(coverage(idx), 0.05) : 1.0 }
+        let intact = Set((0 ..< totalSquares).filter { !isClipped($0) })
+
+        let requestedSet = resolveSelection(params.selectedSquares, gridMode: calibration.gridMode)
+        let selectedSet = isPartial
+            ? resolvePartialSelection(params.selectedSquares, intact: intact)
+            : replacingClippedDefaults(requestedSet, intact: intact, gridMode: calibration.gridMode)
+        let skippedClipped = isPartial ? 0 : requestedSet.subtracting(selectedSet).subtracting(intact).count
 
         var liveBySq = [Int](repeating: 0, count: totalSquares)
         var deadBySq = [Int](repeating: 0, count: totalSquares)
@@ -73,7 +116,7 @@ public enum CountingEngine {
         }
 
         let selectedIndices = selectedSet.sorted()
-        let selectedTotals = selectedIndices.map { Double(liveBySq[$0] + deadBySq[$0]) }
+        let selectedTotals = selectedIndices.map { Double(liveBySq[$0] + deadBySq[$0]) / weight($0) }
         let inlierMask = robustInliers(selectedTotals, threshold: 2.8)
         var outlierSet = Set<Int>()
         for (idx, ok) in zip(selectedIndices, inlierMask) where !ok {
@@ -88,13 +131,15 @@ public enum CountingEngine {
             perSquare.append(
                 SquareCount(
                     index: idx,
-                    row: idx / nGrid,
-                    col: idx % nGrid,
+                    row: idx / nCols,
+                    col: idx % nCols,
                     live: l,
                     dead: d,
                     total: l + d,
                     selected: selectedSet.contains(idx),
-                    isOutlier: outlierSet.contains(idx)
+                    isOutlier: outlierSet.contains(idx),
+                    isClipped: isClipped(idx),
+                    fovCoverage: coverage(idx)
                 )
             )
         }
@@ -105,25 +150,36 @@ public enum CountingEngine {
 
         let meanPerSq: Double
         let squaresCounted: Int
-        if calibration.gridMode == .freeFOV {
+        let countedAreaMm2: Double
+        if isPartial {
+            // Normalized to 1 mm², so the density range and depth factor below apply unchanged.
+            squaresCounted = selectedIndices.count
+            countedAreaMm2 = Double(squaresCounted) * calibration.subSquareAreaMm2
+            meanPerSq = countedAreaMm2 > 0 ? Double(includedTotal) / countedAreaMm2 : 0
+        } else if calibration.gridMode == .freeFOV {
             let ppm = max(calibration.pxPerMicron, 1e-6)
-            let areaMM2 = (Double(imageSize.width) / (ppm * 1000.0)) * (Double(imageSize.height) / (ppm * 1000.0))
-            meanPerSq = Double(includedTotal) / max(areaMM2, 1e-4)
+            let frameMM2 = (Double(imageSize.width) / (ppm * 1000.0)) * (Double(imageSize.height) / (ppm * 1000.0))
+            // Dark eyepiece corners hold no visible cells, so they must not add to the area.
+            countedAreaMm2 = max(frameMM2 * max(calibration.fovAreaFraction, 0.1), 1e-4)
+            meanPerSq = Double(includedTotal) / countedAreaMm2
             squaresCounted = 1
         } else if calibration.gridMode == .center5x5Subsquares {
             // Flag outliers for user warning, but keep all selected 0.2 mm squares in the mean
             // (matches Python and Web engines so sum * 5e4 * dilution stays exact without Poisson bias).
-            let allSelected = selectedIndices.map { liveBySq[$0] + deadBySq[$0] }
-            meanPerSq = Double(allSelected.reduce(0, +)) / Double(max(allSelected.count, 1))
-            squaresCounted = allSelected.count
+            let visibleSquares = selectedIndices.reduce(0) { $0 + weight($1) }
+            meanPerSq = Double(includedTotal) / visibleSquares
+            squaresCounted = selectedIndices.count
+            countedAreaMm2 = visibleSquares * calibration.gridMode.squareAreaMm2
         } else {
-            let inliers = selectedIndices.filter { !outlierSet.contains($0) }.map { liveBySq[$0] + deadBySq[$0] }
-            let used = inliers.count >= 2 ? inliers : selectedIndices.map { liveBySq[$0] + deadBySq[$0] }
-            meanPerSq = Double(used.reduce(0, +)) / Double(max(used.count, 1))
+            let inliers = selectedIndices.filter { !outlierSet.contains($0) }
+            let used = inliers.count >= 2 ? inliers : selectedIndices
+            let visibleSquares = used.reduce(0) { $0 + weight($1) }
+            meanPerSq = Double(used.reduce(0) { $0 + liveBySq[$1] + deadBySq[$1] }) / visibleSquares
             squaresCounted = used.count
+            countedAreaMm2 = visibleSquares * calibration.gridMode.squareAreaMm2
         }
 
-        let squareArea = calibration.gridMode.squareAreaMm2
+        let squareArea = calibration.gridMode.squareAreaMm2 // 1 for partial grids and free FOV
         let depthFactor = ChamberType.volumeFactorPerML(depthMm: params.effectiveDepthMm)
         let conc = meanPerSq / squareArea * depthFactor * params.dilutionFactor
         let vLive = includedTotal > 0 ? includedLive : totalLive
@@ -148,16 +204,34 @@ public enum CountingEngine {
         let (low, high, ideal) = calibration.gridMode == .center5x5Subsquares
             ? (5.0, 100.0, "10–80")
             : (20.0, 200.0, "25–150")
+        let unit = isPartial ? "mm²" : "sq"
         var warnings: [String] = []
+        let clippedCounted = selectedIndices.filter(isClipped).count
+        if isPartial {
+            warnings.append(String(
+                format: "The 1×1 mm square is cut off, so only complete small squares were counted (%d squares, %.3f mm²).",
+                squaresCounted, countedAreaMm2
+            ))
+        } else if clippedCounted > 0 {
+            warnings.append(
+                "\(clippedCounted) counted square\(clippedCounted == 1 ? " is" : "s are") cut off by the photo edge or eyepiece; "
+                    + "only the visible area was used. Retake the photo with whole squares in view."
+            )
+        } else if skippedClipped > 0 {
+            warnings.append(
+                "\(skippedClipped) default square\(skippedClipped == 1 ? " is" : "s are") cut off by the photo edge or eyepiece "
+                    + "and not counted; selected \(selectedSet.count) complete square\(selectedSet.count == 1 ? "" : "s")."
+            )
+        }
         let densityStatus: String
         if meanPerSq == 0 {
             densityStatus = "low"
         } else if meanPerSq < low {
             densityStatus = "low"
-            warnings.append(String(format: "Low cell density (%.1f/sq; ideal %@).", meanPerSq, ideal))
+            warnings.append(String(format: "Low cell density (%.1f/%@; ideal %@).", meanPerSq, unit, ideal))
         } else if meanPerSq > high {
             densityStatus = "high"
-            warnings.append(String(format: "High cell density (%.1f/sq; ideal %@). Consider higher dilution.", meanPerSq, ideal))
+            warnings.append(String(format: "High cell density (%.1f/%@; ideal %@). Consider higher dilution.", meanPerSq, unit, ideal))
         } else {
             densityStatus = "optimal"
         }
@@ -185,7 +259,10 @@ public enum CountingEngine {
             perSquare: perSquare,
             densityStatus: densityStatus,
             warnings: warnings,
-            viabilityAvailable: viabilityAvailable
+            viabilityAvailable: viabilityAvailable,
+            countedAreaMm2: countedAreaMm2,
+            isPartialGrid: isPartial,
+            clippedSquares: totalSquares - intact.count
         )
     }
 

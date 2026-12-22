@@ -8,7 +8,10 @@ from typing import List, Optional, Tuple
 import numpy as np
 from scipy import ndimage
 
-from .models import ChamberType, GridCalibration, GridMode
+from .models import CLIP_COVERAGE, ChamberType, GridCalibration, GridMode
+
+# Widest line spacing, as a fraction of the shorter image side, still read as sub-squares and not as 1 mm
+MAX_SUB_SQUARE_RATIO = 0.48
 
 
 @dataclass
@@ -122,11 +125,24 @@ class GridDetector:
                 target = min_dim * (0.28 if grid_mode == GridMode.FULL_GRID_3MM else 0.75)
                 spacing = float(np.exp(np.mean(np.log(spacings))))
                 pitch_um = float(np.exp(np.mean(np.log(ruling_um))))
-                large_sq_work = GridDetector._large_square_px(spacing, (pitch_um,), target)
+                if grid_mode == GridMode.SINGLE_SQUARE_1MM and pitch_um > 250.0 and spacing / min_dim <= MAX_SUB_SQUARE_RATIO:
+                    large_sq_work = spacing * 1000.0 / pitch_um  # KOVA, zoomed in
+                else:
+                    large_sq_work = GridDetector._large_square_px(spacing, (pitch_um,), target)
             elif grid_mode == GridMode.SINGLE_SQUARE_1MM:
+                if ratio > MAX_SUB_SQUARE_RATIO and 0.08 <= min(spacings) / min_dim <= MAX_SUB_SQUARE_RATIO:
+                    # A line was missed along one axis; the finer axis shows the true pitch
+                    sub_spacing_work = min(spacings)
+                    ratio = sub_spacing_work / min_dim
                 if 0.08 <= ratio <= 0.32:
                     # 250 um sub-squares (4x4 inside a 1mm Neubauer corner square)
                     large_sq_work = sub_spacing_work * 4.0
+                elif 0.32 < ratio <= MAX_SUB_SQUARE_RATIO:
+                    # Zoomed in: only 2-3 of the 250 um sub-squares fit across the view. If a line was missed,
+                    # the typical gap is a multiple of 250 um and a finer gap shows the true pitch.
+                    gaps = np.concatenate([np.diff(h_lines), np.diff(v_lines)])
+                    finest = float(gaps[gaps >= 0.08 * min_dim].min(initial=sub_spacing_work))
+                    large_sq_work = 4.0 * (finest if finest < 0.75 * sub_spacing_work else sub_spacing_work)
                 elif 0.04 <= ratio < 0.08:
                     # 50 um small squares (central square) or 200 um (5x5)
                     large_sq_work = sub_spacing_work * 5.0
@@ -185,6 +201,13 @@ class GridDetector:
                 origin_x = max(0.0, (orig_w - grid_w_orig) * 0.5)
             if abs(span_h - grid_h_orig) > grid_h_orig * 0.35:
                 origin_y = max(0.0, (orig_h - grid_h_orig) * 0.5)
+            # If the grid's own edge is out of view, the first visible line is not where the grid starts
+            grid_work = grid_w_orig * scale_factor
+            single = grid_mode == GridMode.SINGLE_SQUARE_1MM
+            clipped_x = GridDetector._clipped_origin(v_lines, spacing_v, grid_work, fov_mask, 0, cautious=single)
+            clipped_y = GridDetector._clipped_origin(h_lines, spacing_h, grid_work, fov_mask, 1, cautious=single)
+            origin_x = origin_x if clipped_x is None else clipped_x * inv_scale
+            origin_y = origin_y if clipped_y is None else clipped_y * inv_scale
         else:
             origin_x = max(0.0, (orig_w - grid_w_orig) * 0.5)
             origin_y = max(0.0, (orig_h - grid_h_orig) * 0.5)
@@ -211,12 +234,90 @@ class GridDetector:
             large_square_px=round(float(large_sq_orig), 2),
         )
 
+        GridDetector._measure_visibility(
+            calibration, fov_mask, inv_scale, chamber_type, spacing_v, spacing_h,
+            scale_known=auto_detected or bool(manual_px_per_micron and manual_px_per_micron > 0),
+        )
+
         return GridAnalysis(
             calibration=calibration,
             grid_mask=grid_mask,
             inpainted_luma=inpainted,
             rotation_deg=rotation_deg,
         )
+
+    @staticmethod
+    def _box_coverages(
+        fov_mask: np.ndarray, inv_scale: float, x_edges: np.ndarray, y_edges: np.ndarray
+    ) -> List[float]:
+        """Visible fraction of each box between consecutive edges (original px), row-major.
+
+        Area outside the image counts as not visible. A bilinearly interpolated summed-area table is exact
+        for boxes with fractional edges.
+        """
+        h, w = fov_mask.shape
+        table = np.pad(np.cumsum(np.cumsum(fov_mask, axis=0, dtype=np.float64), axis=1), ((1, 0), (1, 0)))
+        xs = np.clip(np.asarray(x_edges, dtype=np.float64) / inv_scale, 0.0, w)
+        ys = np.clip(np.asarray(y_edges, dtype=np.float64) / inv_scale, 0.0, h)
+        corner = ndimage.map_coordinates(table, np.meshgrid(ys, xs, indexing="ij"), order=1, mode="nearest")
+        visible = np.diff(np.diff(corner, axis=0), axis=1) * inv_scale ** 2
+        box = np.outer(np.diff(y_edges), np.diff(x_edges))
+        return [round(float(c), 4) for c in np.clip(visible / np.maximum(box, 1e-9), 0.0, 1.0).ravel()]
+
+    @staticmethod
+    def _lattice_edges(lines: List[float], step: float, dim: float) -> np.ndarray:
+        """Edges of evenly spaced cells covering [0, dim], aligned with as many detected lines as possible."""
+        if lines:
+            found = np.asarray(lines, dtype=np.float64)
+            offsets = (found[None, :] - found[:, None] + 0.5 * step) % step - 0.5 * step
+            hits = np.abs(offsets) <= 0.08 * step
+            best = int(hits.sum(axis=1).argmax())
+            phase = found[best] + offsets[best][hits[best]].mean()
+        else:
+            phase = 0.5 * (dim % step)
+        start = -((-phase) % step)
+        return start + step * np.arange(int(np.ceil((dim - start) / step - 1e-6)) + 1)
+
+    @staticmethod
+    def _measure_visibility(
+        cal: GridCalibration,
+        fov_mask: np.ndarray,
+        inv_scale: float,
+        chamber_type: ChamberType,
+        spacing_x: Optional[float],
+        spacing_y: Optional[float],
+        scale_known: bool,
+    ) -> None:
+        """Measure how much of each counting square is visible, and switch to a partial grid if needed."""
+        cal.fov_area_fraction = float(np.mean(fov_mask))
+        if cal.grid_mode == GridMode.FREE_FOV:
+            return
+
+        # In deskewed coordinates like the counting itself, so tilted grids are approximate near the edges
+        n = cal.grid_mode.squares_per_side
+        edges = np.arange(n + 1) * cal.grid_mode.square_um * cal.px_per_micron
+        cal.square_coverages = GridDetector._box_coverages(fov_mask, inv_scale, cal.origin_x + edges, cal.origin_y + edges)
+        if cal.grid_mode != GridMode.SINGLE_SQUARE_1MM or cal.square_coverages[0] >= CLIP_COVERAGE or not scale_known:
+            return
+
+        ruling_um = chamber_type.spec.ruling_um
+        x_um, y_um = max(ruling_um), min(ruling_um)
+        if spacing_x and spacing_y and spacing_x < spacing_y:
+            x_um, y_um = y_um, x_um  # Malassez photographed the other way round
+        step_x, step_y = x_um * cal.px_per_micron, y_um * cal.px_per_micron
+        h, w = fov_mask.shape
+        x_edges = GridDetector._lattice_edges(cal.v_line_positions, step_x, w * inv_scale)
+        y_edges = GridDetector._lattice_edges(cal.h_line_positions, step_y, h * inv_scale)
+        coverages = GridDetector._box_coverages(fov_mask, inv_scale, x_edges, y_edges)
+        if max(coverages) < CLIP_COVERAGE:
+            return
+
+        cal.is_partial_grid = True
+        cal.sub_grid_rows, cal.sub_grid_cols = len(y_edges) - 1, len(x_edges) - 1
+        cal.sub_square_area_mm2 = round(x_um * y_um * 1e-6, 8)
+        cal.sub_square_origin_x, cal.sub_square_origin_y = round(float(x_edges[0]), 4), round(float(y_edges[0]), 4)
+        cal.sub_square_step_x, cal.sub_square_step_y = round(float(step_x), 4), round(float(step_y), 4)
+        cal.square_coverages = coverages
 
     @staticmethod
     def _estimate_tilt_angle(dark_dev: np.ndarray, fov_mask: np.ndarray) -> float:
@@ -384,6 +485,44 @@ class GridDetector:
             return None
         slope, start = np.polyfit(best[1], best[2], 1)
         return float(start), float(slope)
+
+    @staticmethod
+    def _clipped_origin(
+        lines: List[int], pitch: Optional[float], size: float, fov_mask: np.ndarray, axis: int, cautious: bool
+    ) -> Optional[float]:
+        """Start of a grid of width ``size`` when its outer lines lie outside the view, else None.
+
+        Anchors on the edge that is still visible, or takes the most central placement if neither side
+        settles it. With ``cautious``, a placement that is not clearly central gives way to the one showing
+        least of the grid: counting only complete sub-squares is right for either placement, while treating
+        a cut-off square as whole is not.
+
+        ``axis`` is 0 for vertical lines and 1 for horizontal ones, as in ``_find_axis_lines``.
+        """
+        if pitch is None or len(lines) < 2:
+            return None
+        first, last = float(lines[0]), float(lines[-1])
+        missing = int(round((size - (last - first)) / pitch))
+        if missing < 1:
+            return None
+        dim, line_length = fov_mask.shape[1 - axis], fov_mask.shape[axis]
+
+        def out_of_view(pos: float) -> bool:
+            if not 0.04 * pitch <= pos <= dim - 1 - 0.04 * pitch:
+                return True
+            # _find_axis_lines ignores lines shorter than this
+            return float(fov_mask.take(int(round(pos)), axis=1 - axis).sum()) < max(32.0, 0.28 * line_length)
+
+        before, after = out_of_view(first - pitch), out_of_view(last + pitch)
+        if before and after:
+            starts = [first - k * pitch for k in range(missing + 1)]
+            central = min(starts, key=lambda o: abs(o + 0.5 * size - 0.5 * dim))
+            if cautious and abs(central + 0.5 * size - 0.5 * dim) > 0.25 * pitch:
+                return min(starts, key=lambda o: min(dim, o + size) - max(0.0, o))
+            return central
+        if before:
+            return last - size
+        return first if after else None
 
     @staticmethod
     def _inpaint_grid_lines(flat_luma: np.ndarray, grid_mask: np.ndarray) -> np.ndarray:

@@ -1,0 +1,777 @@
+"""Control-anchored fluorescence gating and flow-cytometry-style linear spillover compensation.
+
+Maintains exact mathematical parity with ``web/engine/fl-compensation.js``.
+
+Two capabilities:
+
+1. ``calibrate_from_control``: locks empirical false-positive-controlled positivity thresholds per
+   channel from an unstained / wild-type (WT) negative control stack (default ``quantile=0.995``),
+   with a safe sigma floor so small-N controls cannot collapse to zero.
+2. ``build_spillover_matrix``, ``estimate_spillover_from_single_stain``, and
+   ``apply_spillover_compensation``: linear spectral unmixing (``S_comp = M^-1 * S_raw``) that
+   preserves ``fl_raw`` on every cell so sliders remain live, drift-free, and bit-for-bit
+   reversible.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+MAD_SCALE = 1.4826
+MIN_SIGMA_FLOOR_ABS = 0.25
+SINGULAR_DET_EPS = 1e-6
+HIGH_CONDITION_WARN = 10.0
+IDENTITY_TOL = 1e-12
+
+
+# ---- Domain Models ----
+
+
+@dataclass
+class ControlChannelCalibration:
+    """Per-channel threshold and distribution metrics derived from a negative control."""
+
+    threshold: float
+    quantile_value: float
+    control_median: float
+    control_mad: float
+    control_fp_percent: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ControlCalibration:
+    """Control-anchored fluorescence gating result across all channels."""
+
+    control_name: str
+    n_cells: int
+    quantile: float
+    min_sigma_floor: float
+    control_fp_percent: float
+    thresholds: Dict[str, float]
+    channels: Dict[str, ControlChannelCalibration]
+    warnings: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "control_name": self.control_name,
+            "n_cells": self.n_cells,
+            "quantile": self.quantile,
+            "min_sigma_floor": self.min_sigma_floor,
+            "control_fp_percent": self.control_fp_percent,
+            "thresholds": dict(self.thresholds),
+            "channels": {k: v.to_dict() for k, v in self.channels.items()},
+            "warnings": list(self.warnings),
+        }
+
+
+@dataclass
+class SpilloverMatrix:
+    """Validated K x K linear fluorescence spillover matrix M and its exact inverse M^-1."""
+
+    channels: List[str]
+    coeffs: Dict[str, float]
+    matrix: List[List[float]]
+    inverse: List[List[float]]
+    determinant: float
+    condition_number: float
+    is_identity: bool
+    warnings: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SpilloverChannelEstimate:
+    """Single-stain spillover slope diagnostics for one target channel."""
+
+    coefficient: float
+    raw_slope: float
+    slope_mad: float
+    source_neg_median: float
+    target_neg_median: float
+    n_positive: int
+    n_negative: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SpilloverEstimate:
+    """Estimated spillover coefficients from a single-stained control sample."""
+
+    source_channel: str
+    target_channels: List[str]
+    positive_threshold: float
+    n_cells: int
+    n_positive: int
+    n_negative: int
+    coeffs: Dict[str, float]
+    details: Dict[str, SpilloverChannelEstimate]
+    warnings: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "source_channel": self.source_channel,
+            "target_channels": list(self.target_channels),
+            "positive_threshold": self.positive_threshold,
+            "n_cells": self.n_cells,
+            "n_positive": self.n_positive,
+            "n_negative": self.n_negative,
+            "coeffs": dict(self.coeffs),
+            "details": {k: v.to_dict() for k, v in self.details.items()},
+            "warnings": list(self.warnings),
+        }
+
+
+# ---- Exact Float64 Statistical Primitives ----
+
+
+def linear_quantile(values: Sequence[float] | np.ndarray, q: float) -> float:
+    """Exact linear-interpolated quantile (Hyndman & Fan Type 7, identical to JS linearQuantile)."""
+    if not math.isfinite(q) or q < 0.0 or q > 1.0:
+        raise ValueError(f"quantile must be in [0, 1], got {q}")
+    arr = np.asarray(values, dtype=np.float64)
+    n = arr.size
+    if n == 0:
+        return 0.0
+    s = np.sort(arr)
+    if n == 1:
+        return float(s[0])
+    pos = q * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, n - 1)
+    frac = pos - lo
+    return float(s[lo] + frac * (s[hi] - s[lo]))
+
+
+def median_mad(values: Sequence[float] | np.ndarray) -> Tuple[float, float]:
+    """Return ``(median, mad_sigma)`` where ``mad_sigma = 1.4826 * median(|x - median|)``."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0, 0.0
+    med = linear_quantile(arr, 0.5)
+    abs_dev = np.abs(arr - med)
+    mad_sigma = MAD_SCALE * linear_quantile(abs_dev, 0.5)
+    return float(med), float(mad_sigma)
+
+
+# ---- Cell Intensity Access Helpers ----
+
+
+def _is_cell_included(cell: Any) -> bool:
+    if cell is None:
+        return False
+    if isinstance(cell, Mapping):
+        return cell.get("is_included", True) is not False
+    return getattr(cell, "is_included", True) is not False
+
+
+def _to_finite_float(value: Any) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) else 0.0
+
+
+def _get_cell_intensity(cell: Any, ch: str, use_raw: bool = False) -> float:
+    if cell is None:
+        return 0.0
+    if isinstance(cell, Mapping):
+        if use_raw:
+            fl_raw = cell.get("fl_raw")
+            if isinstance(fl_raw, Mapping) and ch in fl_raw:
+                return _to_finite_float(fl_raw[ch])
+        fl = cell.get("fl")
+        if isinstance(fl, Mapping) and ch in fl:
+            return _to_finite_float(fl[ch])
+        ch_map = cell.get("channels")
+        if isinstance(ch_map, Mapping) and ch in ch_map:
+            entry = ch_map[ch]
+            if isinstance(entry, Mapping):
+                return _to_finite_float(entry.get("signal", 0.0))
+            if hasattr(entry, "signal"):
+                return _to_finite_float(entry.signal)
+            return _to_finite_float(entry)
+        if ch in cell:
+            return _to_finite_float(cell[ch])
+        return 0.0
+
+    # Object cell (e.g., FluorescenceCellResult)
+    if use_raw:
+        fl_raw = getattr(cell, "fl_raw", None)
+        if isinstance(fl_raw, Mapping) and ch in fl_raw:
+            return _to_finite_float(fl_raw[ch])
+    fl = getattr(cell, "fl", None)
+    if isinstance(fl, Mapping) and ch in fl:
+        return _to_finite_float(fl[ch])
+    ch_map = getattr(cell, "channels", None)
+    if isinstance(ch_map, Mapping) and ch in ch_map:
+        entry = ch_map[ch]
+        if isinstance(entry, Mapping):
+            return _to_finite_float(entry.get("signal", 0.0))
+        if hasattr(entry, "signal"):
+            return _to_finite_float(entry.signal)
+        return _to_finite_float(entry)
+    return 0.0
+
+
+def _infer_channels(cells: Sequence[Any]) -> List[str]:
+    for c in cells:
+        if c is None:
+            continue
+        if isinstance(c, Mapping):
+            fl = c.get("fl")
+            if isinstance(fl, Mapping) and fl:
+                return [str(k) for k in fl.keys()]
+            ch_map = c.get("channels")
+            if isinstance(ch_map, Mapping) and ch_map:
+                return [str(k) for k in ch_map.keys()]
+        else:
+            fl = getattr(c, "fl", None)
+            if isinstance(fl, Mapping) and fl:
+                return [str(k) for k in fl.keys()]
+            ch_map = getattr(c, "channels", None)
+            if isinstance(ch_map, Mapping) and ch_map:
+                return [str(k) for k in ch_map.keys()]
+    return []
+
+
+def _snapshot_cell_raw(cell: Any, channels: Sequence[str]) -> Dict[str, float]:
+    if isinstance(cell, dict):
+        fl_raw = cell.get("fl_raw")
+        if not isinstance(fl_raw, dict):
+            fl_raw = {}
+            fl = cell.get("fl")
+            if isinstance(fl, Mapping):
+                for k, v in fl.items():
+                    fl_raw[str(k)] = _to_finite_float(v)
+            else:
+                ch_map = cell.get("channels")
+                if isinstance(ch_map, Mapping):
+                    for k, v in ch_map.items():
+                        if isinstance(v, Mapping):
+                            fl_raw[str(k)] = _to_finite_float(v.get("signal", 0.0))
+                        elif hasattr(v, "signal"):
+                            fl_raw[str(k)] = _to_finite_float(v.signal)
+                        else:
+                            fl_raw[str(k)] = _to_finite_float(v)
+            cell["fl_raw"] = fl_raw
+        for ch in channels:
+            if ch not in fl_raw:
+                fl_raw[ch] = _get_cell_intensity(cell, ch, use_raw=False)
+        return fl_raw
+
+    fl_raw = getattr(cell, "fl_raw", None)
+    if not isinstance(fl_raw, dict):
+        fl_raw = {}
+        fl = getattr(cell, "fl", None)
+        if isinstance(fl, Mapping):
+            for k, v in fl.items():
+                fl_raw[str(k)] = _to_finite_float(v)
+        else:
+            ch_map = getattr(cell, "channels", None)
+            if isinstance(ch_map, Mapping):
+                for k, v in ch_map.items():
+                    if isinstance(v, Mapping):
+                        fl_raw[str(k)] = _to_finite_float(v.get("signal", 0.0))
+                    elif hasattr(v, "signal"):
+                        fl_raw[str(k)] = _to_finite_float(v.signal)
+                    else:
+                        fl_raw[str(k)] = _to_finite_float(v)
+        setattr(cell, "fl_raw", fl_raw)
+    for ch in channels:
+        if ch not in fl_raw:
+            fl_raw[ch] = _get_cell_intensity(cell, ch, use_raw=False)
+    return fl_raw
+
+
+def _write_cell_intensity(cell: Any, ch: str, value: float) -> None:
+    val = float(value)
+    if isinstance(cell, dict):
+        has_fl = isinstance(cell.get("fl"), dict)
+        has_channels = isinstance(cell.get("channels"), dict) and ch in cell["channels"]
+        if has_fl or not has_channels:
+            if not isinstance(cell.get("fl"), dict):
+                cell["fl"] = {}
+            cell["fl"][ch] = val
+        if has_channels:
+            entry = cell["channels"][ch]
+            if isinstance(entry, dict):
+                entry["signal"] = val
+            elif hasattr(entry, "signal"):
+                entry.signal = val
+            else:
+                cell["channels"][ch] = val
+        return
+
+    fl = getattr(cell, "fl", None)
+    if isinstance(fl, dict):
+        fl[ch] = val
+    ch_map = getattr(cell, "channels", None)
+    if isinstance(ch_map, Mapping) and ch in ch_map:
+        entry = ch_map[ch]
+        if isinstance(entry, dict):
+            entry["signal"] = val
+        elif hasattr(entry, "signal"):
+            entry.signal = val
+
+
+# ---- 1. Control-Anchored Fluorescence Gating ----
+
+
+def calibrate_from_control(
+    cells: Sequence[Any],
+    channels: Optional[Sequence[str]] = None,
+    quantile: float = 0.995,
+    min_sigma_floor: float = 3.0,
+    noise_sigmas: Optional[Mapping[str, float]] = None,
+    control_name: str = "WT Control",
+) -> ControlCalibration:
+    """Calibrate empirical false-positive-controlled thresholds from a negative control sample.
+
+    Filters to included cells (``is_included is not False``), computes the exact linear-interpolated
+    ``quantile`` plus median and MAD-sigma per channel, and floors each threshold at::
+
+        max(q_val, control_median + min_sigma_floor * max(control_mad, channel_noise_sigma, 0.25))
+    """
+    q = float(quantile)
+    floor_mult = float(min_sigma_floor)
+    if not math.isfinite(q) or q < 0.0 or q > 1.0:
+        raise ValueError(f"quantile must be in [0, 1], got {quantile}")
+    if not math.isfinite(floor_mult) or floor_mult < 0.0:
+        raise ValueError(f"min_sigma_floor must be non-negative, got {min_sigma_floor}")
+
+    cell_list = list(cells)
+    included = [c for c in cell_list if _is_cell_included(c)]
+    channel_keys = (
+        [str(c) for c in channels]
+        if channels is not None and len(channels) > 0
+        else _infer_channels(included if included else cell_list)
+    )
+    noise_map = dict(noise_sigmas) if noise_sigmas is not None else {}
+
+    warnings: List[str] = []
+    n_cells = len(included)
+    if n_cells == 0:
+        warnings.append("Control sample has 0 included cells; using noise floor thresholds.")
+    elif n_cells < 30:
+        warnings.append(
+            f"Control sample has only {n_cells} included cells; empirical quantile may be coarse and floor protection is active."
+        )
+
+    channel_results: Dict[str, ControlChannelCalibration] = {}
+    thresholds: Dict[str, float] = {}
+    per_channel_values: Dict[str, np.ndarray] = {}
+
+    for ch in channel_keys:
+        raw_noise = _to_finite_float(noise_map.get(ch, 0.0))
+        channel_noise_sigma = raw_noise if raw_noise > 0.0 else 0.0
+
+        if n_cells == 0:
+            sigma_eff = max(0.0, channel_noise_sigma, MIN_SIGMA_FLOOR_ABS)
+            threshold = floor_mult * sigma_eff
+            thresholds[ch] = threshold
+            channel_results[ch] = ControlChannelCalibration(
+                threshold=threshold,
+                quantile_value=0.0,
+                control_median=0.0,
+                control_mad=0.0,
+                control_fp_percent=0.0,
+            )
+            per_channel_values[ch] = np.empty(0, dtype=np.float64)
+            continue
+
+        vals = np.array([_get_cell_intensity(c, ch, use_raw=False) for c in included], dtype=np.float64)
+        per_channel_values[ch] = vals
+
+        q_val = linear_quantile(vals, q)
+        control_median, control_mad = median_mad(vals)
+        sigma_eff = max(control_mad, channel_noise_sigma, MIN_SIGMA_FLOOR_ABS)
+        floor_threshold = control_median + floor_mult * sigma_eff
+        threshold = max(q_val, floor_threshold)
+
+        fp_count = int(np.sum(vals >= threshold))
+        control_fp_percent = (100.0 * fp_count) / n_cells
+
+        thresholds[ch] = threshold
+        channel_results[ch] = ControlChannelCalibration(
+            threshold=threshold,
+            quantile_value=q_val,
+            control_median=control_median,
+            control_mad=control_mad,
+            control_fp_percent=control_fp_percent,
+        )
+
+    any_fp_count = 0
+    if n_cells > 0 and channel_keys:
+        any_pos = np.zeros(n_cells, dtype=bool)
+        for ch in channel_keys:
+            any_pos |= per_channel_values[ch] >= thresholds[ch]
+        any_fp_count = int(np.sum(any_pos))
+    overall_fp_percent = (100.0 * any_fp_count) / n_cells if n_cells > 0 else 0.0
+
+    return ControlCalibration(
+        control_name=str(control_name),
+        n_cells=n_cells,
+        quantile=q,
+        min_sigma_floor=floor_mult,
+        control_fp_percent=overall_fp_percent,
+        thresholds=thresholds,
+        channels=channel_results,
+        warnings=warnings,
+    )
+
+
+# ---- 2A. Build Spillover Matrix ----
+
+
+def _is_identity_array(mat: np.ndarray, tol: float = IDENTITY_TOL) -> bool:
+    if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+        return False
+    return bool(np.all(np.abs(mat - np.eye(mat.shape[0], dtype=np.float64)) <= tol))
+
+
+def _matrix_inf_norm(mat: np.ndarray) -> float:
+    return float(np.max(np.sum(np.abs(mat), axis=1))) if mat.size else 0.0
+
+
+def _invert_and_validate(mat: np.ndarray) -> Tuple[float, np.ndarray]:
+    if mat.ndim != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] == 0:
+        raise ValueError("Spillover matrix must be a non-empty square matrix.")
+    det = float(np.linalg.det(mat))
+    if not math.isfinite(det) or abs(det) < SINGULAR_DET_EPS:
+        raise ValueError(f"Spillover matrix is singular or nearly singular (det={det}); cannot invert.")
+    inv = np.linalg.inv(mat)
+    return det, inv
+
+
+def build_spillover_matrix(
+    channels: Sequence[str],
+    coeffs: Optional[Mapping[str, Any]] = None,
+) -> SpilloverMatrix:
+    """Build a K x K spillover matrix ``M`` and its exact inverse ``M^-1``.
+
+    Convention:
+        ``M[i, i] = 1.0``
+        ``M[target, source] = spillover_fraction`` (e.g. ``coeffs["GFP->RFP"] = 0.12`` means 12%
+        of GFP signal leaks into RFP, so ``S_raw = M @ S_true`` and ``S_comp = M^-1 @ S_raw``).
+    """
+    ch_list = [str(c) for c in channels]
+    if not ch_list:
+        raise ValueError("channels must be a non-empty sequence of channel keys.")
+    if len(set(ch_list)) != len(ch_list):
+        raise ValueError(f"Duplicate channel keys in spillover matrix: {ch_list}")
+
+    index_of = {ch: i for i, ch in enumerate(ch_list)}
+    k = len(ch_list)
+    mat = np.eye(k, dtype=np.float64)
+    warnings: List[str] = []
+    normalized_coeffs: Dict[str, float] = {}
+
+    def assign_coeff(src: str, tgt: str, raw_val: Any) -> None:
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Spillover coefficient for {src}->{tgt} must be finite, got {raw_val}") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Spillover coefficient for {src}->{tgt} must be finite, got {raw_val}")
+        if src not in index_of or tgt not in index_of:
+            warnings.append(f"Ignored spillover entry {src}->{tgt}: channel not in [{', '.join(ch_list)}].")
+            return
+        if src == tgt:
+            if abs(val - 1.0) > IDENTITY_TOL:
+                warnings.append(
+                    f"Ignored non-unit diagonal spillover entry {src}->{tgt} ({val}); diagonal is fixed at 1.0."
+                )
+            return
+        if val < 0.0 or val >= 1.0:
+            warnings.append(
+                f"Spillover coefficient {src}->{tgt} ({val}) is outside the typical physical range [0, 1)."
+            )
+        mat[index_of[tgt], index_of[src]] = val
+        normalized_coeffs[f"{src}->{tgt}"] = val
+
+    if coeffs is not None:
+        for key, value in coeffs.items():
+            key_str = str(key)
+            if "->" in key_str:
+                parts = key_str.split("->")
+                if len(parts) != 2:
+                    raise ValueError(f'Invalid spillover key "{key_str}"; expected "SOURCE->TARGET".')
+                assign_coeff(parts[0].strip(), parts[1].strip(), value)
+            elif isinstance(value, Mapping):
+                for tgt, v in value.items():
+                    assign_coeff(key_str.strip(), str(tgt).strip(), v)
+            else:
+                raise ValueError(f'Invalid spillover key "{key_str}"; expected "SOURCE->TARGET".')
+
+    det, inv = _invert_and_validate(mat)
+    cond = _matrix_inf_norm(mat) * _matrix_inf_norm(inv)
+    if cond > HIGH_CONDITION_WARN:
+        warnings.append(
+            f"High spillover matrix condition number ({cond:.2f}); compensation may amplify measurement noise."
+        )
+
+    return SpilloverMatrix(
+        channels=ch_list,
+        coeffs=normalized_coeffs,
+        matrix=mat.tolist(),
+        inverse=inv.tolist(),
+        determinant=det,
+        condition_number=cond,
+        is_identity=_is_identity_array(mat),
+        warnings=warnings,
+    )
+
+
+# ---- 2B. Estimate Spillover From Single-Stain Control ----
+
+
+def estimate_spillover_from_single_stain(
+    cells: Sequence[Any],
+    source_channel: str,
+    target_channels: Union[str, Sequence[str]],
+    positive_threshold: Optional[float],
+    min_positive_cells: int = 5,
+    clamp_max: float = 0.95,
+    use_raw: bool = True,
+) -> SpilloverEstimate:
+    """Estimate spillover coefficients from a single-stained control (e.g. GFP-only cells).
+
+    Computes ``median((target - target_neg_med) / (source - source_neg_med))`` over positive cells
+    (``source >= positive_threshold`` and ``source - source_neg_med > 1e-6``), clamped to
+    ``[0, clamp_max]``.
+    """
+    src_ch = str(source_channel)
+    if isinstance(target_channels, str):
+        raw_targets = [target_channels]
+    else:
+        raw_targets = list(target_channels)
+    targets = [str(t) for t in raw_targets if str(t) != src_ch]
+
+    included = [c for c in cells if _is_cell_included(c)]
+    n_cells = len(included)
+    warnings: List[str] = []
+
+    src_vals = np.array([_get_cell_intensity(c, src_ch, use_raw=use_raw) for c in included], dtype=np.float64)
+
+    if positive_threshold is None:
+        med, mad = median_mad(src_vals)
+        threshold = med + 3.0 * max(mad, MIN_SIGMA_FLOOR_ABS)
+    else:
+        threshold = float(positive_threshold)
+        if not math.isfinite(threshold):
+            raise ValueError(f"positive_threshold must be finite, got {positive_threshold}")
+
+    pos_indices = [i for i in range(n_cells) if src_vals[i] >= threshold]
+    neg_indices = [i for i in range(n_cells) if src_vals[i] < threshold]
+
+    if len(pos_indices) < min_positive_cells:
+        warnings.append(
+            f"Only {len(pos_indices)} positive {src_ch} cells found above threshold {threshold:.2f} "
+            f"(recommended >= {min_positive_cells})."
+        )
+
+    if neg_indices:
+        source_neg_med = linear_quantile(src_vals[neg_indices], 0.5)
+    else:
+        source_neg_med = 0.0
+        if n_cells > 0:
+            warnings.append(
+                f"No negative {src_ch} reference cells below threshold {threshold:.2f}; using 0.0 baseline."
+            )
+
+    coeffs: Dict[str, float] = {}
+    details: Dict[str, SpilloverChannelEstimate] = {}
+
+    for tgt_ch in targets:
+        if neg_indices:
+            neg_tgt = np.array(
+                [_get_cell_intensity(included[i], tgt_ch, use_raw=use_raw) for i in neg_indices],
+                dtype=np.float64,
+            )
+            target_neg_med = linear_quantile(neg_tgt, 0.5)
+        else:
+            target_neg_med = 0.0
+
+        slopes: List[float] = []
+        for idx in pos_indices:
+            denom = float(src_vals[idx] - source_neg_med)
+            if denom <= 1e-6:
+                continue
+            tgt_val = _get_cell_intensity(included[idx], tgt_ch, use_raw=use_raw)
+            slopes.append((tgt_val - target_neg_med) / denom)
+
+        if slopes:
+            raw_slope, slope_mad = median_mad(slopes)
+        else:
+            raw_slope, slope_mad = 0.0, 0.0
+
+        coefficient = raw_slope
+        if coefficient < 0.0:
+            coefficient = 0.0
+        elif coefficient > clamp_max:
+            warnings.append(
+                f"Estimated spillover {src_ch}->{tgt_ch} ({raw_slope:.4f}) exceeded {clamp_max}; clamped to {clamp_max}."
+            )
+            coefficient = float(clamp_max)
+
+        coeffs[f"{src_ch}->{tgt_ch}"] = coefficient
+        details[tgt_ch] = SpilloverChannelEstimate(
+            coefficient=coefficient,
+            raw_slope=raw_slope,
+            slope_mad=slope_mad,
+            source_neg_median=source_neg_med,
+            target_neg_median=target_neg_med,
+            n_positive=len(slopes),
+            n_negative=len(neg_indices),
+        )
+
+    return SpilloverEstimate(
+        source_channel=src_ch,
+        target_channels=targets,
+        positive_threshold=threshold,
+        n_cells=n_cells,
+        n_positive=len(pos_indices),
+        n_negative=len(neg_indices),
+        coeffs=coeffs,
+        details=details,
+        warnings=warnings,
+    )
+
+
+# ---- 2C. Apply Spillover Compensation & Restore Raw ----
+
+
+def restore_raw_intensities(
+    cells: Sequence[Any],
+    channels: Optional[Sequence[str]] = None,
+) -> List[Any]:
+    """Restore original raw intensities (``fl_raw``) bit-for-bit on every cell."""
+    out = list(cells)
+    for cell in out:
+        if cell is None:
+            continue
+        fl_raw = cell.get("fl_raw") if isinstance(cell, Mapping) else getattr(cell, "fl_raw", None)
+        if not isinstance(fl_raw, Mapping):
+            continue
+        keys = [str(c) for c in channels] if channels is not None and len(channels) > 0 else list(fl_raw.keys())
+        for ch in keys:
+            if ch in fl_raw:
+                _write_cell_intensity(cell, ch, fl_raw[ch])
+    return out
+
+
+def apply_spillover_compensation(
+    cells: Sequence[Any],
+    channels: Optional[Sequence[str]],
+    spillover_matrix: Optional[Union[SpilloverMatrix, Mapping[str, Any], np.ndarray, Sequence[Sequence[float]]]],
+    in_place: bool = True,
+    restore_raw: bool = False,
+) -> List[Any]:
+    """Apply ``S_comp = M^-1 @ S_raw`` to each cell while preserving ``fl_raw``.
+
+    Passing ``spillover_matrix=None``, an identity matrix, or ``restore_raw=True`` restores
+    ``fl_raw`` bit-for-bit with zero floating-point drift.
+    """
+    target_cells = list(cells) if in_place else [copy.deepcopy(c) for c in cells]
+
+    matrix_channels: Optional[List[str]] = (
+        [str(c) for c in channels] if channels is not None and len(channels) > 0 else None
+    )
+    inverse: Optional[np.ndarray] = None
+    turn_off = restore_raw or spillover_matrix is None
+
+    if not turn_off:
+        if isinstance(spillover_matrix, SpilloverMatrix):
+            sm_channels = list(spillover_matrix.channels)
+            if matrix_channels is not None:
+                provided = set(matrix_channels)
+                for ch in sm_channels:
+                    if ch not in provided:
+                        raise ValueError(
+                            f'SpilloverMatrix channel "{ch}" is missing from provided channels {matrix_channels}.'
+                        )
+            matrix_channels = sm_channels
+            if spillover_matrix.is_identity:
+                turn_off = True
+            else:
+                inverse = np.asarray(spillover_matrix.inverse, dtype=np.float64)
+        elif isinstance(spillover_matrix, Mapping) and "inverse" in spillover_matrix:
+            sm_channels = [str(c) for c in spillover_matrix.get("channels", matrix_channels or [])]
+            inv_arr = np.asarray(spillover_matrix["inverse"], dtype=np.float64)
+            if len(sm_channels) != inv_arr.shape[0]:
+                raise ValueError("SpilloverMatrix channels do not match inverse dimensions.")
+            if matrix_channels is not None:
+                provided = set(matrix_channels)
+                for ch in sm_channels:
+                    if ch not in provided:
+                        raise ValueError(
+                            f'SpilloverMatrix channel "{ch}" is missing from provided channels {matrix_channels}.'
+                        )
+            matrix_channels = sm_channels
+            mat_arr = np.asarray(spillover_matrix.get("matrix", inv_arr), dtype=np.float64)
+            if spillover_matrix.get("is_identity") is True or _is_identity_array(mat_arr):
+                turn_off = True
+            else:
+                inverse = inv_arr
+        else:
+            raw_mat = np.asarray(spillover_matrix, dtype=np.float64)
+            if matrix_channels is None:
+                matrix_channels = _infer_channels(target_cells)
+            if raw_mat.ndim != 2 or raw_mat.shape[0] != raw_mat.shape[1] or raw_mat.shape[0] != len(matrix_channels):
+                raise ValueError(
+                    f"Raw spillover matrix shape {raw_mat.shape} does not match channels length ({len(matrix_channels)})."
+                )
+            if _is_identity_array(raw_mat):
+                turn_off = True
+            else:
+                _, inverse = _invert_and_validate(raw_mat)
+
+    all_channels: List[str] = []
+    if channels is not None and len(channels) > 0:
+        for ch in channels:
+            s = str(ch)
+            if s not in all_channels:
+                all_channels.append(s)
+    if matrix_channels is not None:
+        for ch in matrix_channels:
+            if ch not in all_channels:
+                all_channels.append(ch)
+    if not all_channels:
+        all_channels = _infer_channels(target_cells)
+
+    if turn_off:
+        for cell in target_cells:
+            if cell is None:
+                continue
+            _snapshot_cell_raw(cell, all_channels)
+        return restore_raw_intensities(target_cells, all_channels if all_channels else None)
+
+    assert matrix_channels is not None and inverse is not None
+    k = len(matrix_channels)
+    extra_channels = [ch for ch in all_channels if ch not in matrix_channels]
+
+    for cell in target_cells:
+        if cell is None:
+            continue
+        fl_raw = _snapshot_cell_raw(cell, all_channels)
+        raw_vec = np.array([fl_raw[ch] for ch in matrix_channels], dtype=np.float64)
+        comp_vec = inverse @ raw_vec
+        for i, ch in enumerate(matrix_channels):
+            _write_cell_intensity(cell, ch, float(comp_vec[i]))
+        for ch in extra_channels:
+            _write_cell_intensity(cell, ch, fl_raw[ch])
+
+    return target_cells

@@ -46,6 +46,33 @@ function resolveSelectedSquares(selected, mode) {
   return valid.length ? valid : defaults;
 }
 
+/** A square with less than this fraction in view is clipped. */
+const MIN_COVERAGE = 0.92;
+/** Smallest visible fraction used as a divisor, so a sliver cannot blow up the concentration. */
+const MIN_EFFECTIVE_COVERAGE = 0.05;
+
+/** Squares to count once clipping is known. Clipped squares are used only when no square is complete. */
+function resolveVisibleSquares(selected, cal, coverages) {
+  const all = coverages.map((_, i) => i);
+  const isIntact = (i) => coverages[i] >= MIN_COVERAGE;
+  const intact = all.filter(isIntact);
+  if (!intact.length) {
+    const best = Math.max(...coverages);
+    return all.filter((i) => coverages[i] >= best * 0.5);
+  }
+  if (cal.is_partial_grid) {
+    const chosen = [...new Set(selected || [])].sort((a, b) => a - b);
+    const valid = chosen.filter(isIntact);
+    return valid.length ? valid : intact;
+  }
+  const squares = resolveSelectedSquares(selected, cal.grid_mode);
+  const valid = squares.filter(isIntact);
+  if (valid.length === squares.length) return squares;
+  // One corner left of the default four is too little to go on.
+  const isDefault = squares.join() === gridLayout(cal.grid_mode).defaults.join();
+  return valid.length >= (isDefault ? 2 : 1) ? valid : intact;
+}
+
 export function defaultParams(overrides = {}) {
   return {
     min_cell_diameter_um: 6.0,
@@ -68,7 +95,7 @@ export function defaultParams(overrides = {}) {
     enable_grid_suppression: true,
     auto_deskew: true,
     manual_px_per_micron: null,
-    selected_squares: overrides.grid_mode === "center_5x5_1mm" ? [0, 4, 12, 20, 24] : [0, 2, 6, 8],
+    selected_squares: null,
     max_processing_dim: 1200,
     min_focus_score: 25.0,
     max_glare_ratio: 0.12,
@@ -544,6 +571,7 @@ function analyzeGrid(prep, params) {
   const invScale = 1 / Math.max(scale, 1e-6);
   let autoDetected = false;
   let confidence = 0;
+  let subsPerMm = 4; // sub-squares along 1 mm in single_square_1mm mode
   let pxPerUmOrig = 0;
 
   if (params.manual_px_per_micron && params.manual_px_per_micron > 0) {
@@ -553,8 +581,9 @@ function analyzeGrid(prep, params) {
     const ratio = subSpacingWork / minDim;
     let largeSqWork;
     if (params.grid_mode === "single_square_1mm") {
-      if (ratio >= 0.08 && ratio <= 0.32) largeSqWork = subSpacingWork * 4;
-      else if (ratio >= 0.04 && ratio < 0.08) largeSqWork = subSpacingWork * 5;
+      // Above 0.32 the frame is narrower than the 1 mm square, so these are still its 0.25 mm rulings.
+      if (ratio >= 0.08 && ratio <= 0.48) largeSqWork = subSpacingWork * 4;
+      else if (ratio >= 0.04 && ratio < 0.08) { largeSqWork = subSpacingWork * 5; subsPerMm = 5; }
       else largeSqWork = subSpacingWork;
     } else if (params.grid_mode === "full_grid_3mm") {
       largeSqWork = (ratio >= 0.05 && ratio <= 0.14) ? subSpacingWork * 4 : subSpacingWork;
@@ -601,6 +630,36 @@ function analyzeGrid(prep, params) {
     if (Math.abs(spanH - gridHOrig) <= gridHOrig * 0.35) originY = hLines[0] * invScale;
   }
 
+  const scaleKnown = autoDetected || params.manual_px_per_micron > 0;
+  const isSingle = params.grid_mode === "single_square_1mm";
+  if (scaleKnown && params.grid_mode !== "free_fov") {
+    // With an edge out of view, the first visible line is not the edge of the grid.
+    const spacing = autoDetected ? subSpacingWork : 250 * pxPerUmOrig * scale;
+    const steps = Math.round((gridWOrig * scale) / spacing);
+    const clippedX = clippedOrigin(vLines, spacing, steps, fovMask, w, h, false, isSingle);
+    const clippedY = clippedOrigin(hLines, spacing, steps, fovMask, w, h, true, isSingle);
+    if (clippedX !== null) originX = clippedX * invScale;
+    if (clippedY !== null) originY = clippedY * invScale;
+  }
+
+  const n = gridLayout(params.grid_mode).n;
+  const stepPx = gridWOrig / n;
+  let coverages = params.grid_mode === "free_fov"
+    ? [1] // the visible area is measured directly, through fov_area_fraction
+    : squareCoverages(latticeRects(originX, originY, stepPx, stepPx, n, n), prep);
+  let partial = null;
+  if (isSingle && scaleKnown && coverages[0] < MIN_COVERAGE) {
+    const nominal = (1000 / subsPerMm) * pxPerUmOrig;
+    const ax = latticeAxis(vLines, nominal * scale, originX * scale, prep.origW * scale);
+    const ay = latticeAxis(hLines, nominal * scale, originY * scale, prep.origH * scale);
+    const [x0, y0, dx, dy] = [ax.origin, ay.origin, ax.step, ay.step].map((v) => Math.round(v * invScale * 100) / 100);
+    const cov = squareCoverages(latticeRects(x0, y0, dx, dy, ay.count, ax.count), prep);
+    if (cov.some((c) => c >= MIN_COVERAGE)) {
+      partial = { rows: ay.count, cols: ax.count, area: 1 / (subsPerMm * subsPerMm), x0, y0, dx, dy };
+      coverages = cov;
+    }
+  }
+
   let hasGrid = false;
   for (let i = 0; i < count; i++) if (gridMask[i]) { hasGrid = true; break; }
   const inpaintedLuma = params.enable_grid_suppression && hasGrid
@@ -622,10 +681,110 @@ function analyzeGrid(prep, params) {
       v_line_positions: vLines.map((x) => Math.round(x * invScale * 10) / 10),
       sub_spacing_px: subSpacingWork !== null ? Math.round(subSpacingWork * invScale * 100) / 100 : null,
       large_square_px: Math.round(largeSqOrig * 100) / 100,
+      fov_area_fraction: Math.round(prep.fovCoverage * 10000) / 10000,
+      // Too little of the 1 mm square is in view, so its complete sub-squares are counted instead.
+      is_partial_grid: partial !== null,
+      sub_grid_rows: partial?.rows ?? 0,
+      sub_grid_cols: partial?.cols ?? 0,
+      sub_square_area_mm2: partial?.area ?? 0,
+      sub_square_origin_x: partial?.x0 ?? 0,
+      sub_square_origin_y: partial?.y0 ?? 0,
+      sub_square_step_x: partial?.dx ?? 0,
+      sub_square_step_y: partial?.dy ?? 0,
+      // Visible fraction of each counting square, row by row, kept so recounts need no mask.
+      square_coverages: coverages,
     },
     gridMask,
     inpaintedLuma,
   };
+}
+
+/** Squares of a rows x cols lattice as [x0, y0, x1, y1], row by row. */
+function latticeRects(x0, y0, dx, dy, rows, cols) {
+  return Array.from({ length: rows * cols }, (_, i) => {
+    const x = x0 + (i % cols) * dx, y = y0 + Math.floor(i / cols) * dy;
+    return [x, y, x + dx, y + dy];
+  });
+}
+
+/** Fraction of each square (original px) that lies inside both the image and the eyepiece view. */
+function squareCoverages(rects, prep) {
+  const { w, h, origW, origH, fovMask, vignetteDetected } = prep;
+  return rects.map(([x0, y0, x1, y1]) => {
+    const cx0 = Math.max(0, x0), cy0 = Math.max(0, y0), cx1 = Math.min(origW, x1), cy1 = Math.min(origH, y1);
+    if (cx1 <= cx0 || cy1 <= cy0) return 0;
+    let cov = ((cx1 - cx0) * (cy1 - cy0)) / ((x1 - x0) * (y1 - y0));
+    if (vignetteDetected) {
+      const ix0 = Math.floor((cx0 * w) / origW), ix1 = Math.max(ix0 + 1, Math.min(w, Math.round((cx1 * w) / origW)));
+      const iy0 = Math.floor((cy0 * h) / origH), iy1 = Math.max(iy0 + 1, Math.min(h, Math.round((cy1 * h) / origH)));
+      let on = 0;
+      for (let y = iy0; y < iy1; y++) for (let x = ix0; x < ix1; x++) on += fovMask[y * w + x];
+      cov *= on / ((ix1 - ix0) * (iy1 - iy0));
+    }
+    return Math.round(cov * 10000) / 10000;
+  });
+}
+
+/** Evenly spaced lattice through the detected lines: { phase, step, lo, hi }, or null if fewer than two fit. */
+function fitLattice(lines, spacing) {
+  const steps = (d) => Math.round(d / spacing);
+  let best = [];
+  for (const a of lines) {
+    const fit = lines.filter((b) => Math.abs(b - a - steps(b - a) * spacing) <= spacing * 0.12);
+    if (fit.length > best.length) best = fit;
+  }
+  if (best.length < 2) return null;
+  const lo = best[0], hi = best[best.length - 1];
+  const slopes = [];
+  for (const a of best) for (const b of best) if (steps(b - a) > 0) slopes.push((b - a) / steps(b - a));
+  let step = slopes.length ? medianNumber(slopes) : spacing;
+  if (Math.abs(step - spacing) > spacing * 0.05) step = spacing;
+  // The median sets the phase because a triple border line can be picked up a few pixels off.
+  const phase = lo + medianNumber(best.map((b) => b - lo - steps(b - lo) * step));
+  return { phase, step, lo, hi };
+}
+
+/** Sub-square lattice covering [0, dim]: starts at or before 0 and leaves no slivers at either end. */
+function latticeAxis(lines, spacing, fallbackPhase, dim) {
+  const { phase, step } = fitLattice(lines, spacing) || { phase: fallbackPhase, step: spacing };
+  const origin = phase - Math.ceil(phase / step - 0.02) * step;
+  return { origin, step, count: Math.max(1, Math.ceil((dim - origin) / step - 0.02)) };
+}
+
+/**
+ * Grid origin along one axis when the visible lines span less than the full grid because an edge is out
+ * of view. Null when nothing shows that, including when a line is missing where it could have been seen.
+ * If both edges may be out of view, `leastCovered` picks the placement with the least grid in frame;
+ * otherwise the most central one is used.
+ */
+function clippedOrigin(lines, spacing, steps, fovMask, w, h, horizontal, leastCovered) {
+  const lattice = fitLattice(lines, spacing);
+  if (!lattice) return null;
+  const { step, lo, hi } = lattice;
+  const missing = steps - Math.round((hi - lo) / step);
+  if (missing <= 0) return null;
+
+  const dim = horizontal ? h : w, len = horizontal ? w : h;
+  const outOfView = (pos) => {
+    const p = Math.round(pos);
+    if (p < step * 0.04 || p > dim - 1 - step * 0.04) return true;
+    let on = 0;
+    for (let k = 0; k < len; k++) on += horizontal ? fovMask[p * w + k] : fovMask[k * w + p];
+    return on < Math.max(32, len * 0.28); // findAxisLines ignores shorter lines
+  };
+  const before = outOfView(lo - step), after = outOfView(hi + step);
+  if (!before && !after) return null;
+  if (!after) return hi - steps * step;
+  if (!before) return lo;
+
+  const size = steps * step;
+  let best = null, bestCost = Infinity;
+  for (let k = 0; k <= missing; k++) {
+    const o = lo - k * step;
+    const cost = leastCovered ? Math.min(dim, o + size) - Math.max(0, o) : Math.abs(o + size / 2 - dim / 2);
+    if (cost < bestCost - 1e-6) { bestCost = cost; best = o; }
+  }
+  return best;
 }
 
 /** First line of the most central pair spaced one full grid apart, or null. */
@@ -1390,6 +1549,11 @@ function nmsCircles(cells, iouThresh) {
 /** Square index for a point: top and left edges belong to the square, bottom and right do not. */
 export function mapToSquare(xPx, yPx, cal) {
   if (cal.grid_mode === "free_fov") return 0;
+  if (cal.is_partial_grid) {
+    const c = Math.floor((xPx - cal.sub_square_origin_x) / cal.sub_square_step_x + 1e-9);
+    const r = Math.floor((yPx - cal.sub_square_origin_y) / cal.sub_square_step_y + 1e-9);
+    return c < 0 || r < 0 || c >= cal.sub_grid_cols || r >= cal.sub_grid_rows ? null : r * cal.sub_grid_cols + c;
+  }
   const { n, squareUm } = gridLayout(cal.grid_mode);
   const squarePx = Math.max(cal.px_per_micron, 1e-6) * squareUm;
   // The epsilon keeps a point exactly on an edge from rounding into the square before it.
@@ -1410,8 +1574,23 @@ function robustInliers(values, threshold = 2.8) {
 export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
   const { n: nGrid, squareUm } = gridLayout(cal.grid_mode);
   const isCenter5x5 = cal.grid_mode === "center_5x5_1mm";
-  const totalSquares = nGrid * nGrid;
-  const selectedSet = new Set(resolveSelectedSquares(params.selected_squares, cal.grid_mode));
+  const isPartial = !!cal.is_partial_grid;
+  const nCols = isPartial ? cal.sub_grid_cols : nGrid;
+  const totalSquares = isPartial ? cal.sub_grid_rows * nCols : nGrid * nGrid;
+  // Records saved before coverage existed, and calibrations built elsewhere, count as fully visible.
+  let coverages = Array.from({ length: totalSquares }, (_, i) => cal.square_coverages?.[i] ?? 1);
+  if (cal.square_coverages && cal.grid_mode !== "free_fov") {
+    // The grid can be dragged after analysis: never treat a square that left the image as complete.
+    const rects = isPartial
+      ? latticeRects(cal.sub_square_origin_x, cal.sub_square_origin_y, cal.sub_square_step_x, cal.sub_square_step_y, cal.sub_grid_rows, nCols)
+      : latticeRects(cal.origin_x, cal.origin_y, cal.grid_width_px / nGrid, cal.grid_height_px / nGrid, nGrid, nGrid);
+    const inFrame = squareCoverages(rects, { origW: imageWidth, origH: imageHeight });
+    coverages = coverages.map((c, i) => Math.min(c, inFrame[i]));
+  }
+  const isClipped = (i) => coverages[i] < MIN_COVERAGE;
+  // When no square is complete, clipped ones are counted over their visible area.
+  const visible = (i) => (isClipped(i) ? Math.max(coverages[i], MIN_EFFECTIVE_COVERAGE) : 1);
+  const selectedSet = new Set(resolveVisibleSquares(params.selected_squares, cal, coverages));
 
   const liveBySq = new Array(totalSquares).fill(0);
   const deadBySq = new Array(totalSquares).fill(0);
@@ -1429,47 +1608,65 @@ export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
 
   const selectedIndices = [...selectedSet].sort((a, b) => a - b);
   const selectedTotals = selectedIndices.map((i) => liveBySq[i] + deadBySq[i]);
-  const inliers = robustInliers(selectedTotals, 2.8);
+  // Sub-squares of a partial grid hold too few cells for an outlier test.
+  const inliers = isPartial ? selectedTotals.map(() => true) : robustInliers(selectedIndices.map((i, k) => selectedTotals[k] / visible(i)), 2.8);
   const outlierSet = new Set();
   selectedIndices.forEach((idx, k) => { if (!inliers[k]) outlierSet.add(idx); });
 
   const per_square = [];
   for (let idx = 0; idx < totalSquares; idx++) {
+    const row = Math.floor(idx / nCols), col = idx % nCols;
     per_square.push({
       index: idx,
-      row: Math.floor(idx / nGrid),
-      col: idx % nGrid,
+      row,
+      col,
       live: liveBySq[idx],
       dead: deadBySq[idx],
       total: liveBySq[idx] + deadBySq[idx],
       selected: selectedSet.has(idx),
       is_outlier: outlierSet.has(idx),
+      is_clipped: isClipped(idx),
+      fov_coverage: Math.round(coverages[idx] * 1000) / 1000,
     });
+    if (isPartial) {
+      const r2 = (v) => Math.round(v * 100) / 100;
+      const { sub_square_origin_x: ox, sub_square_origin_y: oy, sub_square_step_x: dx, sub_square_step_y: dy } = cal;
+      Object.assign(per_square[idx], {
+        x0: r2(ox + col * dx), y0: r2(oy + row * dy), x1: r2(ox + (col + 1) * dx), y1: r2(oy + (row + 1) * dy),
+      });
+    }
   }
 
   const includedLive = selectedIndices.reduce((s, i) => s + liveBySq[i], 0);
   const includedDead = selectedIndices.reduce((s, i) => s + deadBySq[i], 0);
   const includedTotal = includedLive + includedDead;
 
-  let meanPerSq = 0, squaresCounted = 1;
+  let meanPerSq = 0, squaresCounted = 1, countedAreaMm2 = 0;
   if (cal.grid_mode === "free_fov") {
     const ppm = Math.max(cal.px_per_micron, 1e-6);
-    const areaMm2 = (imageWidth / (ppm * 1000)) * (imageHeight / (ppm * 1000));
-    meanPerSq = includedTotal / Math.max(areaMm2, 1e-4);
+    const areaMm2 = (imageWidth / (ppm * 1000)) * (imageHeight / (ppm * 1000)) * Math.max(cal.fov_area_fraction ?? 1, 0.1);
+    countedAreaMm2 = Math.max(areaMm2, 1e-4);
+    meanPerSq = includedTotal / countedAreaMm2;
     squaresCounted = 1;
+  } else if (isPartial) {
+    countedAreaMm2 = selectedIndices.reduce((s, i) => s + visible(i), 0) * cal.sub_square_area_mm2;
+    meanPerSq = includedTotal / Math.max(countedAreaMm2, 1e-4);
+    squaresCounted = selectedIndices.length;
   } else {
     // Small squares hold few cells, so an uneven or empty one is flagged but still counted.
-    const keptCounts = selectedIndices.filter((i) => isCenter5x5 || !outlierSet.has(i)).map((i) => liveBySq[i] + deadBySq[i]);
-    const used = keptCounts.length >= 2 ? keptCounts : selectedTotals;
-    meanPerSq = used.reduce((a, b) => a + b, 0) / Math.max(used.length, 1);
+    const kept = selectedIndices.filter((i) => isCenter5x5 || !outlierSet.has(i));
+    const used = kept.length >= 2 ? kept : selectedIndices;
+    const usedArea = used.reduce((s, i) => s + visible(i), 0);
+    meanPerSq = used.reduce((s, i) => s + liveBySq[i] + deadBySq[i], 0) / Math.max(usedArea, MIN_EFFECTIVE_COVERAGE);
     squaresCounted = used.length;
+    countedAreaMm2 = usedArea * (squareUm / 1000) ** 2;
   }
 
   const chamber = CHAMBER_SPECS[params.chamber_type] || CHAMBER_SPECS.neubauer_improved;
   const customDepth = Number(params.custom_depth_mm);
   const hasCustomDepth = Number.isFinite(customDepth) && customDepth > 0;
   const depthMm = hasCustomDepth ? customDepth : chamber.depth_mm;
-  // 1 mm² x depth in mm = µL; 1000 µL = 1 mL. free_fov is already expressed per mm².
+  // 1 mm² x depth in mm = µL; 1000 µL = 1 mL. free_fov and partial grids are already per mm².
   const squaresPerMm2 = (1000 / squareUm) ** 2;
   const conc = (meanPerSq * squaresPerMm2 * 1000 / depthMm) * params.dilution_factor;
   const vLive = includedTotal > 0 ? includedLive : totalLive;
@@ -1486,17 +1683,31 @@ export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
     ciHigh = conc + 1.96 * se;
   }
 
+  const clippedSquares = coverages.filter((_, i) => isClipped(i)).length;
+  const countedClipped = selectedIndices.filter(isClipped).length;
   const warnings = [];
+  if (isPartial) {
+    const side = Math.sqrt(cal.sub_square_area_mm2);
+    warnings.push(`Partial grid: the 1 mm square is not fully in view. Counted ${squaresCounted} sub-square${squaresCounted === 1 ? "" : "s"} of ${side}×${side} mm (${countedAreaMm2.toFixed(3)} mm²).`);
+  } else if (clippedSquares && !countedClipped) {
+    warnings.push(`${clippedSquares} of ${totalSquares} squares ${clippedSquares === 1 ? "is" : "are"} cut off by the image or eyepiece edge and not counted.`);
+  }
+  if (countedClipped) {
+    warnings.push(totalSquares === 1
+      ? `Only ${Math.round(coverages[0] * 100)}% of the 1 mm square is in view; counted over the visible area.`
+      : "No square is fully in view; counted over the visible area.");
+  }
   let densityStatus = "optimal";
+  const unit = isPartial ? "mm²" : "sq";
   // The 5x5 squares suit small, dense cells: a standard 1:200 red cell count gives about 100 in each.
   const [lowMean, highMean, ideal] = isCenter5x5 ? [5, 150, "10–120"] : [20, 200, "25–150"];
   if (meanPerSq === 0) densityStatus = "low";
   else if (meanPerSq < lowMean) {
     densityStatus = "low";
-    warnings.push(`Low density (${meanPerSq.toFixed(1)}/sq; ideal ${ideal}).`);
+    warnings.push(`Low density (${meanPerSq.toFixed(1)}/${unit}; ideal ${ideal}).`);
   } else if (meanPerSq > highMean) {
     densityStatus = "high";
-    warnings.push(`High density (${meanPerSq.toFixed(1)}/sq; consider diluting).`);
+    warnings.push(`High density (${meanPerSq.toFixed(1)}/${unit}; consider diluting).`);
   }
   if (outlierSet.size) warnings.push("Uneven counts across squares; gently resuspend.");
 
@@ -1511,13 +1722,16 @@ export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
     // Live and dead cannot be told apart without color. The flag lives on the calibration so that
     // recounting after an edit keeps it.
     viability_available: !cal.is_grayscale,
-    // Mean per counted square: 1 mm², or 0.04 mm² in center_5x5_1mm mode.
+    // Mean per counted square: 1 mm², or 0.04 mm² in center_5x5_1mm mode. Partial grids report it per mm².
     mean_per_large_square: Math.round(meanPerSq * 100) / 100,
     concentration_per_ml: Math.round(conc * 10) / 10,
     poisson_cv_percent: Math.round(cvPct * 100) / 100,
     concentration_ci95_low: Math.round(ciLow * 10) / 10,
     concentration_ci95_high: Math.round(ciHigh * 10) / 10,
     squares_counted: squaresCounted,
+    counted_area_mm2: Math.round(countedAreaMm2 * 10000) / 10000,
+    is_partial_grid: isPartial,
+    clipped_squares: clippedSquares,
     dilution_factor: params.dilution_factor,
     chamber_type: params.chamber_type,
     chamber_depth_mm: depthMm,

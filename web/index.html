@@ -231,7 +231,7 @@
                 <span class="stat-num mono" id="deadCount">--</span>
               </div>
               <div class="stat-item">
-                <span class="stat-label">Per sq</span>
+                <span class="stat-label" id="meanLabel">Per sq</span>
                 <span class="stat-num mono" id="meanPerSq">--</span>
               </div>
               <div class="stat-item">
@@ -251,10 +251,29 @@
           </div>
 
           <div class="section-block fl-only hidden" id="thresholdBlock">
-            <div class="section-title">Thresholds</div>
+            <div class="section-head">
+              <span class="section-title">Thresholds</span>
+              <button class="link-btn" id="setFlControlBtn" title="Lock thresholds from this unstained or wild-type control">Use as WT control</button>
+            </div>
+            <div class="control-gate-bar hidden" id="flControlBar">
+              <span class="control-gate-badge mono" id="flControlBadge"></span>
+              <button class="link-btn" id="clearFlControlBtn">Clear</button>
+            </div>
             <div id="thresholdList"></div>
             <div class="warnings-list" id="flWarnings"></div>
           </div>
+
+          <details class="fold-block fl-only hidden" id="spilloverFold">
+            <summary>
+              <span>Spillover compensation</span>
+              <span class="fold-meta mono" id="spilloverMeta">Off</span>
+            </summary>
+            <div id="spilloverSliders"></div>
+            <div class="spillover-footer">
+              <span class="muted">Live spectral unmixing</span>
+              <button class="link-btn" id="resetSpilloverBtn">Reset</button>
+            </div>
+          </details>
 
           <div class="section-block fl-only">
             <div class="section-head">
@@ -307,6 +326,10 @@
               <input id="nextNumInput" class="chip-num-input mono" type="text" inputmode="numeric" value="01" />
               <button class="link-btn" id="resetNumBtn" title="Start again at 01">Reset</button>
             </div>
+            <div class="fold-subrow">
+              <label class="switch-label"><input id="voiceReadoutToggle" class="switch" type="checkbox" role="switch" /><span>Voice readout</span></label>
+              <span class="muted">Spoken summary</span>
+            </div>
           </details>
 
           <details class="fold-block bf-only" id="poolCard">
@@ -331,7 +354,7 @@
             </div>
           </details>
 
-          <details class="fold-block bf-only">
+          <details class="fold-block bf-only" id="qcFold">
             <summary>
               <span>Image check</span>
               <span class="fold-meta" id="warningCount"></span>
@@ -342,6 +365,7 @@
               <div class="kv-row"><span>Glare</span><span class="mono" id="qcGlare">--</span></div>
               <div class="kv-row"><span>Lighting</span><span class="mono" id="qcUniform">--</span></div>
               <div class="kv-row"><span>Calibration</span><span class="mono" id="qcCal">--</span></div>
+              <div class="kv-row"><span>Median Ø</span><span class="mono" id="qcMedianDiam">--</span></div>
             </div>
             <div class="warnings-list" id="warningsList"></div>
           </details>
@@ -359,7 +383,8 @@
           </details>
         </div>
         <div class="save-bar">
-          <button id="saveSampleBtn" class="btn btn-primary btn-full" disabled>Save</button>
+          <button id="copySummaryBtn" class="btn btn-secondary" disabled title="Copy tab-separated summary row">Copy</button>
+          <button id="saveSampleBtn" class="btn btn-primary" disabled>Save</button>
         </div>
 
         <div class="tab-panel" id="tab-params">
@@ -443,6 +468,17 @@
               <input id="blueLabSlider" type="range" min="-18" max="-1" step="0.5" value="-4.5" />
             </div>
 
+            <div class="scope-profile-block bf-only">
+              <label class="field-label" for="scopeProfileSelect">Microscope profile</label>
+              <div class="scope-profile-row">
+                <select id="scopeProfileSelect" class="select-input">
+                  <option value="">Default</option>
+                </select>
+                <button id="deleteScopeProfileBtn" class="icon-btn" title="Delete profile" aria-label="Delete profile" disabled>✕</button>
+              </div>
+              <button id="calibrateDeadCellBtn" class="btn btn-secondary btn-full" disabled>Calibrate from dead cell</button>
+            </div>
+
             <label class="toggle-row"><input id="splitClumpsToggle" type="checkbox" checked /><span>Split touching cells</span></label>
             <label class="toggle-row bf-only"><input id="gridSuppressToggle" type="checkbox" checked /><span>Suppress grid lines</span></label>
 
@@ -451,57 +487,171 @@
         </div>
 
         <div class="tab-panel" id="tab-seeding">
-          <div class="section-block">
-            <div class="section-title">Plate</div>
-            <div class="chip-row">
-              <button class="chip-btn" data-plate="6,2.0,200000">6-well</button>
-              <button class="chip-btn" data-plate="12,1.0,100000">12-well</button>
-              <button class="chip-btn" data-plate="24,0.5,50000">24-well</button>
-              <button class="chip-btn" data-plate="96,0.1,10000">96-well</button>
-            </div>
-
-            <label class="field-label">Cells per well</label>
-            <input id="seedTargetInput" class="text-input mono" type="number" value="200000" min="100" step="10000" />
-
-            <div class="form-grid-2">
-              <div>
-                <label class="field-label">Wells</label>
-                <input id="seedWellsInput" class="text-input mono" type="number" value="6" min="1" max="384" />
-              </div>
-              <div>
-                <label class="field-label">Volume / well (mL)</label>
-                <input id="seedVolInput" class="text-input mono" type="number" value="2.0" min="0.02" step="0.1" />
-              </div>
-            </div>
-
-            <div class="form-grid-2">
-              <div>
-                <label class="field-label">Extra (%)</label>
-                <input id="seedOverageInput" class="text-input mono" type="number" value="10" min="0" max="50" step="5" />
-              </div>
-              <div class="bf-only" style="display:flex;align-items:flex-end;padding-bottom:6px;">
-                <label class="toggle-row"><input id="seedLiveOnly" type="checkbox" checked /><span>Live cells only</span></label>
-              </div>
+          <div class="subtab-bar">
+            <div class="segmented segmented-full" role="tablist" aria-label="Calculator">
+              <button class="seg-btn active" data-calc-tab="plating" role="tab" aria-selected="true">Plating</button>
+              <button class="seg-btn" data-calc-tab="resuspend" role="tab" aria-selected="false">Resuspend</button>
+              <button class="seg-btn" data-calc-tab="chromium" role="tab" aria-selected="false">10x scRNA</button>
             </div>
           </div>
 
-          <div class="section-block" id="seedingRecipe">
-            <div class="section-title">Mix</div>
-            <div class="recipe-grid">
-              <div class="recipe-tile primary">
-                <span>Cell suspension</span>
-                <strong class="mono" id="recipeCellVol">-- mL</strong>
+          <div class="calc-panel active" id="calc-plating">
+            <div class="section-block">
+              <div class="section-title">Plate</div>
+              <div class="chip-row">
+                <button class="chip-btn" data-plate="6,2.0,200000">6-well</button>
+                <button class="chip-btn" data-plate="12,1.0,100000">12-well</button>
+                <button class="chip-btn" data-plate="24,0.5,50000">24-well</button>
+                <button class="chip-btn" data-plate="96,0.1,10000">96-well</button>
               </div>
-              <div class="recipe-tile">
-                <span>Media</span>
-                <strong class="mono" id="recipeMediaVol">-- mL</strong>
+
+              <label class="field-label">Cells per well</label>
+              <input id="seedTargetInput" class="text-input mono" type="number" value="200000" min="100" step="10000" />
+
+              <div class="form-grid-2">
+                <div>
+                  <label class="field-label">Wells</label>
+                  <input id="seedWellsInput" class="text-input mono" type="number" value="6" min="1" max="384" />
+                </div>
+                <div>
+                  <label class="field-label">Volume / well (mL)</label>
+                  <input id="seedVolInput" class="text-input mono" type="number" value="2.0" min="0.02" step="0.1" />
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div>
+                  <label class="field-label">Extra (%)</label>
+                  <input id="seedOverageInput" class="text-input mono" type="number" value="10" min="0" max="50" step="5" />
+                </div>
+                <div class="bf-only" style="display:flex;align-items:flex-end;padding-bottom:6px;">
+                  <label class="toggle-row"><input id="seedLiveOnly" type="checkbox" checked /><span>Live cells only</span></label>
+                </div>
               </div>
             </div>
-            <div class="kv-list" style="margin-top:10px;">
-              <div class="kv-row"><span>Total cells</span><span class="mono" id="recipeTotalCells">--</span></div>
-              <div class="kv-row"><span>Total volume</span><span class="mono" id="recipeTotalVol">-- mL</span></div>
+
+            <div class="section-block" id="seedingRecipe">
+              <div class="section-title">Mix</div>
+              <div class="recipe-grid">
+                <div class="recipe-tile primary">
+                  <span>Cell suspension</span>
+                  <strong class="mono" id="recipeCellVol">-- mL</strong>
+                </div>
+                <div class="recipe-tile">
+                  <span>Media</span>
+                  <strong class="mono" id="recipeMediaVol">-- mL</strong>
+                </div>
+              </div>
+              <div class="kv-list" style="margin-top:10px;">
+                <div class="kv-row"><span>Total cells</span><span class="mono" id="recipeTotalCells">--</span></div>
+                <div class="kv-row"><span>Total volume</span><span class="mono" id="recipeTotalVol">-- mL</span></div>
+              </div>
+              <p class="hint-text" id="recipeGuidance" style="margin-top:8px;">Open a slide to calculate volumes.</p>
             </div>
-            <p class="hint-text" id="recipeGuidance" style="margin-top:8px;">Open a slide to calculate volumes.</p>
+          </div>
+
+          <div class="calc-panel" id="calc-resuspend">
+            <div class="section-block">
+              <div class="section-title">Pellet &amp; Cryovials</div>
+              <div class="chip-row">
+                <button class="chip-btn chip-sm" data-resusp-target="1000000">1e6/mL</button>
+                <button class="chip-btn chip-sm" data-resusp-target="5000000">5e6/mL</button>
+                <button class="chip-btn chip-sm" data-resusp-target="10000000">1e7/mL</button>
+              </div>
+              <div class="form-grid-2">
+                <div>
+                  <label class="field-label" for="resuspVolInput">Current volume (mL)</label>
+                  <input id="resuspVolInput" class="text-input mono" type="number" value="5.0" min="0.01" step="0.5" />
+                </div>
+                <div>
+                  <label class="field-label" for="resuspVialInput">Vial size (mL)</label>
+                  <input id="resuspVialInput" class="text-input mono" type="number" value="1.0" min="0.05" step="0.1" />
+                </div>
+              </div>
+              <label class="field-label" for="resuspTargetInput">Target conc (cells/mL)</label>
+              <input id="resuspTargetInput" class="text-input mono" type="number" value="1000000" min="1000" step="100000" />
+              <div class="bf-only" style="margin-top:6px;">
+                <label class="toggle-row"><input id="resuspLiveOnly" type="checkbox" checked /><span>Use live only</span></label>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="section-title">Resuspension plan</div>
+              <div class="recipe-grid">
+                <div class="recipe-tile primary">
+                  <span>Resuspend volume</span>
+                  <strong class="mono" id="resuspVolOut">-- mL</strong>
+                  <span class="mono stat-sub" id="resuspVolUlOut">-- µL</span>
+                </div>
+                <div class="recipe-tile">
+                  <span>Full vials</span>
+                  <strong class="mono" id="resuspVialsOut">--</strong>
+                  <span class="mono stat-sub" id="resuspExactVialsOut">-- exact</span>
+                </div>
+              </div>
+              <div class="kv-list" style="margin-top:10px;">
+                <div class="kv-row"><span>Total cells</span><span class="mono" id="resuspTotalCells">--</span></div>
+                <div class="kv-row"><span>Direct dilution</span><span class="mono" id="resuspDirectOut">--</span></div>
+              </div>
+              <p class="hint-text" id="resuspGuidance" style="margin-top:8px;">Open a slide to plan pellet resuspension.</p>
+              <div class="warnings-list" id="resuspWarnings"></div>
+            </div>
+          </div>
+
+          <div class="calc-panel" id="calc-chromium">
+            <div class="section-block">
+              <div class="section-title">10x Genomics Chromium</div>
+              <label class="field-label" for="chromiumPresetSelect">Chemistry</label>
+              <select id="chromiumPresetSelect" class="select-input">
+                <option value="3p_v3.1">3' v3.1 (Next GEM)</option>
+                <option value="gem_x_v4">GEM-X v4</option>
+              </select>
+
+              <div class="chip-row" style="margin-top:8px;">
+                <button class="chip-btn chip-sm" data-chromium-recovery="2000">2k</button>
+                <button class="chip-btn chip-sm" data-chromium-recovery="5000">5k</button>
+                <button class="chip-btn chip-sm active" data-chromium-recovery="10000">10k</button>
+                <button class="chip-btn chip-sm" data-chromium-recovery="20000">20k</button>
+              </div>
+
+              <div class="form-grid-2">
+                <div>
+                  <label class="field-label" for="chromiumRecoveryInput">Target recovery</label>
+                  <input id="chromiumRecoveryInput" class="text-input mono" type="number" value="10000" min="500" max="20000" step="500" />
+                </div>
+                <div>
+                  <label class="field-label" for="chromiumCurrentVolInput">Stock vol (mL)</label>
+                  <input id="chromiumCurrentVolInput" class="text-input mono" type="number" value="1.0" min="0.05" step="0.1" />
+                </div>
+              </div>
+              <div class="bf-only">
+                <label class="toggle-row"><input id="chromiumLiveOnly" type="checkbox" checked /><span>Use live only</span></label>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="section-head">
+                <span class="section-title">Loading mix</span>
+                <span class="status-text" id="chromiumActionBadge">--</span>
+              </div>
+              <div class="recipe-grid">
+                <div class="recipe-tile primary">
+                  <span>Cell suspension</span>
+                  <strong class="mono" id="chromiumCellUl">-- µL</strong>
+                </div>
+                <div class="recipe-tile">
+                  <span>Water</span>
+                  <strong class="mono" id="chromiumWaterUl">-- µL</strong>
+                </div>
+              </div>
+              <div class="kv-list" style="margin-top:10px;">
+                <div class="kv-row"><span>Stock cells/µL</span><span class="mono" id="chromiumStockConc">--</span></div>
+                <div class="kv-row"><span>Cells loaded</span><span class="mono" id="chromiumCellsToLoad">--</span></div>
+                <div class="kv-row"><span>Est. multiplet</span><span class="mono" id="chromiumMultiplet">--</span></div>
+              </div>
+              <p class="hint-text" id="chromiumGuidance" style="margin-top:8px;">Open a slide to calculate 10x loading volumes.</p>
+              <div class="warnings-list" id="chromiumWarnings"></div>
+            </div>
           </div>
         </div>
       </aside>
@@ -525,6 +675,22 @@
       </div>
       <div class="pool-banner hidden" id="historyPool"></div>
     </div>
+    <details class="fold-block growth-fold" id="growthFold">
+      <summary>
+        <span>Growth &amp; doubling time</span>
+        <span class="fold-meta mono" id="growthMeta">--</span>
+      </summary>
+      <div class="growth-controls hidden" id="growthSeriesRow">
+        <label class="muted" for="growthSeriesSelect">Line</label>
+        <select id="growthSeriesSelect" class="select-input select-sm"></select>
+      </div>
+      <div class="kv-list growth-stats">
+        <div class="kv-row"><span>Median Td</span><span class="mono" id="growthMedianTd">--</span></div>
+        <div class="kv-row"><span>Mean viability</span><span class="mono" id="growthMeanViab">--</span></div>
+        <div class="kv-row"><span>Points / span</span><span class="mono" id="growthSpan">--</span></div>
+      </div>
+      <div class="growth-svg-wrap" id="growthSvgWrap"></div>
+    </details>
     <div class="drawer-list" id="historyList"></div>
   </aside>
 
@@ -537,14 +703,24 @@
       <div class="camera-stage">
         <video id="cameraVideo" autoplay playsinline></video>
         <div class="camera-reticle"></div>
+        <div class="camera-focus-hud hidden" id="cameraFocusHud" role="status">
+          <div class="camera-focus-top">
+            <span class="camera-focus-pill" id="cameraFocusPill">Hold steady</span>
+            <span class="camera-focus-score mono" id="cameraFocusScore"></span>
+          </div>
+          <div class="camera-focus-bar"><div class="camera-focus-fill" id="cameraFocusFill" style="width: 0%;"></div></div>
+        </div>
         <div class="camera-status mono hidden" id="cameraStatus" role="status"></div>
       </div>
       <div class="modal-actions">
+        <label class="switch-label"><input id="autoSnapToggle" class="switch" type="checkbox" role="switch" /><span>Auto-snap</span></label>
         <label class="switch-label"><input id="keepOpenToggle" class="switch" type="checkbox" role="switch" /><span>Keep open</span></label>
         <label class="switch-label"><input id="cameraPoolToggle" class="switch" type="checkbox" role="switch" /><span>Pool</span></label>
+        <label class="switch-label"><input id="cameraVoiceToggle" class="switch" type="checkbox" role="switch" /><span>Voice</span></label>
         <span class="next-pill mono hidden" id="cameraNext"></span>
         <div class="modal-buttons">
           <button class="btn btn-secondary" id="cancelCameraBtn">Cancel</button>
+          <button class="btn btn-secondary" id="zSweepBtn" disabled title="Capture 6 focus planes and fuse">Z-Sweep</button>
           <button class="btn btn-primary" id="snapCameraBtn" disabled>Capture</button>
         </div>
       </div>

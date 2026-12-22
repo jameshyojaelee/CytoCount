@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 from pathlib import Path
 
@@ -310,6 +311,281 @@ def test_chamber_specific_rulings_give_the_right_scale(chamber, x_step, y_step):
     cal = calibrate(draw_rulings(x_um, y_um, 0.7, (100, 100)), GridMode.SINGLE_SQUARE_1MM, chamber)
     assert cal.auto_detected
     assert cal.px_per_micron == pytest.approx(0.7, rel=0.015)
+
+
+# ---- Partial grids and clipped fields of view ----
+
+
+def crop_scenario(sc, x0, y0, size):
+    """Square crop of a synthetic slide, with ground-truth positions moved along."""
+    x0, y0 = int(round(x0)), int(round(y0))
+    return sc.image.crop((x0, y0, x0 + size, y0 + size)), [(g.x - x0, g.y - y0) for g in sc.ground_truth]
+
+
+def add_eyepiece(image, center=(0.5, 0.5), radius=0.475):
+    """Darken everything outside a circle; center and radius are fractions of the image size."""
+    a = np.asarray(image, dtype=np.float64)
+    h, w = a.shape[:2]
+    yy, xx = np.mgrid[:h, :w]
+    r = np.hypot(xx / w - center[0], yy / h - center[1])
+    v = (1.0 / (1.0 + np.exp((r - radius) * 55.0)))[..., None]
+    return Image.fromarray((a * v + 5.0 * (1.0 - v)).astype(np.uint8))
+
+
+def zoomed_slide(**kw):
+    """One 1x1 mm square, 1152 px wide with 288 px sub-squares, holding 250 cells."""
+    return generate_hemocytometer_image(
+        width=1600, height=1600, num_live=200, num_dead=50, clump_pairs=4,
+        cell_diameter_um_range=(9.0, 14.0), eyepiece_vignette=False, seed=21, **kw,
+    )
+
+
+def true_concentration(summary, calibration, truth):
+    """cells/mL at 0.1 mm depth and no dilution, from the true cells inside the counted squares."""
+    counted = {q.index for q in summary.per_square if q.selected}
+    n = sum(CountingEngine.map_to_square(x, y, calibration) in counted for x, y in truth)
+    return n / summary.counted_area_mm2 * 1e4
+
+
+def test_cropped_10x_counts_complete_sub_squares():
+    sc = zoomed_slide()
+    # 3 x 3 complete sub-squares, about a third of the fourth row and column
+    image, truth = crop_scenario(sc, sc.origin_x - 30, sc.origin_y - 30, 994)
+    res = CellDetector.analyze_image(image, DetectionParams(dilution_factor=1.0))
+    cal, s = res.calibration, res.summary
+    assert cal.is_partial_grid and s.is_partial_grid
+    assert cal.px_per_micron == pytest.approx(sc.px_per_micron, rel=0.01)
+    assert cal.sub_square_area_mm2 == pytest.approx(0.0625)
+    assert (cal.sub_square_origin_x % 288, cal.sub_square_origin_y % 288) == (pytest.approx(30, abs=4),) * 2
+    assert s.squares_counted == 9 and s.counted_area_mm2 == pytest.approx(9 / 16)
+    assert len(s.per_square) == cal.sub_grid_rows * cal.sub_grid_cols
+    assert s.clipped_squares == len(s.per_square) - 9
+    assert all(q.selected != q.is_clipped and q.is_clipped == (q.fov_coverage < 0.92) for q in s.per_square)
+    assert s.concentration_per_ml == pytest.approx(s.included_total / (9 / 16 * 0.1 * 1e-3), rel=1e-4)
+    assert s.concentration_per_ml == pytest.approx(true_concentration(s, cal, truth), rel=0.05)
+    assert s.concentration_per_ml == pytest.approx(len(truth) * 1e4, rel=0.15)
+    assert "Partial grid: counted 9 complete 0.25 mm sub-squares (0.56 mm²); clipped edges excluded." in s.warnings
+    assert not any("Low cell density" in w for w in s.warnings)  # judged per mm^2, not per sub-square
+
+    # Dividing by a full 1 mm^2, as before, loses a large share of the cells
+    cal.is_partial_grid, cal.square_coverages = False, []
+    before = CountingEngine.summarize(res.cells, cal, res.params, image.size)
+    assert before.concentration_per_ml < 0.85 * len(truth) * 1e4
+
+
+def test_10x_crop_showing_two_sub_squares_keeps_the_250_um_scale():
+    sc = zoomed_slide()
+    image, truth = crop_scenario(sc, sc.origin_x + 230, sc.origin_y + 230, 680)  # 288 / 680 = 0.42 of the view
+    res = CellDetector.analyze_image(image, DetectionParams(dilution_factor=1.0))
+    assert res.calibration.px_per_micron == pytest.approx(sc.px_per_micron, rel=0.01)
+    assert res.calibration.is_partial_grid and res.summary.squares_counted == 4
+    assert res.summary.concentration_per_ml == pytest.approx(true_concentration(res.summary, res.calibration, truth), rel=0.1)
+
+
+@pytest.mark.parametrize("rotation", [0.0, 3.0])
+def test_zoomed_eyepiece_view_skips_sub_squares_under_the_vignette(rotation):
+    sc = zoomed_slide(rotation_deg=rotation)
+    image, truth = crop_scenario(sc, 300, 300, 1000)
+    res = CellDetector.analyze_image(add_eyepiece(image), DetectionParams(dilution_factor=1.0))
+    cal, s = res.calibration, res.summary
+    assert cal.is_partial_grid and s.squares_counted >= 4
+    assert cal.fov_area_fraction == pytest.approx(math.pi * 0.47 ** 2, abs=0.04)
+    assert s.concentration_per_ml == pytest.approx(true_concentration(s, cal, truth), rel=0.1)
+    assert any("tilted" in w for w in s.warnings) == (rotation != 0.0)
+
+
+@pytest.mark.parametrize("box", [
+    (480, 0, 2000, 2000), (0, 0, 1520, 2000), (0, 480, 2000, 2000), (0, 0, 2000, 1520), (480, 480, 2000, 2000),
+])
+def test_square_cut_off_on_one_side_is_found_and_counted(box):
+    """The first visible line is not the edge of the square when the edge is out of view."""
+    sc = generate_hemocytometer_image(
+        width=2000, height=2000, num_live=200, num_dead=50, clump_pairs=0,
+        cell_diameter_um_range=(9.0, 14.0), eyepiece_vignette=False, seed=4,
+    )
+    res = CellDetector.analyze_image(sc.image.crop(box), DetectionParams(dilution_factor=1.0))
+    assert res.calibration.origin_x == pytest.approx(sc.origin_x - box[0], abs=4)
+    assert res.calibration.origin_y == pytest.approx(sc.origin_y - box[1], abs=4)
+    assert res.summary.is_partial_grid and res.summary.squares_counted == (9 if box[0] and box[1] else 12)
+    assert res.summary.concentration_per_ml == pytest.approx(len(sc.ground_truth) * 1e4, rel=0.15)
+
+
+@pytest.mark.parametrize("x_um,y_um", [([0, 500], [0, 250, 500]), ([0, 250, 500], [0, 500])])
+def test_zoomed_crop_with_a_missed_line_keeps_the_250_um_scale(x_um, y_um):
+    cal = calibrate(draw_rulings(x_um, y_um, 1.4, (40, 60), size=840), GridMode.SINGLE_SQUARE_1MM)
+    assert cal.px_per_micron == pytest.approx(1.4, rel=0.01) and cal.is_partial_grid
+
+
+def test_makler_showing_only_its_1_mm_border_is_not_zoomed_in():
+    cal = calibrate(draw_rulings([0, 1000], [0, 1000], 0.3, (300, 300)), GridMode.SINGLE_SQUARE_1MM, ChamberType.MAKLER)
+    assert cal.px_per_micron == pytest.approx(0.3, rel=0.01) and not cal.is_partial_grid
+
+
+def test_complete_slides_do_not_become_partial():
+    for kw in ({"seed": 202}, {"seed": 404, "rotation_deg": 4.5, "illumination_gradient": 0.34}, {"seed": 303, "eyepiece_vignette": False}):
+        s = (res := CellDetector.analyze_image(generate_hemocytometer_image(**kw).image)).summary
+        assert not s.is_partial_grid and res.calibration.square_coverages[0] >= 0.92
+        assert (s.squares_counted, s.counted_area_mm2, s.clipped_squares) == (1, 1.0, 0)
+
+
+@pytest.mark.parametrize("chamber,x_um,y_um,area", [
+    (ChamberType.BURKER, 250.0, 250.0, 0.0625),
+    (ChamberType.FUCHS_ROSENTHAL, 250.0, 250.0, 0.0625),
+    (ChamberType.MAKLER, 100.0, 100.0, 0.01),
+    (ChamberType.KOVA, 1000.0 / 3.0, 1000.0 / 3.0, 1.0 / 9.0),
+    (ChamberType.MALASSEZ, 250.0, 200.0, 0.05),
+    (ChamberType.MALASSEZ, 200.0, 250.0, 0.05),
+])
+def test_partial_grid_uses_each_chambers_own_ruling(chamber, x_um, y_um, area):
+    luma = draw_rulings(np.arange(0, 701, x_um), np.arange(0, 701, y_um), 1.1, (40, 60), size=840)
+    cal = calibrate(luma, GridMode.SINGLE_SQUARE_1MM, chamber)
+    assert cal.is_partial_grid
+    assert cal.px_per_micron == pytest.approx(1.1, rel=0.01)
+    assert cal.sub_square_area_mm2 == pytest.approx(area)
+    assert (cal.sub_square_step_x, cal.sub_square_step_y) == (pytest.approx(1.1 * x_um, rel=0.01), pytest.approx(1.1 * y_um, rel=0.01))
+    assert cal.sub_square_origin_x <= 0 and cal.sub_square_origin_y <= 0
+    # The first ruled line, at x = 40 and y = 60, falls on a lattice edge
+    for line, origin, step in ((40, cal.sub_square_origin_x, cal.sub_square_step_x), (60, cal.sub_square_origin_y, cal.sub_square_step_y)):
+        assert abs((line - origin) / step - round((line - origin) / step)) < 0.05
+
+
+def test_partial_grid_needs_a_known_scale():
+    blank = np.ones((800, 800), np.float32)
+    # The mask hides the right half, so any 1 mm square is clipped
+    mask = np.zeros(blank.shape, bool)
+    mask[:, :400] = True
+    unknown = GridDetector.analyze(blank, mask, GridMode.SINGLE_SQUARE_1MM).calibration
+    assert not unknown.is_partial_grid and not unknown.auto_detected
+    manual = GridDetector.analyze(blank, mask, GridMode.SINGLE_SQUARE_1MM, manual_px_per_micron=0.7).calibration
+    assert manual.is_partial_grid and manual.sub_square_step_x == pytest.approx(175.0)
+
+
+def test_box_coverage_is_exact():
+    mask = np.zeros((10, 10), bool)
+    mask[:, :5] = True
+    cov = lambda x, y, inv=1.0: GridDetector._box_coverages(mask, inv, np.array(x), np.array(y))
+    assert cov([0.0, 5.0, 10.0], [0.0, 10.0]) == [1.0, 0.0]
+    assert cov([2.5, 7.5], [1.0, 3.5]) == [0.5]
+    assert cov([-5.0, 5.0], [-10.0, 10.0]) == [0.25]  # outside the image is not visible
+    assert cov([20.0, 30.0], [0.0, 5.0]) == [0.0]
+    assert cov([5.0, 15.0], [0.0, 20.0], inv=2.0) == [0.5]  # working mask at half resolution
+
+
+def partial_calibration(coverages, rows, cols, origin=0.0):
+    return GridCalibration(
+        px_per_micron=1.0, grid_mode=GridMode.SINGLE_SQUARE_1MM, origin_x=0.0, origin_y=0.0,
+        grid_width_px=1000.0, grid_height_px=1000.0, is_partial_grid=True, sub_grid_rows=rows, sub_grid_cols=cols,
+        sub_square_area_mm2=0.0625, sub_square_origin_x=origin, sub_square_origin_y=origin,
+        sub_square_step_x=250.0, sub_square_step_y=250.0, square_coverages=coverages,
+    )
+
+
+def test_partial_grid_math_borders_and_selection():
+    cal = partial_calibration([1.0, 1.0, 0.4, 1.0, 1.0, 0.4], rows=2, cols=3, origin=-10.0)
+    at = lambda x, y: CountingEngine.map_to_square(x, y, cal)
+    assert (at(-10.0, -10.0), at(240.0, 0.0), at(239.9, 239.9), at(0.0, 240.0)) == (0, 1, 0, 3)
+    assert at(-10.1, 0.0) is None and at(740.0, 0.0) is None and at(0.0, 490.0) is None
+
+    def count(**kw):
+        cells = [make_cell(100.0, 100.0)] * 12 + [make_cell(300.0, 100.0)] * 8 + [make_cell(600.0, 100.0)] * 5
+        return CountingEngine.summarize(cells, cal, DetectionParams(dilution_factor=2.0, **kw), (640, 480))
+
+    s = count()  # squares 3 and 4 are empty and still count toward the area
+    assert (s.included_total, s.total_count, s.squares_counted, s.clipped_squares) == (20, 25, 4, 2)
+    assert s.counted_area_mm2 == pytest.approx(0.25)
+    assert s.concentration_per_ml == pytest.approx(20 / (0.25 * 0.1 * 1e-3) * 2.0)
+    assert s.mean_per_large_square == pytest.approx(80.0)  # per 1x1 mm
+    assert [(q.row, q.col) for q in s.per_square] == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+
+    picked = count(selected_squares=[1, 2, 99])  # square 2 is clipped, 99 does not exist
+    assert [q.index for q in picked.per_square if q.selected] == [1]
+    assert picked.concentration_per_ml == pytest.approx(8 / (0.0625 * 0.1 * 1e-3) * 2.0)
+    for not_a_choice in ([0, 2, 6, 8], [0, 4, 12, 20, 24], [2], []):
+        assert count(selected_squares=not_a_choice).squares_counted == 4
+
+
+@pytest.mark.parametrize("mode,clipped,requested,expected,area", [
+    (GridMode.FULL_GRID_3MM, [], None, [0, 2, 6, 8], 4.0),
+    (GridMode.FULL_GRID_3MM, [1, 4], None, [0, 2, 6, 8], 4.0),
+    (GridMode.FULL_GRID_3MM, [2], None, [0, 6, 8], 3.0),
+    (GridMode.FULL_GRID_3MM, [2, 8], None, [0, 6], 2.0),
+    (GridMode.FULL_GRID_3MM, [0, 2, 8], None, [1, 3, 4, 5, 6, 7], 6.0),
+    (GridMode.FULL_GRID_3MM, [0, 2, 6, 8], None, [1, 3, 4, 5, 7], 5.0),
+    (GridMode.FULL_GRID_3MM, [0, 2, 6, 8], [3, 4], [3, 4], 2.0),
+    (GridMode.FULL_GRID_3MM, [0], [0, 1], [0, 1], 1.5),          # picked by the user: only its visible half counts
+    (GridMode.FULL_GRID_3MM, list(range(9)), None, [0, 2, 6, 8], 2.0),
+    (GridMode.CENTER_5X5_SUBSQUARES, [0, 4], None, [12, 20, 24], 0.12),
+    (GridMode.CENTER_5X5_SUBSQUARES, [0, 4, 20, 24], None, [i for i in range(25) if i not in (0, 4, 20, 24)], 0.84),
+])
+def test_clipped_squares_leave_the_default_selection(mode, clipped, requested, expected, area):
+    n, step = mode.squares_per_side, mode.square_um
+    cal = make_calibration(mode)
+    cal.square_coverages = [0.5 if i in clipped else 1.0 for i in range(n * n)]
+    density = 100  # cells per fully visible square
+    cells = [
+        make_cell((i % n + 0.5) * step, (i // n + 0.5) * step)
+        for i in range(n * n) for _ in range(int(density * cal.square_coverages[i]))
+    ]
+    s = CountingEngine.summarize(cells, cal, DetectionParams(grid_mode=mode, selected_squares=requested, dilution_factor=1.0), (3000, 3000))
+    assert [q.index for q in s.per_square if q.selected] == expected
+    assert [q.index for q in s.per_square if q.is_clipped] == clipped and s.clipped_squares == len(clipped)
+    assert s.counted_area_mm2 == pytest.approx(area)
+    assert s.concentration_per_ml == pytest.approx(density / mode.square_area_mm2 * 1e4)
+    default_hit = requested is None and set(clipped) & set(mode.default_selected_squares)
+    assert any("Clipped grid" in w for w in s.warnings) == bool(default_hit or set(clipped) & set(expected))
+
+
+def test_vignette_clipped_4x_grid_skips_clipped_corners():
+    sc = generate_hemocytometer_image(
+        width=1500, height=1500, grid_mode=GridMode.FULL_GRID_3MM, num_live=400, num_dead=80, clump_pairs=0,
+        cell_diameter_um_range=(14.0, 19.0), eyepiece_vignette=False, blur_sigma=0.5, seed=5,
+    )
+    params = DetectionParams(grid_mode=sc.grid_mode, dilution_factor=1.0)
+
+    def run(**eyepiece):
+        res = CellDetector.analyze_image(add_eyepiece(sc.image, **eyepiece), params)
+        s = res.summary
+        assert (res.calibration.origin_x, res.calibration.origin_y) == (pytest.approx(sc.origin_x, abs=4),) * 2
+        return s, [q.index for q in s.per_square if q.is_clipped], [q.index for q in s.per_square if q.selected]
+
+    s, clipped, selected = run()
+    assert (clipped, selected) == ([0, 2, 6, 8], [1, 3, 4, 5, 7])
+    assert any("Clipped grid: square(s) [0, 2, 6, 8]" in w for w in s.warnings)
+
+    # Off-center eyepiece: only the bottom-right corner is lost, the other three corners are enough
+    s, clipped, selected = run(center=(0.4, 0.4), radius=0.56)
+    assert (clipped, selected) == ([8], [0, 2, 6])
+
+    # Narrow eyepiece hiding the outer lines of the grid: only the center square is complete
+    s, clipped, selected = run(radius=0.42)
+    assert (clipped, selected) == ([0, 2, 6, 8], [1, 3, 4, 5, 7])
+
+
+def test_free_fov_area_excludes_dark_eyepiece_corners():
+    kw = dict(num_live=60, num_dead=10, clump_pairs=0, seed=8)
+    params = DetectionParams(grid_mode=GridMode.FREE_FOV, manual_px_per_micron=0.6912, dilution_factor=1.0)
+    full_mm2 = (960 / 691.2) ** 2
+    rect = CellDetector.analyze_image(generate_hemocytometer_image(eyepiece_vignette=False, **kw).image, params)
+    assert rect.calibration.fov_area_fraction == 1.0 and rect.summary.counted_area_mm2 == pytest.approx(full_mm2)
+
+    circle = CellDetector.analyze_image(generate_hemocytometer_image(eyepiece_vignette=True, **kw).image, params)
+    fraction = circle.calibration.fov_area_fraction
+    assert fraction == pytest.approx(math.pi * 0.47 ** 2, abs=0.04)
+    assert circle.summary.counted_area_mm2 == pytest.approx(full_mm2 * fraction)
+    assert circle.summary.concentration_per_ml == pytest.approx(circle.summary.included_total / (full_mm2 * fraction) * 1e4, rel=1e-4)
+    assert circle.summary.clipped_squares == 0
+
+
+def test_partial_grid_survives_json_and_recompute():
+    from server import app as server_mod
+    sc = zoomed_slide()
+    image, _ = crop_scenario(sc, sc.origin_x - 30, sc.origin_y - 30, 994)
+    payload = json.loads(json.dumps(CellDetector.analyze_image(image).to_api_dict()))
+    assert payload["calibration"]["is_partial_grid"] is True
+    body = {k: payload[k] for k in ("image_width", "image_height", "cells", "calibration", "params")}
+    again = TestClient(server_mod.app).post("/api/recompute", json=body)
+    assert again.status_code == 200
+    assert again.json()["summary"] == payload["summary"]
 
 
 # ---- Replicate pooling ----

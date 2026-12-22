@@ -6,6 +6,9 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
+# A counting square with less than this fraction inside the image and field of view is clipped
+CLIP_COVERAGE = 0.92
+
 
 class ChamberType(str, Enum):
     """Supported counting chambers. Depths, labels and rulings live in ``CHAMBER_SPECS``."""
@@ -234,6 +237,19 @@ class GridCalibration:
     v_line_positions: List[float] = field(default_factory=list)
     sub_spacing_px: Optional[float] = None
     large_square_px: float = 0.0
+    # Partial grid: the 1x1 mm square does not fit in view, so its smaller ruled squares are counted instead.
+    # They form a row-major lattice over the whole image; the origin is the top-left corner of cell (0, 0).
+    is_partial_grid: bool = False
+    sub_grid_rows: int = 0
+    sub_grid_cols: int = 0
+    sub_square_area_mm2: float = 0.0
+    sub_square_origin_x: float = 0.0
+    sub_square_origin_y: float = 0.0
+    sub_square_step_x: float = 0.0
+    sub_square_step_y: float = 0.0
+    fov_area_fraction: float = 1.0   # fraction of the image inside the eyepiece field of view
+    # Visible fraction of each counting square (row-major); empty = not measured, treated as fully visible
+    square_coverages: List[float] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -265,6 +281,8 @@ class SquareCount:
     total: int
     selected: bool
     is_outlier: bool = False
+    is_clipped: bool = False
+    fov_coverage: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -281,7 +299,7 @@ class CountSummary:
     included_dead: int
     included_total: int
     viability_percent: float
-    mean_per_large_square: float     # mean per counted square (0.2 x 0.2 mm in 5x5 mode, else 1 x 1 mm)
+    mean_per_large_square: float     # mean per 0.2 x 0.2 mm square in 5x5 mode, else per 1 x 1 mm (partial grids too)
     concentration_per_ml: float
     poisson_cv_percent: float
     concentration_ci95_low: float
@@ -295,6 +313,9 @@ class CountSummary:
     warnings: List[str] = field(default_factory=list)
     chamber_depth_mm: float = 0.1
     viability_available: bool = True  # False for grayscale images: Trypan Blue cannot be seen
+    counted_area_mm2: float = 1.0     # area behind concentration_per_ml
+    is_partial_grid: bool = False
+    clipped_squares: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

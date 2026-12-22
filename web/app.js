@@ -23,6 +23,36 @@ import {
 } from "./engine/fluorescence.js";
 import { isTIFF } from "./engine/tiff-decoder.js";
 import {
+  computeFrameSharpness,
+  computeFrameMotion,
+  createAutoSnapMonitor,
+  pickSharpestFrame,
+  fuseFocusStack,
+} from "./engine/focus-stack.js";
+import {
+  calibrateFromControl,
+  buildSpilloverMatrix,
+  estimateSpilloverFromSingleStain,
+  applySpilloverCompensation,
+  restoreRawIntensities,
+} from "./engine/fl-compensation.js";
+import {
+  CHROMIUM_PRESETS,
+  computeResuspensionPlan,
+  computeSingleCellLoading,
+  computeGrowthAnalytics,
+  renderGrowthSparklineSVG,
+} from "./engine/lab-math.js";
+import {
+  formatSpokenSummary,
+  createSpeechAnnouncer,
+  estimateBackgroundIlluminant,
+  calibrateMicroscopeProfile,
+  loadMicroscopeProfiles,
+  saveMicroscopeProfile,
+  deleteMicroscopeProfile,
+} from "./engine/bench-assist.js";
+import {
   countSampleRecords,
   deleteSampleRecord,
   filterSampleRecords,
@@ -39,7 +69,7 @@ import {
   buildPDFBlob,
   chamberDepth,
   drawFluorescenceRings,
-  drawSelectedSquares,
+  drawSquares,
   poolBlocker,
   pooledName,
   poolReplicateRecords,
@@ -81,6 +111,7 @@ const state = {
   dirty: false,           // edited since it was auto-saved
   countess: null,         // settings to restore after leaving the Countess 3 preset
   squares: { ...SQUARE_DEFAULTS },
+  partialSquares: null,   // squares chosen on the open photo's cropped grid; null = all complete ones
 
   zoom: 1,
   panX: 0,
@@ -111,6 +142,12 @@ const state = {
 
   params: defaultParams(),
   cameraStream: null,
+  calibratingDeadCell: false,
+  scopeProfiles: [],
+  activeScopeProfileId: "",
+  flControl: null,
+  flSpillover: {},
+  calcTab: "plating",
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -179,8 +216,12 @@ function init() {
   initTheme();
   initWorker();
   populateDemoMenu();
+  initVoice();
+  initScopeProfiles();
+  initFlControl();
   bindEvents();
   bindFluorescenceEvents();
+  bindCalculatorEvents();
   renderChannelList();
   renderBatch();
   renderPool();
@@ -204,6 +245,7 @@ function applyTheme(theme) {
   if (metaTheme) metaTheme.setAttribute("content", theme === "dark" ? "#141416" : "#ffffff");
   $$("[data-theme-set]").forEach((btn) => btn.classList.toggle("active", btn.dataset.themeSet === theme));
   redrawHistograms();
+  if (!$("#historyDrawer").classList.contains("hidden")) renderHistoryGrowth(visibleHistory());
   draw();
 }
 
@@ -364,12 +406,14 @@ function bindEvents() {
   );
 
   $("#saveSampleBtn").addEventListener("click", saveCurrentSample);
+  $("#copySummaryBtn").addEventListener("click", copySummaryRow);
   $("#historyBtn").addEventListener("click", openHistory);
   $("#closeHistoryBtn").addEventListener("click", closeHistory);
   $("#historyBackdrop").addEventListener("click", closeHistory);
   bindHistoryEvents();
   bindBatchEvents();
   bindPoolEvents();
+  bindScopeProfileEvents();
 
   $$("[data-export]").forEach((btn) =>
     btn.addEventListener("click", () => {
@@ -382,7 +426,18 @@ function bindEvents() {
   $("#closeCameraBtn").addEventListener("click", closeCamera);
   $("#cancelCameraBtn").addEventListener("click", closeCamera);
   $("#snapCameraBtn").addEventListener("click", snapCamera);
-  $("#cameraVideo").addEventListener("loadedmetadata", renderCameraControls);
+  $("#zSweepBtn").addEventListener("click", runZSweep);
+  $("#autoSnapToggle").addEventListener("change", (e) => {
+    autoSnapEnabled = e.target.checked;
+    if (autoSnapEnabled && !$("#cameraModal").classList.contains("hidden")) startAutoSnap();
+    else stopAutoSnap();
+  });
+  $("#voiceReadoutToggle").addEventListener("change", (e) => setVoiceEnabled(e.target.checked));
+  $("#cameraVoiceToggle").addEventListener("change", (e) => setVoiceEnabled(e.target.checked));
+  $("#cameraVideo").addEventListener("loadedmetadata", () => {
+    renderCameraControls();
+    if (autoSnapEnabled && !$("#cameraModal").classList.contains("hidden")) startAutoSnap();
+  });
   $("#keepOpenToggle").addEventListener("change", (e) => { batch.keepOpen = e.target.checked; storeBatch(); renderBatch(); });
   // The file picker only opens from inside a tap handler, so nothing may be awaited before it.
   $("#nextPhotoBtn").addEventListener("click", (e) => (e.currentTarget.dataset.from === "phone" ? $("#nativeCameraInput").click() : openCamera()));
@@ -393,6 +448,11 @@ function bindEvents() {
   window.addEventListener("pointerup", onPointerUp);
 
   window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.calibratingDeadCell) {
+      setCalibratingDeadCell(false);
+      toast("Calibration cancelled");
+      return;
+    }
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
     if (e.code === "Space" && document.activeElement?.tagName === "SUMMARY") return;
     if (e.code === "Space") { state.spaceHeld = true; canvas.style.cursor = "grab"; e.preventDefault(); }
@@ -424,7 +484,8 @@ function setTool(tool) {
 }
 
 function updateCursor() {
-  if (state.spaceHeld) canvas.style.cursor = "grab";
+  if (state.calibratingDeadCell) canvas.style.cursor = "crosshair";
+  else if (state.spaceHeld) canvas.style.cursor = "grab";
   else if (state.tool === "toggle") canvas.style.cursor = "pointer";
   else if (state.tool === "calibrate") canvas.style.cursor = "move";
   else canvas.style.cursor = "crosshair";
@@ -474,11 +535,29 @@ function leaveCountess() {
   $("[data-preset='countess_3']").classList.remove("active");
 }
 
-/** Settings for a count on the given grid, with the squares chosen for that grid. */
+/**
+ * Settings for a count on the given grid, with the squares chosen for that grid. A cropped grid is
+ * different in every photo, so its squares are left to the engine (null) until some are picked.
+ */
 const countParams = (gridMode = state.params.grid_mode) => ({
   ...state.params,
-  selected_squares: state.squares[gridMode] || SQUARE_DEFAULTS.full_grid_3mm,
+  selected_squares: state.squares[gridMode] || null,
 });
+
+/** Settings for recounting the open photo. */
+const openPhotoParams = () => {
+  const cal = state.analysis.calibration;
+  const params = countParams(cal.grid_mode);
+  return cal.is_partial_grid ? { ...params, selected_squares: state.partialSquares } : params;
+};
+
+/** Do two counts of one photo share the same cropped grid, so its square numbers still apply? */
+function sameLattice(a, b) {
+  if (!a?.is_partial_grid || !b?.is_partial_grid) return false;
+  if (a.sub_grid_rows !== b.sub_grid_rows || a.sub_grid_cols !== b.sub_grid_cols) return false;
+  const tol = 0.1 * b.sub_square_step_x;
+  return ["sub_square_origin_x", "sub_square_origin_y", "sub_square_step_x", "sub_square_step_y"].every((k) => Math.abs(a[k] - b[k]) <= tol);
+}
 
 function syncParamsUI() {
   $("#chamberSelect").value = state.params.chamber_type;
@@ -581,6 +660,7 @@ async function loadDemo(name) {
     const base = canvasFromRGBA(new Uint8ClampedArray(imageBuffer), width, height);
     showPhoto({ id: newId(), base, result, frameScale: null, name, saved: null });
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
+    announceAnalysis(name, result.summary);
   } catch (err) {
     toast(`Error: ${err.message}`);
   } finally {
@@ -674,6 +754,7 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1 } =
   }
   renderCameraControls();
   if (goal === "save" && kept) refreshHistoryCount();
+  if (last && goal !== "pool") announceAnalysis(last.name, last.result.summary);
   report(photoMessage({ n, kept, last, goal, problem }));
 }
 
@@ -722,8 +803,12 @@ async function analyzeCurrentCanvas() {
     const result = await countCanvas(base, state.frameScale, countSettings());
     if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
     state.dirty = true;
+    const picked = state.partialSquares;
+    const keep = picked && sameLattice(state.analysis?.calibration, result.calibration);
     hydrateSession(result, base);
+    if (keep) setSquares(picked);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
+    announceAnalysis($("#sampleNameInput").value.trim() || "Sample", state.analysis.summary);
   } catch (err) {
     toast(`Count failed: ${err.message}`);
   } finally {
@@ -737,7 +822,8 @@ function hydrateSession(result, baseCanvas) {
   // Records saved before the depth override existed used the chamber's own depth.
   state.params = { ...state.params, custom_depth_mm: null, ...result.params };
   const grid = result.calibration.grid_mode;
-  if (SQUARE_DEFAULTS[grid] && result.params.selected_squares) state.squares[grid] = [...result.params.selected_squares];
+  state.partialSquares = result.calibration.is_partial_grid ? result.params.selected_squares || null : null;
+  if (!result.calibration.is_partial_grid && SQUARE_DEFAULTS[grid] && result.params.selected_squares) state.squares[grid] = [...result.params.selected_squares];
   syncParamsUI();
 
   state.baseCanvas = baseCanvas;
@@ -756,6 +842,7 @@ function hydrateSession(result, baseCanvas) {
   $("#exportMenuBtn").disabled = false;
   $("#reanalyzeBtn").disabled = false;
   renderSaveButton();
+  renderScopeProfiles();
 
   resizeCanvas();
   fitImageToCanvas();
@@ -766,7 +853,7 @@ function hydrateSession(result, baseCanvas) {
 function recomputeCounts() {
   if (!state.analysis) return;
   const fluorescence = state.analysis.summary.fluorescence;
-  const params = countParams(state.analysis.calibration.grid_mode);
+  const params = openPhotoParams();
   state.analysis.summary = summarizeCounts(
     state.analysis.cells,
     state.analysis.calibration,
@@ -788,9 +875,18 @@ function recomputeCounts() {
 function updateSeeding() {
   if (!state.analysis) return;
   const s = state.analysis.summary;
-  if (s.fluorescence && !s.fluorescence.scale_known) {
+  const noScale = Boolean(s.fluorescence && !s.fluorescence.scale_known);
+  if (noScale) {
     ["#recipeCellVol", "#recipeMediaVol", "#recipeTotalCells", "#recipeTotalVol"].forEach((id) => ($(id).textContent = "--"));
     $("#recipeGuidance").textContent = "Set the image scale to calculate volumes.";
+    ["#resuspVolOut", "#resuspVolUlOut", "#resuspVialsOut", "#resuspExactVialsOut", "#resuspTotalCells", "#resuspDirectOut"].forEach((id) => ($(id).textContent = "--"));
+    $("#resuspGuidance").textContent = "Set the image scale to calculate volumes.";
+    $("#resuspWarnings").innerHTML = "";
+    ["#chromiumCellUl", "#chromiumWaterUl", "#chromiumStockConc", "#chromiumCellsToLoad", "#chromiumMultiplet"].forEach((id) => ($(id).textContent = "--"));
+    $("#chromiumActionBadge").textContent = "--";
+    $("#chromiumActionBadge").className = "status-text";
+    $("#chromiumGuidance").textContent = "Set the image scale to calculate 10x loading volumes.";
+    $("#chromiumWarnings").innerHTML = "";
     return;
   }
   const viability = viabilityOf(s);
@@ -808,6 +904,87 @@ function updateSeeding() {
   $("#recipeTotalCells").textContent = formatSci(plan.total_cells_needed);
   $("#recipeTotalVol").textContent = `${plan.total_final_volume_ml.toFixed(2)} mL`;
   $("#recipeGuidance").textContent = plan.guidance;
+
+  // Resuspend & cryovials plan
+  const resusp = computeResuspensionPlan({
+    concentration_per_ml: s.concentration_per_ml,
+    current_volume_ml: parseFloat($("#resuspVolInput").value) || 0,
+    viability_percent: viability ?? 100,
+    use_live_only: !s.fluorescence && viability !== null && $("#resuspLiveOnly").checked,
+    target_concentration_per_ml: parseFloat($("#resuspTargetInput").value) || 1e6,
+    vial_volume_ml: parseFloat($("#resuspVialInput").value) || 1.0,
+  });
+  $("#resuspVolOut").textContent = `${resusp.resuspend_volume_ml.toFixed(3)} mL`;
+  $("#resuspVolUlOut").textContent = `${Math.round(resusp.resuspend_volume_ul).toLocaleString("en-US")} µL`;
+  $("#resuspVialsOut").textContent = String(resusp.full_vials);
+  $("#resuspExactVialsOut").textContent = `${resusp.vial_count_exact.toFixed(2)} exact`;
+  $("#resuspTotalCells").textContent = formatSci(resusp.total_cells);
+  $("#resuspDirectOut").textContent = resusp.can_dilute_directly
+    ? (resusp.direct_add_media_ml > 1e-4 ? `+${resusp.direct_add_media_ml.toFixed(3)} mL media` : "At target")
+    : "Spin down";
+  $("#resuspGuidance").textContent = resusp.guidance;
+  $("#resuspWarnings").innerHTML = resusp.warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+
+  // 10x Genomics Chromium loading
+  const presetKey = $("#chromiumPresetSelect").value || "3p_v3.1";
+  const targetRec = parseInt($("#chromiumRecoveryInput").value, 10) || 10000;
+  const cr = computeSingleCellLoading({
+    concentration_per_ml: s.concentration_per_ml,
+    viability_percent: viability ?? 100,
+    use_live_only: !s.fluorescence && viability !== null && $("#chromiumLiveOnly").checked,
+    target_recovery: targetRec,
+    preset: presetKey,
+    current_volume_ml: parseFloat($("#chromiumCurrentVolInput").value) || 1.0,
+  });
+  const badge = $("#chromiumActionBadge");
+  const actionLabel = cr.recommended_action === "ready" ? "Ready" : cr.recommended_action === "dilute" ? "Dilute" : "Concentrate";
+  badge.textContent = actionLabel;
+  badge.className = `status-text ${cr.recommended_action === "ready" ? "pass" : cr.feasible ? "warn" : "fail"}`;
+  $("#chromiumCellUl").textContent = cr.cell_suspension_ul > 0 ? `${cr.cell_suspension_ul.toFixed(1)} µL` : "-- µL";
+  $("#chromiumWaterUl").textContent = cr.cell_suspension_ul > 0 ? `${cr.water_ul.toFixed(1)} µL` : "-- µL";
+  $("#chromiumStockConc").textContent = `${Math.round(cr.cells_per_ul).toLocaleString("en-US")} /µL`;
+  $("#chromiumCellsToLoad").textContent = cr.cells_to_load.toLocaleString("en-US");
+  $("#chromiumMultiplet").textContent = `${cr.estimated_multiplet_pct.toFixed(1)}%`;
+  $("#chromiumGuidance").textContent = cr.recommendation_text;
+  $("#chromiumWarnings").innerHTML = cr.warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+}
+
+function bindCalculatorEvents() {
+  $$("[data-calc-tab]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.calcTab;
+      state.calcTab = target;
+      $$("[data-calc-tab]").forEach((b) => {
+        const active = b.dataset.calcTab === target;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      $$(".calc-panel").forEach((p) => p.classList.toggle("active", p.id === `calc-${target}`));
+      updateSeeding();
+    })
+  );
+  $$("[data-resusp-target]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      $("#resuspTargetInput").value = btn.dataset.resuspTarget;
+      updateSeeding();
+    })
+  );
+  $$("[data-chromium-recovery]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      $("#chromiumRecoveryInput").value = btn.dataset.chromiumRecovery;
+      $$("[data-chromium-recovery]").forEach((b) => b.classList.toggle("active", b === btn));
+      updateSeeding();
+    })
+  );
+  ["#resuspVolInput", "#resuspTargetInput", "#resuspVialInput", "#resuspLiveOnly", "#chromiumPresetSelect", "#chromiumRecoveryInput", "#chromiumCurrentVolInput", "#chromiumLiveOnly"].forEach((id) =>
+    $(id).addEventListener("input", () => {
+      if (id === "#chromiumRecoveryInput") {
+        const val = $("#chromiumRecoveryInput").value;
+        $$("[data-chromium-recovery]").forEach((b) => b.classList.toggle("active", b.dataset.chromiumRecovery === val));
+      }
+      updateSeeding();
+    })
+  );
 }
 
 /* ---------- Inspector Rendering ---------- */
@@ -855,6 +1032,7 @@ function renderInspector() {
   $("#liveLabel").textContent = stained ? "Live" : "Cells";
   $("#liveCount").textContent = stained ? s.included_live : s.included_total;
   $("#deadCount").textContent = stained ? s.included_dead : "--";
+  $("#meanLabel").textContent = cal.is_partial_grid ? "Per mm²" : "Per sq";
   $("#meanPerSq").textContent = s.mean_per_large_square.toFixed(1);
   $("#poissonCV").textContent = s.included_total > 0 ? `${s.poisson_cv_percent.toFixed(1)}%` : "--";
 
@@ -873,26 +1051,7 @@ function renderInspector() {
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === s.dilution_factor));
   $("#chamberLabel").textContent = chamberLabel(s.chamber_type, a.params.custom_depth_mm);
 
-  const mat = $("#squareMatrix");
-  mat.innerHTML = "";
-  const side = { full_grid_3mm: 3, center_5x5_1mm: 5 }[cal.grid_mode] || 1;
-  $("#gridModeBadge").textContent = GRID_LABELS[cal.grid_mode] || cal.grid_mode;
-  mat.className = `square-matrix grid-${side}`;
-  (s.per_square || []).forEach((sq) => {
-    const cell = document.createElement("button");
-    cell.className = `sq-cell ${sq.selected ? "selected" : ""} ${sq.is_outlier ? "outlier" : ""}`;
-    const split = stained ? `${sq.live}L · ${sq.dead}D` : "";
-    cell.innerHTML = `<span class="sq-total mono">${sq.total}</span>${side < 5 && split ? `<span class="sq-sub mono">${split}</span>` : ""}`;
-    if (side === 5) cell.title = split;
-    if (side > 1) {
-      cell.setAttribute("aria-pressed", String(!!sq.selected));
-      cell.addEventListener("click", () => toggleSquare(sq.index));
-    }
-    mat.appendChild(cell);
-  });
-  $("#squareQuick").classList.toggle("hidden", side !== 5);
-  const picked = (s.per_square || []).filter((sq) => sq.selected).map((sq) => sq.index).join();
-  $$("[data-squares]").forEach((b) => b.classList.toggle("active", quickSquares(b).join() === picked));
+  renderSquares(s, cal, stained);
 
   const qcBadge = $("#qcBadge");
   qcBadge.className = `status-text ${q.qc_status}`;
@@ -902,10 +1061,11 @@ function renderInspector() {
   $("#qcGlare").textContent = `${(q.glare_ratio * 100).toFixed(1)}%`;
   $("#qcUniform").textContent = `${Math.round(q.illumination_uniformity * 100)}%`;
   $("#qcCal").textContent = cal.auto_detected ? "Auto" : state.frameScale || cal.known_scale ? "Countess 3" : "Manual";
+  $("#qcMedianDiam").textContent = formatMedianDiameterIQR(a.cells, stained);
 
   const wList = $("#warningsList");
   wList.innerHTML = "";
-  const allWarnings = [...new Set([...(q.warnings || []), ...(s.warnings || [])])];
+  const allWarnings = enrichDensityWarnings([...new Set([...(q.warnings || []), ...(s.warnings || [])])], s);
   $("#warningCount").textContent = allWarnings.length
     ? `${allWarnings.length} warning${allWarnings.length === 1 ? "" : "s"}` : "";
   allWarnings.forEach((w) => {
@@ -917,6 +1077,87 @@ function renderInspector() {
   renderPool();
 }
 
+function formatMedianDiameterIQR(cells, stained) {
+  const pick = (liveOnly) =>
+    (cells || [])
+      .filter((c) => c.is_included !== false && (!liveOnly || c.is_live) && Number.isFinite(c.diameter_um) && c.diameter_um > 0)
+      .map((c) => c.diameter_um)
+      .sort((a, b) => a - b);
+  let vals = stained ? pick(true) : pick(false);
+  if (!vals.length) vals = pick(false);
+  if (!vals.length) return "--";
+  const qAt = (p) => {
+    const pos = p * (vals.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.min(vals.length - 1, lo + 1);
+    return vals[lo] + (pos - lo) * (vals[hi] - vals[lo]);
+  };
+  return `${qAt(0.5).toFixed(1)} µm (IQR ${qAt(0.25).toFixed(1)} to ${qAt(0.75).toFixed(1)})`;
+}
+
+function enrichDensityWarnings(warnings, summary) {
+  if (!(summary?.mean_per_large_square > 200)) return warnings;
+  const extraDil = Math.max(2, Math.ceil(summary.mean_per_large_square / 75));
+  const sampleUl = extraDil <= 10 ? Math.round(100 / extraDil) : 10;
+  const bufferUl = extraDil <= 10 ? 100 - sampleUl : (extraDil - 1) * 10;
+  const estPerSq = Math.round(summary.mean_per_large_square / extraDil);
+  const hint = `Try 1:${extraDil} dilution (${sampleUl} uL sample + ${bufferUl} uL buffer) to hit ~${estPerSq}/sq.`;
+  let patched = false;
+  const next = warnings.map((w) => {
+    if (!patched && /^High density/i.test(w)) {
+      patched = true;
+      return `${w} ${hint}`;
+    }
+    return w;
+  });
+  if (!patched) next.push(`High density (${summary.mean_per_large_square.toFixed(1)}/sq). ${hint}`);
+  return next;
+}
+
+const CLIPPED_HINT = "Clipped by frame or eyepiece";
+
+/** "1×1 mm · 1.00 mm²", or just the grid for counts saved before areas were recorded. */
+function gridBadge(s, cal) {
+  const area = s.counted_area_mm2 > 0 ? `${s.counted_area_mm2.toFixed(2)} mm²` : "";
+  if (cal.is_partial_grid) return `Partial · ${s.squares_counted} sq${area ? ` (${area})` : ""}`;
+  const grid = cal.grid_mode === "center_5x5_1mm" ? "5×5" : GRID_LABELS[cal.grid_mode] || cal.grid_mode;
+  return area ? `${grid} · ${area}` : grid;
+}
+
+function renderSquares(s, cal, stained) {
+  const partial = !!cal.is_partial_grid;
+  const side = { full_grid_3mm: 3, center_5x5_1mm: 5 }[cal.grid_mode] || 1;
+  const cols = partial ? cal.sub_grid_cols : side;
+  const squares = s.per_square || [];
+  $("#gridModeBadge").textContent = gridBadge(s, cal);
+
+  const mat = $("#squareMatrix");
+  mat.innerHTML = "";
+  mat.className = `square-matrix ${partial ? "grid-partial" : `grid-${side}`} ${cols >= 5 ? "dense" : ""}`;
+  mat.style.gridTemplateColumns = partial ? `repeat(${cols}, minmax(0, 1fr))` : "";
+  squares.forEach((sq) => {
+    const clipped = !!sq.is_clipped && (partial || side > 1);
+    const cell = document.createElement("button");
+    cell.className = `sq-cell ${clipped ? "clipped" : ""} ${sq.selected ? "selected" : ""} ${sq.is_outlier ? "outlier" : ""}`;
+    const split = stained ? `${sq.live}L · ${sq.dead}D` : "";
+    const sub = clipped ? "Clip" : cols < 5 ? split : "";
+    cell.innerHTML = `<span class="sq-total mono">${sq.total}</span>${sub ? `<span class="sq-sub mono">${sub}</span>` : ""}`;
+    if (clipped) {
+      cell.title = CLIPPED_HINT;
+      cell.setAttribute("aria-disabled", "true");
+      cell.setAttribute("aria-label", `${sq.total} cells${sq.selected ? "" : ", not counted"}. ${CLIPPED_HINT}`);
+    } else if (partial || side > 1) {
+      if (cols >= 5) cell.title = split;
+      cell.setAttribute("aria-pressed", String(!!sq.selected));
+      cell.addEventListener("click", () => toggleSquare(sq.index));
+    }
+    mat.appendChild(cell);
+  });
+  $("#squareQuick").classList.toggle("hidden", partial || side !== 5);
+  const picked = (state.squares[cal.grid_mode] || []).join();
+  $$("[data-squares]").forEach((b) => b.classList.toggle("active", quickSquares(b).join() === picked));
+}
+
 function chamberLabel(type, customDepth) {
   const depth = chamberDepth(type, customDepth);
   return `${CHAMBERS[type]?.name || type}${depth ? ` (${depth} mm)` : ""}`;
@@ -925,20 +1166,27 @@ function chamberLabel(type, customDepth) {
 const quickSquares = (btn) =>
   btn.dataset.squares === "all" ? Array.from({ length: 25 }, (_, i) => i) : btn.dataset.squares.split(",").map(Number);
 
+const countedSquares = () => state.analysis.summary.per_square.filter((sq) => sq.selected).map((sq) => sq.index);
+
 function setSquares(list) {
-  state.squares[state.analysis.calibration.grid_mode] = list;
+  const cal = state.analysis.calibration;
+  if (cal.is_partial_grid) state.partialSquares = list;
+  else state.squares[cal.grid_mode] = list;
   recomputeCounts();
 }
 
 function toggleSquare(idx) {
-  let sel = state.analysis.summary.per_square.filter((sq) => sq.selected).map((sq) => sq.index);
-  if (sel.includes(idx)) {
-    if (sel.length > 1) sel = sel.filter((x) => x !== idx);
-  } else {
-    sel.push(idx);
-    sel.sort((a, b) => a - b);
-  }
-  setSquares(sel);
+  const { calibration: cal, summary } = state.analysis;
+  const counted = countedSquares();
+  const next = counted.includes(idx) ? counted.filter((x) => x !== idx) : [...counted, idx];
+  if (!next.length) return; // one square always stays
+  // On a whole grid, chosen squares that are clipped in this photo stay chosen for the next one.
+  const clipped = cal.is_partial_grid ? []
+    : (state.squares[cal.grid_mode] || []).filter((i) => summary.per_square[i]?.is_clipped && !next.includes(i));
+  const list = [...next, ...clipped].sort((a, b) => a - b);
+  // The engine widens a default list with only one square in view, which would undo this click.
+  const widened = next.length < 2 && list.join() === SQUARE_DEFAULTS[cal.grid_mode]?.join();
+  setSquares(widened ? next : list);
 }
 
 /* ---------- Canvas Rendering ---------- */
@@ -1034,39 +1282,10 @@ function drawGridOverlay() {
   const cal = state.analysis.calibration;
   if (cal.grid_mode === "free_fov") return;
   const { origin_x: ox, origin_y: oy, grid_width_px: gw, grid_height_px: gh } = cal;
-  const lw = 1.6 / state.zoom;
-  const liveCol = getCssVar("--live");
-  const deadCol = getCssVar("--dead");
   const accent = getCssVar("--accent");
 
-  if (cal.grid_mode === "center_5x5_1mm") {
-    drawSelectedSquares(ctx, cal, state.analysis.summary, { lineWidth: 1.4 / state.zoom, stroke: accent });
-  }
-
-  const divs = { full_grid_3mm: 3, center_5x5_1mm: 5 }[cal.grid_mode] || 4;
-  ctx.strokeStyle = "rgba(110, 110, 115, 0.45)";
-  ctx.lineWidth = 1.0 / state.zoom;
-  ctx.beginPath();
-  for (let i = 1; i < divs; i++) {
-    const x = ox + (gw * i) / divs;
-    const y = oy + (gh * i) / divs;
-    ctx.moveTo(x, oy); ctx.lineTo(x, oy + gh);
-    ctx.moveTo(ox, y); ctx.lineTo(ox + gw, y);
-  }
-  ctx.stroke();
-
-  ctx.lineWidth = lw;
-  ctx.strokeStyle = liveCol;
-  ctx.beginPath();
-  ctx.moveTo(ox, oy + gh); ctx.lineTo(ox, oy); ctx.lineTo(ox + gw, oy);
-  ctx.stroke();
-
-  ctx.strokeStyle = deadCol;
-  ctx.setLineDash([6 / state.zoom, 5 / state.zoom]);
-  ctx.beginPath();
-  ctx.moveTo(ox + gw, oy); ctx.lineTo(ox + gw, oy + gh); ctx.lineTo(ox, oy + gh);
-  ctx.stroke();
-  ctx.setLineDash([]);
+  drawSquares(ctx, state.analysis, { lineWidth: 1.4 / state.zoom, stroke: accent });
+  if (!cal.is_partial_grid) drawGridLines(cal, { ox, oy, gw, gh });
 
   if (state.tool === "calibrate") {
     const hs = 9 / state.zoom;
@@ -1080,6 +1299,38 @@ function drawGridOverlay() {
       ctx.stroke();
     });
   }
+}
+
+/** Rulings, with the counted edges in green and the excluded ones in red. */
+function drawGridLines(cal, { ox, oy, gw, gh }) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, state.analysis.image_width, state.analysis.image_height);
+  ctx.clip();
+  const divs = { full_grid_3mm: 3, center_5x5_1mm: 5 }[cal.grid_mode] || 4;
+  ctx.strokeStyle = "rgba(110, 110, 115, 0.45)";
+  ctx.lineWidth = 1.0 / state.zoom;
+  ctx.beginPath();
+  for (let i = 1; i < divs; i++) {
+    const x = ox + (gw * i) / divs;
+    const y = oy + (gh * i) / divs;
+    ctx.moveTo(x, oy); ctx.lineTo(x, oy + gh);
+    ctx.moveTo(ox, y); ctx.lineTo(ox + gw, y);
+  }
+  ctx.stroke();
+
+  ctx.lineWidth = 1.6 / state.zoom;
+  ctx.strokeStyle = getCssVar("--live");
+  ctx.beginPath();
+  ctx.moveTo(ox, oy + gh); ctx.lineTo(ox, oy); ctx.lineTo(ox + gw, oy);
+  ctx.stroke();
+
+  ctx.strokeStyle = getCssVar("--dead");
+  ctx.setLineDash([6 / state.zoom, 5 / state.zoom]);
+  ctx.beginPath();
+  ctx.moveTo(ox + gw, oy); ctx.lineTo(ox + gw, oy + gh); ctx.lineTo(ox, oy + gh);
+  ctx.stroke();
+  ctx.restore();
 }
 
 function drawDetections() {
@@ -1184,6 +1435,11 @@ function onPointerDown(e) {
     return;
   }
 
+  if (state.calibratingDeadCell && !state.analysis.summary.fluorescence) {
+    handleDeadCellCalibrationTap(imgPt);
+    return;
+  }
+
   const isFl = !!state.analysis.summary.fluorescence;
   if (state.tool === "toggle") {
     const hit = isFl ? null : findCellNear(imgPt.x, imgPt.y);
@@ -1245,6 +1501,19 @@ function onPointerDown(e) {
   }
 }
 
+/** Scale a cropped grid about the corner opposite the dragged one, keeping its shape. */
+function resizePartialGrid(cal, o, handle, dx, dy) {
+  const right = handle.includes("r"), bottom = handle.includes("b");
+  const kx = 1 + (right ? dx : -dx) / o.grid_width_px, ky = 1 + (bottom ? dy : -dy) / o.grid_height_px;
+  const k = Math.max(60 / Math.min(o.grid_width_px, o.grid_height_px), Math.min(kx, ky));
+  const fixX = o.origin_x + (right ? 0 : o.grid_width_px), fixY = o.origin_y + (bottom ? 0 : o.grid_height_px);
+  for (const key of ["origin_x", "sub_square_origin_x"]) cal[key] = fixX + (o[key] - fixX) * k;
+  for (const key of ["origin_y", "sub_square_origin_y"]) cal[key] = fixY + (o[key] - fixY) * k;
+  for (const key of ["grid_width_px", "grid_height_px", "sub_square_step_x", "sub_square_step_y", "large_square_px"]) cal[key] = o[key] * k;
+  cal.px_per_micron = Math.round(o.px_per_micron * k * 100000) / 100000;
+  cal.auto_detected = false;
+}
+
 function onPointerMove(e) {
   if (!state.analysis) return;
   const rect = canvas.getBoundingClientRect();
@@ -1265,6 +1534,12 @@ function onPointerMove(e) {
     if (state.dragHandle === "move") {
       cal.origin_x = o.origin_x + dx;
       cal.origin_y = o.origin_y + dy;
+      if (cal.is_partial_grid) {
+        cal.sub_square_origin_x = o.sub_square_origin_x + dx;
+        cal.sub_square_origin_y = o.sub_square_origin_y + dy;
+      }
+    } else if (cal.is_partial_grid) {
+      resizePartialGrid(cal, o, state.dragHandle, dx, dy);
     } else {
       let x0 = o.origin_x, y0 = o.origin_y, x1 = o.origin_x + o.grid_width_px, y1 = o.origin_y + o.grid_height_px;
       if (state.dragHandle.includes("l")) x0 += dx;
@@ -1307,7 +1582,13 @@ function onPointerMove(e) {
 
 function onPointerUp() {
   if (state.isPanning) { state.isPanning = false; updateCursor(); }
-  if (state.dragHandle) { state.dragHandle = null; recomputeCounts(); }
+  if (state.dragHandle) {
+    state.dragHandle = null;
+    // Without an eyepiece edge, only the frame clips squares, and that is measured on every count.
+    const { calibration: cal, quality } = state.analysis;
+    if (cal.square_coverages && !quality.eyepiece_vignette_detected) cal.square_coverages = cal.square_coverages.map(() => 1);
+    recomputeCounts();
+  }
   if (state.isLassoing) {
     state.isLassoing = false;
     const pts = state.lassoPoints;
@@ -1398,6 +1679,45 @@ function renderSaveButton() {
   const btn = $("#saveSampleBtn");
   btn.textContent = !state.saved ? "Save" : state.dirty ? "Update" : "Saved";
   btn.disabled = !state.analysis || (!!state.saved && !state.dirty);
+  const copyBtn = $("#copySummaryBtn");
+  if (copyBtn) copyBtn.disabled = !state.analysis;
+}
+
+async function copySummaryRow() {
+  if (!state.analysis) return;
+  const s = state.analysis.summary;
+  const f = s.fluorescence;
+  const name = ($("#sampleNameInput").value.trim() || "Untitled").replace(/[\t\r\n]+/g, " ");
+  const conc = f && !f.scale_known ? "" : Math.round(s.concentration_per_ml || 0);
+  const viability = viabilityOf(s);
+  const viab = f ? "" : viability !== null ? viability.toFixed(1) : "";
+  const live = f ? f.total : viability !== null ? s.included_live : s.included_total;
+  const dead = f || viability === null ? "" : s.included_dead;
+  const dilution = s.dilution_factor ?? "";
+  const area = s.counted_area_mm2 != null ? s.counted_area_mm2.toFixed(4) : "";
+  const row = [name, conc, viab, live, dead, dilution, area].join("\t");
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(row);
+    } else {
+      throw new Error("no clipboard");
+    }
+    toast("Copied to clipboard");
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = row;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      toast("Copied to clipboard");
+    } catch {
+      toast("Copy is blocked in this browser");
+    }
+  }
 }
 
 function markDirty() {
@@ -1480,9 +1800,63 @@ function bindBatchEvents() {
 const POOL_KEY = "cytocount-pool";
 const pool = { on: false, items: [], ...readStored(sessionStorage, POOL_KEY) };
 
+/** Tiny 64-bit perceptual difference hash (9x8 grayscale -> 16 hex chars) to catch duplicate photos. */
+function computeCanvasDHash(sourceCanvas) {
+  if (!sourceCanvas || !sourceCanvas.width || !sourceCanvas.height) return null;
+  const c = document.createElement("canvas");
+  c.width = 9;
+  c.height = 8;
+  const g = c.getContext("2d");
+  g.drawImage(sourceCanvas, 0, 0, 9, 8);
+  const d = g.getImageData(0, 0, 9, 8).data;
+  const gray = new Float32Array(72);
+  for (let i = 0, p = 0; i < 72; i++, p += 4) {
+    gray[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+  }
+  let hex = "";
+  for (let y = 0; y < 8; y++) {
+    let byte = 0;
+    const row = y * 9;
+    for (let x = 0; x < 8; x++) {
+      if (gray[row + x] > gray[row + x + 1]) byte |= 1 << (7 - x);
+    }
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function dHashHamming(a, b) {
+  if (!a || !b || a.length !== 16 || b.length !== 16) return Infinity;
+  let dist = 0;
+  for (let i = 0; i < 16; i += 2) {
+    let v = parseInt(a.slice(i, i + 2), 16) ^ parseInt(b.slice(i, i + 2), 16);
+    while (v) {
+      v &= v - 1;
+      dist++;
+    }
+  }
+  return dist;
+}
+
+function findPoolDuplicateWarnings() {
+  const warns = [];
+  for (let j = 1; j < pool.items.length; j++) {
+    const hJ = pool.items[j].dhash;
+    if (!hJ) continue;
+    for (let i = 0; i < j; i++) {
+      if (dHashHamming(pool.items[i].dhash, hJ) <= 5) {
+        warns.push(`Photo #${j + 1} looks identical to photo #${i + 1}`);
+        break;
+      }
+    }
+  }
+  return warns;
+}
+
 function putInPool({ id, name, base, result }) {
   const { per_square, ...summary } = result.summary;
-  const item = { id, name, summary, params: { custom_depth_mm: result.params.custom_depth_mm ?? null }, thumbnail_b64: makeThumbnailB64(base, 160) };
+  const dhash = computeCanvasDHash(base);
+  const item = { id, name, summary, dhash, params: { custom_depth_mm: result.params.custom_depth_mm ?? null }, thumbnail_b64: makeThumbnailB64(base, 160) };
   const at = pool.items.findIndex((x) => x.id === id);
   if (at >= 0) pool.items[at] = item;
   else {
@@ -1490,6 +1864,7 @@ function putInPool({ id, name, base, result }) {
     $("#poolCard").open = true;
   }
   changePool();
+  announcePool();
 }
 
 function changePool() {
@@ -1504,8 +1879,10 @@ function renderPool() {
   $("#cameraPoolToggle").checked = pool.on;
   const n = pool.items.length;
   const p = poolReplicateRecords(pool.items);
+  const dupWarnings = findPoolDuplicateWarnings();
+  const allPoolWarnings = [...(p?.warnings || []), ...dupWarnings];
   $("#poolCount").textContent = n;
-  $("#poolCount").classList.toggle("warn", !!p?.warnings.length);
+  $("#poolCount").classList.toggle("warn", !!allPoolWarnings.length);
   $("#poolBody").classList.toggle("hidden", !n);
   $("#savePoolBtn").classList.toggle("hidden", n < 2);
   $("#clearPoolBtn").classList.toggle("hidden", !n);
@@ -1526,7 +1903,7 @@ function renderPool() {
   $("#poolMean").textContent = `${formatSci(p.summary.concentration_per_ml)} /mL`;
   $("#poolCV").textContent = percentOr(p.summary.between_photo_cv_percent);
   $("#poolViab").textContent = percentOr(viabilityOf(p.summary), "N/A");
-  $("#poolWarnings").innerHTML = p.warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+  $("#poolWarnings").innerHTML = allPoolWarnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
 }
 
 const percentOr = (v, none = "--") => (v === null || v === undefined ? none : `${v.toFixed(1)}%`);
@@ -1609,6 +1986,10 @@ function bindHistoryEvents() {
     history.poolOpen = !history.poolOpen;
     renderHistoryPool();
   });
+  $("#growthSeriesSelect").addEventListener("change", () => {
+    history.growthPrefix = $("#growthSeriesSelect").value;
+    renderHistoryGrowth(visibleHistory());
+  });
 }
 
 const visibleHistory = () => filterSampleRecords(history.items, $("#historySearchInput").value);
@@ -1649,6 +2030,45 @@ function renderHistory() {
   }
   items.forEach((item) => list.appendChild(historyRow(item)));
   renderHistorySelection();
+  renderHistoryGrowth(items);
+}
+
+function renderHistoryGrowth(items) {
+  const analytics = computeGrowthAnalytics(items);
+  const sel = $("#growthSeriesSelect");
+  const seriesRow = $("#growthSeriesRow");
+  const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+
+  if (!analytics.series.length) {
+    $("#growthMeta").textContent = "No data";
+    $("#growthMedianTd").textContent = "--";
+    $("#growthMeanViab").textContent = "--";
+    $("#growthSpan").textContent = "--";
+    seriesRow.classList.add("hidden");
+    $("#growthSvgWrap").innerHTML = renderGrowthSparklineSVG([], { width: 336, height: 120, theme });
+    return;
+  }
+
+  let activeSeries = analytics.series.find((s) => s.prefix === history.growthPrefix)
+    || analytics.series.find((s) => s.count >= 2)
+    || analytics.series[0];
+  history.growthPrefix = activeSeries.prefix;
+
+  seriesRow.classList.toggle("hidden", analytics.series.length < 2);
+  sel.innerHTML = analytics.series
+    .map((s) => `<option value="${escapeHtml(s.prefix)}"${s.prefix === activeSeries.prefix ? " selected" : ""}>${escapeHtml(s.prefix)} (${s.count})</option>`)
+    .join("");
+
+  const td = activeSeries.median_td_hours;
+  const viab = activeSeries.mean_viability_percent;
+  const span = activeSeries.total_span_hours;
+  const spanLabel = span >= 96 ? `${(span / 24).toFixed(1)} d` : `${span.toFixed(1)} h`;
+
+  $("#growthMeta").textContent = td !== null ? `Td ${td.toFixed(1)} h` : `${activeSeries.count} pts`;
+  $("#growthMedianTd").textContent = td !== null ? `${td.toFixed(1)} h` : "Need 2+ timepoints";
+  $("#growthMeanViab").textContent = viab !== null ? `${viab.toFixed(1)}%` : "--";
+  $("#growthSpan").textContent = `${activeSeries.count} pts · ${spanLabel}`;
+  $("#growthSvgWrap").innerHTML = renderGrowthSparklineSVG(activeSeries, { width: 336, height: 136, theme });
 }
 
 function historyRow(item) {
@@ -1827,7 +2247,14 @@ async function triggerExport(kind) {
   }
 }
 
-/* ---------- Camera Capture ---------- */
+/* ---------- Camera Capture, Auto-Snap & Z-Sweep ---------- */
+
+let autoSnapEnabled = false;
+let autoSnapTimer = null;
+let autoSnapMonitor = null;
+let autoSnapCanvas = null;
+let zSweepActive = false;
+let zSweepAborted = false;
 
 async function openCamera() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -1843,12 +2270,16 @@ async function openCamera() {
     setCameraStatus("");
     $("#cameraModal").classList.remove("hidden");
     renderCameraControls();
+    if (autoSnapEnabled) startAutoSnap();
   } catch {
     $("#nativeCameraInput").click();
   }
 }
 
 function closeCamera() {
+  zSweepAborted = true;
+  zSweepActive = false;
+  stopAutoSnap();
   if (state.cameraStream) {
     state.cameraStream.getTracks().forEach((t) => t.stop());
     state.cameraStream = null;
@@ -1862,10 +2293,161 @@ function setCameraStatus(msg) {
   $("#cameraStatus").classList.toggle("hidden", !msg);
 }
 
+function setCameraFocusHud({ visible, pill = "", score = "", progress = 0, tone = "" }) {
+  const hud = $("#cameraFocusHud");
+  hud.classList.toggle("hidden", !visible);
+  if (!visible) return;
+  const pillEl = $("#cameraFocusPill");
+  const fillEl = $("#cameraFocusFill");
+  pillEl.textContent = pill;
+  pillEl.className = `camera-focus-pill${tone ? ` status-${tone}` : ""}`;
+  $("#cameraFocusScore").textContent = score;
+  fillEl.style.width = `${Math.max(0, Math.min(100, progress))}%`;
+  fillEl.className = `camera-focus-fill${tone ? ` status-${tone}` : ""}`;
+}
+
+function startAutoSnap() {
+  stopAutoSnap();
+  autoSnapMonitor = createAutoSnapMonitor({
+    minSharpness: 18,
+    maxMotion: 0.018,
+    stableFramesRequired: 4,
+    burstCount: 3,
+    cooldownMs: 1800,
+  });
+  setCameraFocusHud({ visible: true, pill: "Hold steady", score: "", progress: 0 });
+  autoSnapTimer = setInterval(autoSnapTick, 120);
+}
+
+function stopAutoSnap() {
+  if (autoSnapTimer) {
+    clearInterval(autoSnapTimer);
+    autoSnapTimer = null;
+  }
+  if (autoSnapMonitor) {
+    autoSnapMonitor.reset();
+    autoSnapMonitor = null;
+  }
+  if (!zSweepActive) setCameraFocusHud({ visible: false });
+}
+
+function captureVideoFrame(video, maxSide = WORK_SIDE) {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const sc = Math.min(1, maxSide / Math.max(vw, vh));
+  const w = Math.max(3, Math.round(vw * sc));
+  const h = Math.max(3, Math.round(vh * sc));
+  if (!autoSnapCanvas) autoSnapCanvas = document.createElement("canvas");
+  if (autoSnapCanvas.width !== w || autoSnapCanvas.height !== h) {
+    autoSnapCanvas.width = w;
+    autoSnapCanvas.height = h;
+  }
+  const g = autoSnapCanvas.getContext("2d", { willReadFrequently: true });
+  g.drawImage(video, 0, 0, w, h);
+  const { data } = g.getImageData(0, 0, w, h);
+  return { rgba: data, width: w, height: h };
+}
+
+function autoSnapTick() {
+  if (!autoSnapEnabled || !autoSnapMonitor || photosRunning || zSweepActive) return;
+  if ($("#cameraModal").classList.contains("hidden")) {
+    stopAutoSnap();
+    return;
+  }
+  const video = $("#cameraVideo");
+  const frame = captureVideoFrame(video, WORK_SIDE);
+  if (!frame) return;
+
+  const res = autoSnapMonitor.pushFrame(frame.rgba, frame.width, frame.height, performance.now());
+  const tone =
+    res.status === "ready" ? "ready"
+    : res.status === "stabilizing" || res.status === "bursting" ? "locking"
+    : res.status === "blurry" || res.status === "moving" ? "warn"
+    : "";
+  const pct = res.progress > 0 ? Math.round(res.progress * 100) : Math.min(45, Math.round((res.sharpness / 36) * 45));
+  setCameraFocusHud({
+    visible: true,
+    pill: res.hint,
+    score: `Sharp ${Math.round(res.sharpness)}`,
+    progress: pct,
+    tone,
+  });
+
+  if (res.status === "ready" && res.bestFrame) {
+    const bestCanvas = canvasFromRGBA(res.bestFrame.rgba, res.bestFrame.width, res.bestFrame.height);
+    if (batch.keepOpen) setCameraStatus("Captured sharpest frame");
+    else closeCamera();
+    runPhotos([async () => ({ base: bestCanvas, name: captureName(), frameScale: null })], { from: "camera", keep: batch.keepOpen });
+  }
+}
+
+async function runZSweep() {
+  const video = $("#cameraVideo");
+  if (photosRunning || zSweepActive || !video.videoWidth) return;
+  const resumeAutoSnap = autoSnapEnabled;
+  if (autoSnapTimer) {
+    clearInterval(autoSnapTimer);
+    autoSnapTimer = null;
+  }
+  zSweepActive = true;
+  zSweepAborted = false;
+  renderCameraControls();
+
+  const totalFrames = 6;
+  const intervalMs = 265;
+  const frames = [];
+  let frameW = 0;
+  let frameH = 0;
+
+  try {
+    for (let i = 1; i <= totalFrames; i++) {
+      if (zSweepAborted || $("#cameraModal").classList.contains("hidden")) return;
+      const msg = `Focus sweep ${i}/${totalFrames}`;
+      setCameraStatus(msg);
+      setCameraFocusHud({ visible: true, pill: msg, score: "Turn fine focus", progress: Math.round((i / totalFrames) * 100), tone: "locking" });
+      const cap = captureVideoFrame(video, 1200);
+      if (!cap) break;
+      frameW = cap.width;
+      frameH = cap.height;
+      frames.push({ rgba: new Uint8ClampedArray(cap.rgba), width: frameW, height: frameH });
+      if (i < totalFrames) await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    if (zSweepAborted || frames.length < 2) return;
+
+    setCameraStatus("Fusing focus stack...");
+    setCameraFocusHud({ visible: true, pill: "Fusing focus stack...", score: `${frames.length} planes`, progress: 100, tone: "ready" });
+    await new Promise((r) => setTimeout(r, 20));
+    if (zSweepAborted) return;
+
+    const fused = fuseFocusStack(frames, frameW, frameH);
+    const fusedCanvas = canvasFromRGBA(fused.rgba, fused.width, fused.height);
+    zSweepActive = false;
+    if (batch.keepOpen) {
+      setCameraStatus(`Focus sweep fused (${fused.frame_count} planes)`);
+      if (resumeAutoSnap && autoSnapEnabled) startAutoSnap();
+    } else {
+      closeCamera();
+    }
+    runPhotos([async () => ({ base: fusedCanvas, name: `ZSweep_${captureName().slice(8)}`, frameScale: null })], { from: "camera", keep: batch.keepOpen });
+  } catch (err) {
+    zSweepActive = false;
+    setCameraStatus(`Z-Sweep failed: ${err.message}`);
+    if (resumeAutoSnap && autoSnapEnabled && !$("#cameraModal").classList.contains("hidden")) startAutoSnap();
+  } finally {
+    zSweepActive = false;
+    renderCameraControls();
+  }
+}
+
 function renderCameraControls() {
   $("#keepOpenToggle").checked = batch.keepOpen;
+  $("#autoSnapToggle").checked = autoSnapEnabled;
+  $("#cameraVoiceToggle").checked = voice.on;
   $("#cancelCameraBtn").textContent = batch.keepOpen ? "Done" : "Cancel";
-  $("#snapCameraBtn").disabled = photosRunning || !$("#cameraVideo").videoWidth;
+  const ready = !photosRunning && !zSweepActive && !!$("#cameraVideo").videoWidth;
+  $("#snapCameraBtn").disabled = !ready;
+  $("#zSweepBtn").disabled = !ready;
   const next = $("#cameraNext");
   next.textContent = `Next: ${autoName()}`;
   next.classList.toggle("hidden", !autoName() || !(batch.on || batch.keepOpen || pool.on));
@@ -1874,7 +2456,7 @@ function renderCameraControls() {
 function snapCamera() {
   const video = $("#cameraVideo");
   const c = document.createElement("canvas");
-  if (photosRunning || !video.videoWidth) return;
+  if (photosRunning || zSweepActive || !video.videoWidth) return;
   c.width = video.videoWidth;
   c.height = video.videoHeight;
   c.getContext("2d").drawImage(video, 0, 0);
@@ -1882,6 +2464,171 @@ function snapCamera() {
   else closeCamera();
   // With the camera left open, the next capture replaces this one, so it has to be kept.
   runPhotos([async () => ({ base: c, name: captureName(), frameScale: null })], { from: "camera", keep: batch.keepOpen });
+}
+
+/* ---------- Voice Readout & Microscope Profiles (Bench Assist) ---------- */
+
+const VOICE_KEY = "cytocount-voice";
+const SCOPE_PROFILE_KEY = "cytocount-active-scope-profile";
+const voice = { on: false };
+const announcer = createSpeechAnnouncer({ enabled: false });
+
+function initVoice() {
+  try {
+    voice.on = localStorage.getItem(VOICE_KEY) === "1";
+  } catch {
+    voice.on = false;
+  }
+  announcer.setEnabled(voice.on);
+  $("#voiceReadoutToggle").checked = voice.on;
+  $("#cameraVoiceToggle").checked = voice.on;
+}
+
+function setVoiceEnabled(on) {
+  voice.on = Boolean(on);
+  try {
+    localStorage.setItem(VOICE_KEY, voice.on ? "1" : "0");
+  } catch {}
+  announcer.setEnabled(voice.on);
+  $("#voiceReadoutToggle").checked = voice.on;
+  $("#cameraVoiceToggle").checked = voice.on;
+}
+
+function announceAnalysis(sampleName, summary) {
+  if (!voice.on || !summary) return;
+  announcer.speak(formatSpokenSummary({ sampleName, summary }));
+}
+
+function announcePool() {
+  if (!voice.on || !pool.items.length) return;
+  const p = poolReplicateRecords(pool.items);
+  if (!p) return;
+  const viab = viabilityOf(p.summary);
+  announcer.speak(formatSpokenSummary({
+    sampleName: $("#sampleNameInput").value.trim(),
+    poolSummary: {
+      count: pool.items.length,
+      mean_concentration_per_ml: p.summary.concentration_per_ml,
+      viability_percent: viab,
+      viability_available: viab !== null,
+    },
+  }));
+}
+
+function initScopeProfiles() {
+  state.scopeProfiles = loadMicroscopeProfiles();
+  try {
+    state.activeScopeProfileId = localStorage.getItem(SCOPE_PROFILE_KEY) || "";
+  } catch {
+    state.activeScopeProfileId = "";
+  }
+  const active = state.scopeProfiles.find((p) => p.id === state.activeScopeProfileId);
+  if (active) {
+    state.params.blue_lab_b_threshold = active.blue_lab_b_threshold;
+    if (Number.isFinite(active.blue_excess_threshold)) state.params.blue_excess_threshold = active.blue_excess_threshold;
+    syncParamsUI();
+  } else {
+    state.activeScopeProfileId = "";
+  }
+  renderScopeProfiles();
+}
+
+function renderScopeProfiles() {
+  const sel = $("#scopeProfileSelect");
+  if (!sel) return;
+  sel.innerHTML = `<option value="">Default</option>` + state.scopeProfiles
+    .map((p) => `<option value="${escapeHtml(p.id)}"${p.id === state.activeScopeProfileId ? " selected" : ""}>${escapeHtml(p.name)} (b* ${p.blue_lab_b_threshold})</option>`)
+    .join("");
+  $("#deleteScopeProfileBtn").disabled = !state.activeScopeProfileId;
+  const canCal = state.mode === "brightfield" && !!state.baseCanvas && !!state.analysis && !state.analysis.summary.fluorescence;
+  const calBtn = $("#calibrateDeadCellBtn");
+  calBtn.disabled = !canCal;
+  calBtn.classList.toggle("active", state.calibratingDeadCell);
+  calBtn.textContent = state.calibratingDeadCell ? "Tap a blue dead cell..." : "Calibrate from dead cell";
+}
+
+function setCalibratingDeadCell(on) {
+  state.calibratingDeadCell = Boolean(on);
+  updateCursor();
+  renderScopeProfiles();
+}
+
+function bindScopeProfileEvents() {
+  $("#scopeProfileSelect").addEventListener("change", (e) => {
+    const id = e.target.value;
+    state.activeScopeProfileId = id;
+    try { localStorage.setItem(SCOPE_PROFILE_KEY, id); } catch {}
+    const prof = state.scopeProfiles.find((p) => p.id === id);
+    if (prof) {
+      state.params.blue_lab_b_threshold = prof.blue_lab_b_threshold;
+      if (Number.isFinite(prof.blue_excess_threshold)) state.params.blue_excess_threshold = prof.blue_excess_threshold;
+      toast(`Applied ${prof.name}`);
+    } else {
+      const def = defaultParams();
+      state.params.blue_lab_b_threshold = def.blue_lab_b_threshold;
+      state.params.blue_excess_threshold = def.blue_excess_threshold;
+      toast("Restored default color profile");
+    }
+    syncParamsUI();
+    renderScopeProfiles();
+    if (state.mode === "brightfield" && state.baseCanvas) analyzeCurrentCanvas();
+  });
+
+  $("#deleteScopeProfileBtn").addEventListener("click", () => {
+    if (!state.activeScopeProfileId) return;
+    state.scopeProfiles = deleteMicroscopeProfile(state.activeScopeProfileId);
+    state.activeScopeProfileId = "";
+    try { localStorage.setItem(SCOPE_PROFILE_KEY, ""); } catch {}
+    const def = defaultParams();
+    state.params.blue_lab_b_threshold = def.blue_lab_b_threshold;
+    state.params.blue_excess_threshold = def.blue_excess_threshold;
+    syncParamsUI();
+    renderScopeProfiles();
+    toast("Profile deleted");
+    if (state.mode === "brightfield" && state.baseCanvas) analyzeCurrentCanvas();
+  });
+
+  $("#calibrateDeadCellBtn").addEventListener("click", () => {
+    if (!state.baseCanvas || !state.analysis || state.analysis.summary.fluorescence) return;
+    const next = !state.calibratingDeadCell;
+    setCalibratingDeadCell(next);
+    if (next) toast("Tap a known blue dead cell");
+  });
+}
+
+function handleDeadCellCalibrationTap(imgPt) {
+  setCalibratingDeadCell(false);
+  if (!state.baseCanvas || !state.analysis) return;
+  const w = state.baseCanvas.width;
+  const h = state.baseCanvas.height;
+  const { data } = state.baseCanvas.getContext("2d").getImageData(0, 0, w, h);
+  const cal = state.analysis.calibration;
+  const hit = findCellNear(imgPt.x, imgPt.y) || {
+    x: imgPt.x,
+    y: imgPt.y,
+    radius_px: Math.max(5.5, 7 * (cal?.px_per_micron || 1)),
+  };
+  const illum = estimateBackgroundIlluminant(data, w, h);
+  const sameLampCount = state.scopeProfiles.filter((p) => p.name.startsWith(illum.lampType)).length;
+  const profileName = `${illum.lampType} ${sameLampCount + 1}`;
+
+  const profile = calibrateMicroscopeProfile({
+    name: profileName,
+    rgba: data,
+    width: w,
+    height: h,
+    tappedCell: hit,
+    cells: state.analysis.cells,
+  });
+  state.scopeProfiles = saveMicroscopeProfile(profile);
+  state.activeScopeProfileId = profile.id;
+  try { localStorage.setItem(SCOPE_PROFILE_KEY, profile.id); } catch {}
+  state.params.blue_lab_b_threshold = profile.blue_lab_b_threshold;
+  state.params.blue_excess_threshold = profile.blue_excess_threshold;
+  syncParamsUI();
+  renderScopeProfiles();
+  toast(`Saved ${profile.name} (b* ${profile.blue_lab_b_threshold})`);
+  analyzeCurrentCanvas();
 }
 
 function showAnalyzing(show, text = "Counting…") {
@@ -1924,6 +2671,7 @@ function setMode(mode) {
 
   state.mode = mode;
   state.hoverCellId = null;
+  if (state.calibratingDeadCell) setCalibratingDeadCell(false);
   $("#cellTooltip").classList.add("hidden");
   document.documentElement.setAttribute("data-mode", mode);
   $$("[data-mode-set]").forEach((b) => {
@@ -1947,10 +2695,13 @@ function showSession() {
   $("#exportMenuBtn").disabled = !has;
   renderSaveButton();
   $("#reanalyzeBtn").disabled = !has || (state.mode === "fluorescence" && !Object.keys(state.fl.channels).length);
+  renderScopeProfiles();
   if (state.mode === "fluorescence") {
     renderChannelList();
     renderScale();
     $("#thresholdBlock").classList.toggle("hidden", !has);
+    renderFlControlBar();
+    renderSpilloverControls();
   }
   if (has) {
     resizeCanvas();
@@ -2050,7 +2801,11 @@ async function openChannels(items, { keepOthers = false } = {}) {
     return;
   }
   state.fl = next;
-  if (resetGates) state.params.thresholds = {};
+  if (resetGates) {
+    state.params.thresholds = state.flControl && !state.flControl.isDemo ? { ...state.flControl.thresholds } : {};
+  } else if (state.flControl) {
+    state.params.thresholds = { ...state.flControl.thresholds, ...state.params.thresholds };
+  }
   if (newSample) {
     if (batch.on && state.analysis) $("#notesInput").value = ""; // they belong to the previous sample
     // Drop the previous counts with the previous name, so they can never be saved under the new one.
@@ -2117,17 +2872,21 @@ async function runFluorescence() {
   showAnalyzing(true);
   try {
     const { manual_px_per_micron, ...params } = countParams();
+    const mergedThresholds = state.flControl
+      ? { ...state.flControl.thresholds, ...(params.thresholds || {}) }
+      : (params.thresholds || {});
     const { result, signals } = await runWorkerJob("fluorescence", {
       bf: fl.bf ? { rgba: fl.bf.canvas.getContext("2d").getImageData(0, 0, width, height).data } : null,
       channels: keys.map((key) => ({ key, data: fl.channels[key].plane, white: fl.channels[key].white })),
       width,
       height,
-      params: { ...params, px_per_micron: fl.pxPerUm ? (fl.pxPerUm * width) / ref.origWidth : null },
+      params: { ...params, thresholds: mergedThresholds, px_per_micron: fl.pxPerUm ? (fl.pxPerUm * width) / ref.origWidth : null },
     });
     if (token !== flJob) return;
     markDirty();
     showFluorescence(result, signals);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
+    announceAnalysis($("#sampleNameInput").value.trim() || "Fluorescence", state.analysis.summary);
     return true;
   } catch (err) {
     if (token === flJob) {
@@ -2155,10 +2914,12 @@ async function loadFluorescenceDemo() {
     fl.scaleSource = "Sample";
     fl.isDemo = true;
     state.fl = fl;
+    state.flSpillover = {};
     Object.assign(state, { photoId: newId(), saved: null });
     $("#sampleNameInput").value = "fluorescence_sample";
     showFluorescence(result, signals);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
+    announceAnalysis("fluorescence_sample", state.analysis.summary);
   } catch (err) {
     if (token === flJob) toast(`Error: ${err.message}`);
   } finally {
@@ -2172,6 +2933,15 @@ function showFluorescence(result, signals) {
   state.fl.tints = {};
   for (const key of Object.keys(signals)) {
     state.fl.tints[key] = tintChannel(key, signals[key], result.image_width, result.image_height, result.summary.fluorescence.info[key]);
+  }
+  const f = result.summary.fluorescence;
+  if (f && f.channels.length >= 2) {
+    const activeCoeffs = activeSpilloverCoeffs(f.channels);
+    if (Object.keys(activeCoeffs).length) {
+      const sm = buildSpilloverMatrix(f.channels, activeCoeffs);
+      applySpilloverCompensation(result.cells, f.channels, sm, { in_place: true });
+      refreshFluorescence(result.summary, result.cells, { histograms: true });
+    }
   }
   hydrateSession(result, buildComposite(result.image_width, result.image_height));
   showSession();
@@ -2247,6 +3017,12 @@ function addFluorescenceCell(pt) {
   const cell = makeCell(id, pt.x, pt.y, radii.length ? radii[radii.length >> 1] : 7 * ppm, ppm, 1, true);
   a.cells.push(cell);
   measureCells([cell], state.fl.signals, a.image_width, a.image_height, ppm, a.cells);
+  const flChannels = a.summary.fluorescence?.channels || [];
+  const activeCoeffs = activeSpilloverCoeffs(flChannels);
+  if (Object.keys(activeCoeffs).length) {
+    const sm = buildSpilloverMatrix(flChannels, activeCoeffs);
+    applySpilloverCompensation([cell], flChannels, sm, { in_place: true });
+  }
   recomputeCounts();
 }
 
@@ -2277,7 +3053,9 @@ function renderFluorescenceInspector() {
   $("#chamberLabel").textContent = `${chamberDepth(s.chamber_type, a.params.custom_depth_mm) ?? 0.1} mm deep`;
 
   $("#flWarnings").innerHTML = [...f.warnings, ...(s.warnings || [])].map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+  renderFlControlBar();
   renderThresholds();
+  renderSpilloverControls();
   updateGateReadout();
 }
 
@@ -2360,10 +3138,11 @@ function drawThreshold(key) {
   const { min, max, counts } = f.info[key].histogram;
   const t = f.thresholds[key];
   const isAuto = t === f.info[key].auto_threshold;
+  const isControl = state.flControl?.thresholds?.[key] !== undefined && Math.abs(t - state.flControl.thresholds[key]) < 1e-4;
   item.querySelector(".mono").textContent = t.toFixed(1);
   const auto = item.querySelector("button");
   auto.disabled = isAuto;
-  item.querySelector(".threshold-source").textContent = isAuto ? "" : "Manual";
+  item.querySelector(".threshold-source").textContent = isControl ? "Control" : isAuto ? "" : "Manual";
 
   const cv = item.querySelector("canvas");
   const w = cv.clientWidth || 298, h = cv.clientHeight || 46;
@@ -2461,9 +3240,203 @@ function historyStats(item) {
   return `${conc} · ${f.channels.map((k) => `${k}+ ${f.by_channel[k].percent.toFixed(0)}%`).join(" ")}`;
 }
 
+/* ---------- Fluorescence: WT Control Gate & Spillover Compensation ---------- */
+
+const FL_CONTROL_KEY = "cytocount-fl-control";
+
+function initFlControl() {
+  const saved = readStored(sessionStorage, FL_CONTROL_KEY);
+  if (saved && saved.thresholds && typeof saved.thresholds === "object") {
+    state.flControl = saved;
+  }
+}
+
+function renderFlControlBar() {
+  const bar = $("#flControlBar");
+  const setBtn = $("#setFlControlBtn");
+  const hasFl = Boolean(state.analysis?.summary?.fluorescence);
+  if (setBtn) setBtn.disabled = !hasFl;
+  if (!bar) return;
+  if (!state.flControl) {
+    bar.classList.add("hidden");
+    return;
+  }
+  const pct = ((state.flControl.quantile ?? 0.995) * 100).toFixed(1);
+  $("#flControlBadge").textContent = `Control: ${state.flControl.control_name} (${pct}%)`;
+  bar.classList.remove("hidden");
+}
+
+function setFlControlFromCurrent() {
+  if (!state.analysis?.summary?.fluorescence) return;
+  const f = state.analysis.summary.fluorescence;
+  const noiseSigmas = {};
+  for (const ch of f.channels) {
+    if (f.info?.[ch]?.background_sigma !== undefined) noiseSigmas[ch] = f.info[ch].background_sigma;
+  }
+  const controlName = $("#sampleNameInput").value.trim() || "WT Control";
+  const cal = calibrateFromControl(state.analysis.cells, f.channels, {
+    quantile: 0.995,
+    min_sigma_floor: 3.0,
+    noise_sigmas: noiseSigmas,
+    control_name: controlName,
+  });
+  state.flControl = { ...cal, isDemo: Boolean(state.fl.isDemo) };
+  writeStored(sessionStorage, FL_CONTROL_KEY, state.flControl);
+
+  const nextManual = { ...(state.params.thresholds || {}) };
+  for (const ch of f.channels) {
+    if (Number.isFinite(cal.thresholds[ch])) {
+      f.thresholds[ch] = cal.thresholds[ch];
+      nextManual[ch] = cal.thresholds[ch];
+    }
+  }
+  state.params.thresholds = nextManual;
+  refreshFluorescence(state.analysis.summary, state.analysis.cells, { histograms: true });
+  markDirty();
+  renderFlControlBar();
+  renderThresholds();
+  updateGateReadout();
+  scheduleDraw();
+  toast(`Control gate locked (${controlName})`);
+}
+
+function clearFlControl() {
+  state.flControl = null;
+  try { sessionStorage.removeItem(FL_CONTROL_KEY); } catch {}
+  state.params.thresholds = {};
+  if (state.analysis?.summary?.fluorescence) {
+    const f = state.analysis.summary.fluorescence;
+    for (const ch of f.channels) {
+      f.thresholds[ch] = f.info[ch].auto_threshold;
+    }
+    refreshFluorescence(state.analysis.summary, state.analysis.cells, { histograms: true });
+    markDirty();
+    renderThresholds();
+    updateGateReadout();
+    scheduleDraw();
+  }
+  renderFlControlBar();
+  toast("Control gate cleared");
+}
+
+function activeSpilloverPairs(channels) {
+  if (!Array.isArray(channels) || channels.length < 2) return [];
+  if (channels.length === 2) {
+    return [
+      [channels[0], channels[1]],
+      [channels[1], channels[0]],
+    ];
+  }
+  const pairs = [];
+  for (let i = 0; i < channels.length; i++) {
+    for (let j = i + 1; j < channels.length; j++) {
+      pairs.push([channels[i], channels[j]]);
+    }
+  }
+  return pairs;
+}
+
+function activeSpilloverCoeffs(channels) {
+  const chSet = new Set(channels || []);
+  const coeffs = {};
+  for (const [key, val] of Object.entries(state.flSpillover || {})) {
+    const [src, tgt] = key.split("->");
+    if (chSet.has(src) && chSet.has(tgt) && Number.isFinite(val) && val > 0) {
+      coeffs[key] = val;
+    }
+  }
+  return coeffs;
+}
+
+function updateSpilloverMeta(channels) {
+  const meta = $("#spilloverMeta");
+  if (!meta) return;
+  const active = Object.entries(activeSpilloverCoeffs(channels));
+  if (!active.length) meta.textContent = "Off";
+  else if (active.length === 1) meta.textContent = `${active[0][0].replace("->", " -> ")} ${(active[0][1] * 100).toFixed(1)}%`;
+  else meta.textContent = `${active.length} active`;
+}
+
+function renderSpilloverControls() {
+  const fold = $("#spilloverFold");
+  if (!fold) return;
+  const f = state.analysis?.summary?.fluorescence;
+  const show = state.mode === "fluorescence" && Boolean(f && f.channels.length >= 2);
+  fold.classList.toggle("hidden", !show);
+  if (!show) return;
+
+  const container = $("#spilloverSliders");
+  container.innerHTML = "";
+  const pairs = activeSpilloverPairs(f.channels);
+  for (const [src, tgt] of pairs) {
+    const pairKey = `${src}->${tgt}`;
+    const pct = Math.round(((state.flSpillover[pairKey] || 0) * 100) * 10) / 10;
+    const row = document.createElement("div");
+    row.className = "spillover-row";
+    row.innerHTML = `
+      <div class="slider-head">
+        <span>${src} -&gt; ${tgt}</span>
+        <span class="mono" data-spill-val="${pairKey}">${pct.toFixed(1)}%</span>
+      </div>
+      <input type="range" min="0" max="30" step="0.5" value="${pct}" data-spill-pair="${pairKey}" aria-label="${src} to ${tgt} spillover percent" />`;
+    const slider = row.querySelector("input");
+    const valSpan = row.querySelector("[data-spill-val]");
+    slider.addEventListener("input", () => {
+      const p = parseFloat(slider.value) || 0;
+      state.flSpillover[pairKey] = p / 100;
+      valSpan.textContent = `${p.toFixed(1)}%`;
+      applyLiveSpillover();
+    });
+    container.appendChild(row);
+  }
+  updateSpilloverMeta(f.channels);
+}
+
+function applyLiveSpillover() {
+  if (!state.analysis?.summary?.fluorescence) return;
+  const f = state.analysis.summary.fluorescence;
+  const coeffs = activeSpilloverCoeffs(f.channels);
+  if (!Object.keys(coeffs).length) {
+    restoreRawIntensities(state.analysis.cells, f.channels);
+  } else {
+    const sm = buildSpilloverMatrix(f.channels, coeffs);
+    applySpilloverCompensation(state.analysis.cells, f.channels, sm, { in_place: true });
+  }
+  refreshFluorescence(state.analysis.summary, state.analysis.cells, { histograms: true });
+  markDirty();
+  updateGateReadout();
+  for (const key of f.channels) {
+    const item = $(`.threshold-item[data-key="${key}"]`);
+    if (item) {
+      const hist = f.info[key].histogram;
+      const slider = item.querySelector("input");
+      slider.min = hist.min;
+      slider.max = hist.max;
+      slider.step = (hist.max - hist.min) / 500;
+      slider.value = f.thresholds[key];
+    }
+    drawThreshold(key);
+  }
+  updateSpilloverMeta(f.channels);
+  scheduleDraw();
+}
+
+function resetSpillover() {
+  state.flSpillover = {};
+  $$("[data-spill-pair]").forEach((s) => {
+    s.value = "0";
+    const span = $(`[data-spill-val="${s.dataset.spillPair}"]`);
+    if (span) span.textContent = "0.0%";
+  });
+  applyLiveSpillover();
+}
+
 function bindFluorescenceEvents() {
   $$("[data-mode-set]").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.modeSet)));
   $("#loadFluorDemoBtn").addEventListener("click", loadFluorescenceDemo);
+  $("#setFlControlBtn").addEventListener("click", setFlControlFromCurrent);
+  $("#clearFlControlBtn").addEventListener("click", clearFlControl);
+  $("#resetSpilloverBtn").addEventListener("click", resetSpillover);
   $("#channelFileInput").addEventListener("change", (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";

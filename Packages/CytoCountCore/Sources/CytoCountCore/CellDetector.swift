@@ -21,7 +21,8 @@ public enum CellDetector {
             gridMode: params.gridMode,
             manualPxPerMicron: params.manualPxPerMicron,
             enableSuppression: params.enableGridSuppression,
-            scaleFactor: prep.scaleFactor
+            scaleFactor: prep.scaleFactor,
+            chamberType: params.chamberType
         )
         timings["grid_detection"] = Date().timeIntervalSince(t1) * 1000.0
 

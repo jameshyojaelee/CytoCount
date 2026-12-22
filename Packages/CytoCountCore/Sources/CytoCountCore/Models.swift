@@ -45,6 +45,18 @@ public enum ChamberType: String, CaseIterable, Codable, Sendable {
     public static func volumeFactorPerML(depthMm: Double) -> Double {
         1000.0 / depthMm
     }
+
+    /// Spacing of the finest regular ruling in µm, shorter side first; nil for slides without rulings.
+    /// Matches `ChamberSpec.ruling_um` in the Python engine.
+    var rulingPitchUm: (short: Double, long: Double)? {
+        switch self {
+        case .neubauerImproved, .burker, .fuchsRosenthal, .burkerTurk: return (250, 250)
+        case .malassez: return (200, 250)
+        case .makler: return (100, 100)
+        case .kova: return (1000.0 / 3.0, 1000.0 / 3.0)
+        case .countess3: return nil
+        }
+    }
 }
 
 public enum GridMode: String, CaseIterable, Codable, Sendable {
@@ -272,6 +284,24 @@ public struct GridCalibration: Codable, Equatable, Sendable {
     public var subSpacingPx: Double?
     public var largeSquarePx: Double
 
+    /// Squares covered less than this by the visible field are treated as clipped.
+    public static let minCompleteCoverage = 0.92
+
+    /// Visible fraction of the whole image (below 1 when an eyepiece edge darkens the corners).
+    public var fovAreaFraction: Double
+    /// True when the 1×1 mm square is cut off and complete small squares are counted instead.
+    /// The `sub…` fields then describe that lattice in original image pixels; it may start outside the image.
+    public var isPartialGrid: Bool
+    public var subGridRows: Int
+    public var subGridCols: Int
+    public var subSquareAreaMm2: Double
+    public var subSquareOriginX: Double
+    public var subSquareOriginY: Double
+    public var subSquareStepX: Double
+    public var subSquareStepY: Double
+    /// Visible fraction of each counting square, row-major. Empty means "not measured", read as fully visible.
+    public var squareCoverages: [Double]
+
     public init(
         pxPerMicron: Double,
         gridMode: GridMode,
@@ -285,7 +315,17 @@ public struct GridCalibration: Codable, Equatable, Sendable {
         hLinePositions: [Double] = [],
         vLinePositions: [Double] = [],
         subSpacingPx: Double? = nil,
-        largeSquarePx: Double = 0
+        largeSquarePx: Double = 0,
+        fovAreaFraction: Double = 1.0,
+        isPartialGrid: Bool = false,
+        subGridRows: Int = 0,
+        subGridCols: Int = 0,
+        subSquareAreaMm2: Double = 0.0,
+        subSquareOriginX: Double = 0.0,
+        subSquareOriginY: Double = 0.0,
+        subSquareStepX: Double = 0.0,
+        subSquareStepY: Double = 0.0,
+        squareCoverages: [Double] = []
     ) {
         self.pxPerMicron = pxPerMicron
         self.gridMode = gridMode
@@ -300,6 +340,48 @@ public struct GridCalibration: Codable, Equatable, Sendable {
         self.vLinePositions = vLinePositions
         self.subSpacingPx = subSpacingPx
         self.largeSquarePx = largeSquarePx > 0 ? largeSquarePx : pxPerMicron * 1000.0
+        self.fovAreaFraction = fovAreaFraction
+        self.isPartialGrid = isPartialGrid
+        self.subGridRows = subGridRows
+        self.subGridCols = subGridCols
+        self.subSquareAreaMm2 = subSquareAreaMm2
+        self.subSquareOriginX = subSquareOriginX
+        self.subSquareOriginY = subSquareOriginY
+        self.subSquareStepX = subSquareStepX
+        self.subSquareStepY = subSquareStepY
+        self.squareCoverages = squareCoverages
+    }
+}
+
+extension GridCalibration {
+    /// Decodes calibrations saved before the partial-grid fields existed as a full, unclipped grid.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            pxPerMicron: try c.decode(Double.self, forKey: .pxPerMicron),
+            gridMode: try c.decode(GridMode.self, forKey: .gridMode),
+            originX: try c.decode(Double.self, forKey: .originX),
+            originY: try c.decode(Double.self, forKey: .originY),
+            gridWidthPx: try c.decode(Double.self, forKey: .gridWidthPx),
+            gridHeightPx: try c.decode(Double.self, forKey: .gridHeightPx),
+            rotationDeg: try c.decode(Double.self, forKey: .rotationDeg),
+            autoDetected: try c.decode(Bool.self, forKey: .autoDetected),
+            confidence: try c.decode(Double.self, forKey: .confidence),
+            hLinePositions: try c.decode([Double].self, forKey: .hLinePositions),
+            vLinePositions: try c.decode([Double].self, forKey: .vLinePositions),
+            subSpacingPx: try c.decodeIfPresent(Double.self, forKey: .subSpacingPx),
+            largeSquarePx: try c.decode(Double.self, forKey: .largeSquarePx),
+            fovAreaFraction: try c.decodeIfPresent(Double.self, forKey: .fovAreaFraction) ?? 1.0,
+            isPartialGrid: try c.decodeIfPresent(Bool.self, forKey: .isPartialGrid) ?? false,
+            subGridRows: try c.decodeIfPresent(Int.self, forKey: .subGridRows) ?? 0,
+            subGridCols: try c.decodeIfPresent(Int.self, forKey: .subGridCols) ?? 0,
+            subSquareAreaMm2: try c.decodeIfPresent(Double.self, forKey: .subSquareAreaMm2) ?? 0.0,
+            subSquareOriginX: try c.decodeIfPresent(Double.self, forKey: .subSquareOriginX) ?? 0.0,
+            subSquareOriginY: try c.decodeIfPresent(Double.self, forKey: .subSquareOriginY) ?? 0.0,
+            subSquareStepX: try c.decodeIfPresent(Double.self, forKey: .subSquareStepX) ?? 0.0,
+            subSquareStepY: try c.decodeIfPresent(Double.self, forKey: .subSquareStepY) ?? 0.0,
+            squareCoverages: try c.decodeIfPresent([Double].self, forKey: .squareCoverages) ?? []
+        )
     }
 }
 
@@ -347,6 +429,29 @@ public struct SquareCount: Identifiable, Codable, Equatable, Sendable {
     public let total: Int
     public let selected: Bool
     public let isOutlier: Bool
+    /// True when the photo edge or eyepiece cuts off part of this square.
+    public var isClipped: Bool = false
+    /// Visible fraction of this square.
+    public var fovCoverage: Double = 1.0
+}
+
+extension SquareCount {
+    /// Decodes squares saved before clipping was recorded as fully visible.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            index: try c.decode(Int.self, forKey: .index),
+            row: try c.decode(Int.self, forKey: .row),
+            col: try c.decode(Int.self, forKey: .col),
+            live: try c.decode(Int.self, forKey: .live),
+            dead: try c.decode(Int.self, forKey: .dead),
+            total: try c.decode(Int.self, forKey: .total),
+            selected: try c.decode(Bool.self, forKey: .selected),
+            isOutlier: try c.decode(Bool.self, forKey: .isOutlier),
+            isClipped: try c.decodeIfPresent(Bool.self, forKey: .isClipped) ?? false,
+            fovCoverage: try c.decodeIfPresent(Double.self, forKey: .fovCoverage) ?? 1.0
+        )
+    }
 }
 
 public struct CountSummary: Codable, Equatable, Sendable {
@@ -358,6 +463,7 @@ public struct CountSummary: Codable, Equatable, Sendable {
     public let includedTotal: Int
     public let viabilityPercent: Double
     /// Mean cells per counting square: 1 mm² squares, or 0.04 mm² squares in `center5x5Subsquares` mode.
+    /// Partial grids and free FOV are normalized to 1 mm².
     public let meanPerLargeSquare: Double
     public let concentrationPerML: Double
     public let poissonCVPercent: Double
@@ -372,10 +478,17 @@ public struct CountSummary: Codable, Equatable, Sendable {
     public let warnings: [String]
     /// False when live/dead cannot be judged (e.g. a grayscale photo); `viabilityPercent` is then meaningless.
     public var viabilityAvailable: Bool = true
+    /// Area behind `concentrationPerML`: squares left out of the mean are not part of it.
+    public var countedAreaMm2: Double = 1.0
+    /// True when complete small squares were counted because the 1×1 mm square is cut off.
+    public var isPartialGrid: Bool = false
+    /// Squares in `perSquare` cut off by the photo edge or eyepiece, counted or not.
+    public var clippedSquares: Int = 0
 }
 
 extension CountSummary {
-    /// Decodes summaries saved before `viabilityAvailable` existed as `true`.
+    /// Decodes summaries saved before `viabilityAvailable` existed as `true`, and before partial grids
+    /// existed as unclipped.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
@@ -398,7 +511,10 @@ extension CountSummary {
             perSquare: try c.decode([SquareCount].self, forKey: .perSquare),
             densityStatus: try c.decode(String.self, forKey: .densityStatus),
             warnings: try c.decode([String].self, forKey: .warnings),
-            viabilityAvailable: try c.decodeIfPresent(Bool.self, forKey: .viabilityAvailable) ?? true
+            viabilityAvailable: try c.decodeIfPresent(Bool.self, forKey: .viabilityAvailable) ?? true,
+            countedAreaMm2: try c.decodeIfPresent(Double.self, forKey: .countedAreaMm2) ?? 1.0,
+            isPartialGrid: try c.decodeIfPresent(Bool.self, forKey: .isPartialGrid) ?? false,
+            clippedSquares: try c.decodeIfPresent(Int.self, forKey: .clippedSquares) ?? 0
         )
     }
 }
