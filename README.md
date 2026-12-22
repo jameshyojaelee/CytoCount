@@ -4,13 +4,11 @@
 
 **On-device brightfield and fluorescence cell counting.**
 
-[**Launch Web App**](https://jameshyojaelee.github.io/CytoCount/) · [**1080p Commercial (MP4 + Audio)**](docs/assets/cytocount-commercial.mp4) · [**Validation Report**](docs/VALIDATION.md)
-
-<br />
-
-![CytoCount commercial preview](docs/assets/cytocount-demo.webp)
+[**Launch Web App**](https://jameshyojaelee.github.io/CytoCount/) · [**Validation Report**](docs/VALIDATION.md)
 
 </div>
+
+https://github.com/user-attachments/assets/2df814c1-bfe0-49e9-8944-e4252ac3bd7b
 
 ## Capabilities
 
