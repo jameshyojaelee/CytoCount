@@ -1284,7 +1284,9 @@ function drawGridOverlay() {
   const { origin_x: ox, origin_y: oy, grid_width_px: gw, grid_height_px: gh } = cal;
   const accent = getCssVar("--accent");
 
-  drawSquares(ctx, state.analysis, { lineWidth: 1.4 / state.zoom, stroke: accent });
+  drawSquares(ctx, state.analysis, {
+    lineWidth: 1.4 / state.zoom, stroke: accent, included: getCssVar("--live"), excluded: getCssVar("--dead"),
+  });
   if (!cal.is_partial_grid) drawGridLines(cal, { ox, oy, gw, gh });
 
   if (state.tool === "calibrate") {

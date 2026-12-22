@@ -117,7 +117,10 @@ public enum CountingEngine {
 
         let selectedIndices = selectedSet.sorted()
         let selectedTotals = selectedIndices.map { Double(liveBySq[$0] + deadBySq[$0]) / weight($0) }
-        let inlierMask = robustInliers(selectedTotals, threshold: 2.8)
+        // Partial-grid squares hold too few cells for the outlier test, which would often fire by chance.
+        let inlierMask = isPartial
+            ? Array(repeating: true, count: selectedTotals.count)
+            : robustInliers(selectedTotals, threshold: 2.8)
         var outlierSet = Set<Int>()
         for (idx, ok) in zip(selectedIndices, inlierMask) where !ok {
             outlierSet.insert(idx)

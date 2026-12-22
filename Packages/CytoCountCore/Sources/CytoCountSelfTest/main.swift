@@ -510,6 +510,23 @@ do {
         !unruled.isPartialGrid && unruled.squareCoverages[0] < 0.92,
         "Slides without a ruling never get sub-squares"
     )
+    // Complete squares hold 5, 5, 6 and 40 cells, which the MAD test would flag on a 3x3 grid.
+    let intact = neubauer.squareCoverages.indices.filter { neubauer.squareCoverages[$0] >= 0.92 }
+    var uneven = zip(intact, [5, 5, 6, 40]).flatMap { sq, n in
+        (0 ..< n).map {
+            DetectedCell(
+                id: $0, x: neubauer.subSquareOriginX + (Double(sq % neubauer.subGridCols) + 0.5) * neubauer.subSquareStepX,
+                y: neubauer.subSquareOriginY + (Double(sq / neubauer.subGridCols) + 0.5) * neubauer.subSquareStepY,
+                radiusPx: 6, diameterUm: 12, areaPx: 113, circularity: 1, solidity: 1, isLive: true, confidence: 1
+            )
+        }
+    }
+    let spread = CountingEngine.summarize(cells: &uneven, calibration: neubauer, params: .standard10x, imageSize: (640, 640))
+    check(
+        spread.includedTotal == 56 && near(spread.concentrationPerML, 56 / 0.25 * 1e4 * 2) && !spread.perSquare.contains(where: \.isOutlier)
+            && !spread.warnings.contains { $0.contains("Uneven") },
+        "Sub-squares hold too few cells for the outlier test (parity with Python/Web)"
+    )
 }
 
 // 13. Clipped 3x3 squares

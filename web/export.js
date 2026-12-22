@@ -189,7 +189,9 @@ function buildFluorescenceSummaryCSV(analysis, { sampleName, project, operator }
   const cols = [
     ["timestamp_utc", new Date().toISOString()], ["sample_name", sampleName], ["project", project], ["operator", operator],
     ["mode", "fluorescence"], ["counted_from", f.has_brightfield ? "brightfield" : "fluorescence"],
-    ["chamber_type", s.chamber_type], ["dilution_factor", s.dilution_factor], ["total_cells", f.total],
+    ["chamber_type", s.chamber_type], ["dilution_factor", s.dilution_factor],
+    ["counted_area_mm2", f.scale_known ? s.counted_area_mm2 ?? "" : ""], ["is_partial_grid", !!s.is_partial_grid],
+    ["total_cells", f.total],
     ["concentration_cells_per_ml", conc(s.concentration_per_ml)],
     ["ci95_low_cells_per_ml", conc(s.concentration_ci95_low)], ["ci95_high_cells_per_ml", conc(s.concentration_ci95_high)],
     ["poisson_cv_percent", s.poisson_cv_percent],
@@ -251,6 +253,7 @@ function pushFluorescenceLines(lines, esc, analysis, notes) {
     put(f.coexpression.map((c) => `${comboLabel(f, c)}: ${c.percent.toFixed(1)}% (${c.positive})`).join("   |   "), { gap: 15 });
   }
   put(`Counted from: ${f.has_brightfield ? "brightfield" : "fluorescence only (labeled cells)"}   |   Dilution: ${s.dilution_factor}x${f.scale_known ? `   |   Scale: ${analysis.calibration.px_per_micron.toFixed(4)} px/um` : ""}`, { size: 9.5 });
+  if (f.scale_known && s.counted_area_mm2 > 0) put(`Counted area: ${s.counted_area_mm2.toFixed(2)} mm2`, { size: 9.5 });
   if (notes) put(`Notes: ${notes.slice(0, 110)}`, { size: 9.5 });
   return y;
 }
@@ -374,8 +377,36 @@ function squareRects({ calibration: cal, summary, image_width: imgW, image_heigh
   }).filter((r) => r.w > 0 && r.h > 0);
 }
 
+/**
+ * Outline the counted part of a cropped grid: its top and left edges count (solid), its bottom and
+ * right edges do not (dashed). Lines between two counted squares are plain.
+ */
+function drawCountedEdges(ctx, rects, cols, { lineWidth, stroke, included, excluded }) {
+  const counted = new Set(rects.filter((r) => r.sq.selected).map((r) => r.sq.index));
+  const shared = new Path2D(), inside = new Path2D(), outside = new Path2D();
+  const line = (path, x0, y0, x1, y1) => { path.moveTo(x0, y0); path.lineTo(x1, y1); };
+  for (const { sq, x, y, w, h } of rects) {
+    if (!sq.selected) continue;
+    const i = sq.index, col = i % cols;
+    line(counted.has(i - cols) ? shared : inside, x, y, x + w, y);
+    line(col > 0 && counted.has(i - 1) ? shared : inside, x, y, x, y + h);
+    if (!counted.has(i + cols)) line(outside, x, y + h, x + w, y + h);
+    if (col === cols - 1 || !counted.has(i + 1)) line(outside, x + w, y, x + w, y + h);
+  }
+  ctx.lineWidth = lineWidth;
+  ctx.strokeStyle = stroke;
+  ctx.stroke(shared);
+  ctx.lineWidth = lineWidth * 1.3;
+  ctx.strokeStyle = excluded;
+  ctx.setLineDash([lineWidth * 4, lineWidth * 3]);
+  ctx.stroke(outside);
+  ctx.setLineDash([]);
+  ctx.strokeStyle = included;
+  ctx.stroke(inside);
+}
+
 /** Tint the counted squares and dim the uncounted ones cut off by the frame or eyepiece. */
-export function drawSquares(ctx, analysis, { lineWidth = 1.2, stroke = "#0071e3" } = {}) {
+export function drawSquares(ctx, analysis, { lineWidth = 1.2, stroke = "#0071e3", included = "#248a3d", excluded = "#d70015" } = {}) {
   const cal = analysis.calibration;
   const partial = !!cal.is_partial_grid;
   const rects = squareRects(analysis);
@@ -395,9 +426,10 @@ export function drawSquares(ctx, analysis, { lineWidth = 1.2, stroke = "#0071e3"
     for (const r of rects) {
       if (!r.sq.selected) continue;
       ctx.fillRect(r.x, r.y, r.w, r.h);
-      ctx.strokeRect(r.x, r.y, r.w, r.h);
+      if (!partial) ctx.strokeRect(r.x, r.y, r.w, r.h);
     }
   }
+  if (partial) drawCountedEdges(ctx, rects, cal.sub_grid_cols, { lineWidth, stroke, included, excluded });
   ctx.restore();
 }
 
