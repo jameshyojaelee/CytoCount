@@ -1,0 +1,222 @@
+import Foundation
+
+public struct PreprocessedFrame: Sendable {
+    public let width: Int
+    public let height: Int
+    public let originalWidth: Int
+    public let originalHeight: Int
+    public let scaleFactor: Double
+    public let luma: [Float]
+    public let flatR: [Float]
+    public let flatG: [Float]
+    public let flatB: [Float]
+    public let flatLuma: [Float]
+    public let illumination: [Float]
+    public let fovMask: [Bool]
+    public let focusScore: Double
+    public let glareRatio: Double
+    public let illuminationUniformity: Double
+    public let vignetteDetected: Bool
+    public let fovCoverage: Double
+}
+
+public enum ImagePreprocessor {
+    public static func preprocess(_ image: RGBImageBuffer, maxDim: Int = 960) -> PreprocessedFrame {
+        let origW = image.width
+        let origH = image.height
+        let longSide = max(origW, origH)
+        let scale: Double
+        let work: RGBImageBuffer
+        if longSide > maxDim {
+            scale = Double(maxDim) / Double(longSide)
+            let nw = max(1, Int((Double(origW) * scale).rounded()))
+            let nh = max(1, Int((Double(origH) * scale).rounded()))
+            work = image.resized(toWidth: nw, height: nh)
+        } else {
+            scale = 1.0
+            work = image
+        }
+
+        let w = work.width
+        let h = work.height
+        let count = w * h
+        var luma = [Float](repeating: 0, count: count)
+        for i in 0 ..< count {
+            luma[i] = 0.2126 * work.r[i] + 0.7152 * work.g[i] + 0.0722 * work.b[i]
+        }
+
+        let (fovMask, vignetteDetected) = detectEyepieceFOV(luma: luma, width: w, height: h)
+        let fovCount = fovMask.reduce(0) { $0 + ($1 ? 1 : 0) }
+        let fovCoverage = Double(fovCount) / Double(max(count, 1))
+
+        let (illum, flatR, flatG, flatB, flatLuma, uniformity) = flatField(
+            r: work.r, g: work.g, b: work.b, luma: luma, fovMask: fovMask, width: w, height: h
+        )
+
+        let focus = computeFocusScore(flatLuma: flatLuma, fovMask: fovMask, width: w, height: h)
+        let glare = computeGlareRatio(luma: luma, fovMask: fovMask)
+
+        return PreprocessedFrame(
+            width: w,
+            height: h,
+            originalWidth: origW,
+            originalHeight: origH,
+            scaleFactor: scale,
+            luma: luma,
+            flatR: flatR,
+            flatG: flatG,
+            flatB: flatB,
+            flatLuma: flatLuma,
+            illumination: illum,
+            fovMask: fovMask,
+            focusScore: focus,
+            glareRatio: glare,
+            illuminationUniformity: uniformity,
+            vignetteDetected: vignetteDetected,
+            fovCoverage: fovCoverage
+        )
+    }
+
+    private static func detectEyepieceFOV(luma: [Float], width w: Int, height h: Int) -> ([Bool], Bool) {
+        let count = w * h
+        var centerSamples: [Float] = []
+        let y0 = h / 4, y1 = (h * 3) / 4
+        let x0 = w / 4, x1 = (w * 3) / 4
+        centerSamples.reserveCapacity((y1 - y0) * (x1 - x0) / 4)
+        for y in stride(from: y0, to: y1, by: 2) {
+            for x in stride(from: x0, to: x1, by: 2) {
+                centerSamples.append(luma[y * w + x])
+            }
+        }
+        let centerMed = FloatImageOps.median(centerSamples)
+
+        let cs = max(8, min(w, h) / 12)
+        var cornerSamples: [Float] = []
+        for y in 0 ..< cs {
+            for x in 0 ..< cs {
+                cornerSamples.append(luma[y * w + x])
+                cornerSamples.append(luma[y * w + (w - 1 - x)])
+                cornerSamples.append(luma[(h - 1 - y) * w + x])
+                cornerSamples.append(luma[(h - 1 - y) * w + (w - 1 - x)])
+            }
+        }
+        let cornerMed = FloatImageOps.median(cornerSamples)
+
+        guard centerMed >= 0.12, cornerMed <= centerMed * 0.52 else {
+            return ([Bool](repeating: true, count: count), false)
+        }
+
+        // Downsample 4x, smooth, threshold, erode slightly, upsample
+        let sw = max(16, w / 4)
+        let sh = max(16, h / 4)
+        let small = FloatImageOps.resizeBilinear(luma, width: w, height: h, newWidth: sw, newHeight: sh)
+        let smooth = FloatImageOps.gaussianBlur(small, width: sw, height: sh, sigma: max(1.5, Float(min(sw, sh)) / 40.0))
+        let thresh = max(Float(0.08), centerMed * 0.32)
+        let rawSmall = smooth.map { $0 > thresh }
+        let erodedSmall = FloatImageOps.erodeMask(rawSmall, width: sw, height: sh, iterations: max(1, min(sw, sh) / 55))
+
+        var mask = [Bool](repeating: false, count: count)
+        var onCount = 0
+        for y in 0 ..< h {
+            let sy = min(sh - 1, (y * sh) / h)
+            for x in 0 ..< w {
+                let sx = min(sw - 1, (x * sw) / w)
+                let v = erodedSmall[sy * sw + sx]
+                mask[y * w + x] = v
+                if v { onCount += 1 }
+            }
+        }
+        if Double(onCount) / Double(count) < 0.15 {
+            return ([Bool](repeating: true, count: count), false)
+        }
+        return (mask, true)
+    }
+
+    private static func flatField(
+        r: [Float], g: [Float], b: [Float], luma: [Float], fovMask: [Bool], width w: Int, height h: Int
+    ) -> ([Float], [Float], [Float], [Float], [Float], Double) {
+        let count = w * h
+        let ds = min(w, h) >= 256 ? 4 : 1
+        let sw = max(16, w / ds)
+        let sh = max(16, h / ds)
+        let sigma = max(4.5, Float(min(sw, sh)) * 0.045)
+
+        let fovF = fovMask.map { $0 ? Float(1.0) : Float(0.0) }
+        let fovS = ds > 1 ? FloatImageOps.resizeBilinear(fovF, width: w, height: h, newWidth: sw, newHeight: sh) : fovF
+        let weightS = FloatImageOps.gaussianBlur(fovS, width: sw, height: sh, sigma: sigma).map { max($0, Float(1e-4)) }
+
+        func computeFlat(_ ch: [Float]) -> ([Float], [Float]) {
+            var masked = [Float](repeating: 0, count: count)
+            for i in 0 ..< count { masked[i] = ch[i] * fovF[i] }
+            let chS = ds > 1 ? FloatImageOps.resizeBilinear(masked, width: w, height: h, newWidth: sw, newHeight: sh) : masked
+            let blurS = FloatImageOps.gaussianBlur(chS, width: sw, height: sh, sigma: sigma)
+            var bgS = [Float](repeating: 0, count: sw * sh)
+            for i in 0 ..< bgS.count { bgS[i] = max(Float(0.05), blurS[i] / weightS[i]) }
+            let bg = ds > 1 ? FloatImageOps.resizeBilinear(bgS, width: sw, height: sh, newWidth: w, newHeight: h) : bgS
+            var flat = [Float](repeating: 0, count: count)
+            for i in 0 ..< count {
+                flat[i] = min(2.0, max(0.0, ch[i] / max(Float(0.05), bg[i])))
+            }
+            return (bg, flat)
+        }
+
+        let (_, flatR) = computeFlat(r)
+        let (_, flatG) = computeFlat(g)
+        let (_, flatB) = computeFlat(b)
+        let (illum, flatLuma) = computeFlat(luma)
+
+        var vals: [Float] = []
+        vals.reserveCapacity(count / 4)
+        for i in stride(from: 0, to: count, by: 4) where fovMask[i] {
+            vals.append(illum[i])
+        }
+        let uniformity: Double
+        if vals.count > 16 {
+            vals.sort()
+            let p10 = FloatImageOps.percentile(vals, p: 10)
+            let p50 = FloatImageOps.percentile(vals, p: 50)
+            let p90 = FloatImageOps.percentile(vals, p: 90)
+            uniformity = max(0.0, min(1.0, 1.0 - Double(p90 - p10) / max(Double(p50), 1e-4)))
+        } else {
+            uniformity = 1.0
+        }
+
+        return (illum, flatR, flatG, flatB, flatLuma, uniformity)
+    }
+
+    private static func computeFocusScore(flatLuma: [Float], fovMask: [Bool], width w: Int, height h: Int) -> Double {
+        guard w >= 5, h >= 5 else { return 0 }
+        let inner = FloatImageOps.erodeMask(fovMask, width: w, height: h, iterations: 3)
+        var sum = 0.0
+        var sumSq = 0.0
+        var n = 0
+        for y in 2 ..< (h - 2) {
+            let row = y * w
+            for x in 2 ..< (w - 2) {
+                let idx = row + x
+                if !inner[idx] { continue }
+                let lap = Double(
+                    flatLuma[idx - w] + flatLuma[idx + w] + flatLuma[idx - 1] + flatLuma[idx + 1] - 4.0 * flatLuma[idx]
+                ) * 200.0
+                sum += lap
+                sumSq += lap * lap
+                n += 1
+            }
+        }
+        guard n > 1 else { return 0 }
+        let mean = sum / Double(n)
+        let variance = max(0.0, sumSq / Double(n) - mean * mean)
+        return (variance * 100.0).rounded() / 100.0
+    }
+
+    private static func computeGlareRatio(luma: [Float], fovMask: [Bool]) -> Double {
+        var total = 0
+        var bright = 0
+        for i in 0 ..< luma.count where fovMask[i] {
+            total += 1
+            if luma[i] >= 0.98 { bright += 1 }
+        }
+        guard total > 0 else { return 0 }
+        return ((Double(bright) / Double(total)) * 10000.0).rounded() / 10000.0
+    }
+}

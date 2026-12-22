@@ -1,39 +1,30 @@
-DEST ?= platform=iOS Simulator,name=iPhone 16 Pro
+.PHONY: setup web web-api benchmark test-python test-swift test-js test ios-generate ios-open
 
-.PHONY: generate build test lint ci open
+setup:
+	uv venv && uv pip install -e ".[dev]"
 
-generate:
+web:
+	python3 -m http.server 8765 --bind 0.0.0.0 --directory web
+
+web-api:
+	PYTHONPATH=engine .venv/bin/uvicorn server.app:app --host 0.0.0.0 --port 8765 --reload
+
+benchmark:
+	PYTHONPATH=engine .venv/bin/python engine/benchmarks/run_benchmark.py
+
+test-python:
+	.venv/bin/pytest -v
+
+test-swift:
+	cd Packages/CytoCountCore && swift run -c release CytoCountSelfTest
+
+test-js:
+	node --input-type=module -e "import { DEMO_PRESETS, generateSyntheticSlide, analyzeRGBA } from './web/engine/cv-core.js'; const s = generateSyntheticSlide(DEMO_PRESETS[0]); const r = analyzeRGBA(s.rgba, s.width, s.height, {}, false); console.log('JS OK:', r.cells.length, 'cells in', Math.round(r.timings_ms.total), 'ms'); if (r.cells.length < 45) process.exit(1);"
+
+test: test-python test-swift test-js
+
+ios-generate:
 	xcodegen generate
 
-build: generate
-	xcodebuild -project SmartCellCounter.xcodeproj -scheme SmartCellCounter -destination '$(DEST)' -quiet build
-
-test: generate
-	xcodebuild -project SmartCellCounter.xcodeproj -scheme SmartCellCounter -destination '$(DEST)' -quiet test
-
-lint:
-	@if command -v swiftlint >/dev/null 2>&1; then \
-		swiftlint --strict; \
-	else \
-		echo "swiftlint not installed; skipping"; \
-	fi
-	@if command -v swiftformat >/dev/null 2>&1; then \
-		swiftformat Sources Tests --lint --swiftversion 5.9; \
-	else \
-		echo "swiftformat not installed; skipping"; \
-	fi
-
-ci: generate lint
-	set -euo pipefail; \
-	xcodebuild -project SmartCellCounter.xcodeproj -scheme SmartCellCounter -resolvePackageDependencies; \
-	xcodebuild -project SmartCellCounter.xcodeproj \
-		-scheme SmartCellCounter \
-		-destination '$(DEST)' \
-		-derivedDataPath DerivedData \
-		-enableCodeCoverage YES \
-		test; \
-	xcrun xccov view --report --json DerivedData/Logs/Test/*.xcresult > coverage.json; \
-	echo "Coverage report written to coverage.json"
-
-open: generate
-	open SmartCellCounter.xcodeproj
+ios-open: ios-generate
+	open CytoCount.xcodeproj

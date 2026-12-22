@@ -1,0 +1,1703 @@
+/**
+ * CytoCount — Pure JavaScript / Float32Array On-Device Hemocytometer CV Engine
+ * Runs 100% client-side inside a Web Worker (or Node.js for benchmarking).
+ * Zero external dependencies, deterministic, offline-first.
+ */
+
+export const CHAMBER_FACTORS = {
+  neubauer_improved: { depthMm: 0.1, factorPerMl: 10000.0, label: "Neubauer (0.1 mm)" },
+  burker: { depthMm: 0.1, factorPerMl: 10000.0, label: "Bürker (0.1 mm)" },
+  fuchs_rosenthal: { depthMm: 0.2, factorPerMl: 5000.0, label: "Fuchs-Rosenthal (0.2 mm)" },
+};
+
+export function defaultParams(overrides = {}) {
+  return {
+    min_cell_diameter_um: 6.0,
+    max_cell_diameter_um: 34.0,
+    sensitivity: 0.55,
+    min_circularity: 0.42,
+    min_solidity: 0.68,
+    max_aspect_ratio: 2.1,
+    split_clumps: true,
+    nms_iou_threshold: 0.38,
+    blue_hue_min: 188.0,
+    blue_hue_max: 268.0,
+    min_blue_saturation: 0.12,
+    blue_lab_b_threshold: -4.5,
+    blue_excess_threshold: 0.035,
+    grid_mode: "single_square_1mm",
+    chamber_type: "neubauer_improved",
+    dilution_factor: 2.0,
+    enable_grid_suppression: true,
+    auto_deskew: true,
+    manual_px_per_micron: null,
+    selected_squares: [0, 2, 6, 8],
+    max_processing_dim: 1200,
+    min_focus_score: 25.0,
+    max_glare_ratio: 0.12,
+    ...overrides,
+  };
+}
+
+// ---------- Fast Math & Array Primitives ----------
+
+function medianFloat(arr) {
+  const n = arr.length;
+  if (n === 0) return 0;
+  const s = Float32Array.from(arr).sort();
+  return (n & 1) ? s[n >> 1] : 0.5 * (s[(n >> 1) - 1] + s[n >> 1]);
+}
+
+function medianNumber(arr) {
+  const n = arr.length;
+  if (n === 0) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  return (n & 1) ? s[n >> 1] : 0.5 * (s[(n >> 1) - 1] + s[n >> 1]);
+}
+
+function percentileSorted(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.round((p / 100) * (sorted.length - 1))));
+  return sorted[idx];
+}
+
+export function resizeBilinear(src, w, h, nw, nh) {
+  if (w === nw && h === nh) return new Float32Array(src);
+  const out = new Float32Array(nw * nh);
+  const sx = w / Math.max(nw, 1);
+  const sy = h / Math.max(nh, 1);
+  for (let y = 0; y < nh; y++) {
+    const fy = (y + 0.5) * sy - 0.5;
+    const y0 = Math.max(0, Math.min(h - 1, Math.floor(fy)));
+    const y1 = Math.min(h - 1, y0 + 1);
+    const wy = Math.max(0, Math.min(1, fy - y0));
+    const row0 = y0 * w;
+    const row1 = y1 * w;
+    const dstRow = y * nw;
+    for (let x = 0; x < nw; x++) {
+      const fx = (x + 0.5) * sx - 0.5;
+      const x0 = Math.max(0, Math.min(w - 1, Math.floor(fx)));
+      const x1 = Math.min(w - 1, x0 + 1);
+      const wx = Math.max(0, Math.min(1, fx - x0));
+      const top = src[row0 + x0] * (1 - wx) + src[row0 + x1] * wx;
+      const bot = src[row1 + x0] * (1 - wx) + src[row1 + x1] * wx;
+      out[dstRow + x] = top * (1 - wy) + bot * wy;
+    }
+  }
+  return out;
+}
+
+export function gaussianBlur(src, w, h, sigma) {
+  if (sigma <= 0.1 || w <= 1 || h <= 1) return new Float32Array(src);
+  const radius = Math.max(1, Math.ceil(sigma * 2.3));
+  const kLen = radius * 2 + 1;
+  const kernel = new Float32Array(kLen);
+  const denom = 2 * sigma * sigma;
+  let sum = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const v = Math.exp(-(i * i) / denom);
+    kernel[i + radius] = v;
+    sum += v;
+  }
+  for (let i = 0; i < kLen; i++) kernel[i] /= sum;
+
+  const tmp = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k++) {
+        let sx = x + k;
+        if (sx < 0) sx = 0;
+        else if (sx >= w) sx = w - 1;
+        acc += src[row + sx] * kernel[k + radius];
+      }
+      tmp[row + x] = acc;
+    }
+  }
+
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k++) {
+        let sy = y + k;
+        if (sy < 0) sy = 0;
+        else if (sy >= h) sy = h - 1;
+        acc += tmp[sy * w + x] * kernel[k + radius];
+      }
+      out[row + x] = acc;
+    }
+  }
+  return out;
+}
+
+function negativeScaleNormalizedLoG(src, w, h, sigma) {
+  const blurred = gaussianBlur(src, w, h, sigma);
+  const out = new Float32Array(w * h);
+  const s2 = sigma * sigma;
+  if (w < 3 || h < 3) return out;
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    const up = row - w;
+    const dn = row + w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = row + x;
+      const lap = blurred[up + x] + blurred[dn + x] + blurred[idx - 1] + blurred[idx + 1] - 4 * blurred[idx];
+      out[idx] = -s2 * lap;
+    }
+  }
+  return out;
+}
+
+function erodeMask(mask, w, h, iterations = 1) {
+  let cur = mask;
+  for (let it = 0; it < iterations; it++) {
+    const next = new Uint8Array(w * h);
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        if (cur[i] && cur[i - 1] && cur[i + 1] && cur[i - w] && cur[i + w]) {
+          next[i] = 1;
+        }
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+function dilateMask(mask, w, h, iterations = 1) {
+  let cur = mask;
+  for (let it = 0; it < iterations; it++) {
+    const next = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = row + x;
+        if (
+          cur[i] ||
+          (x > 0 && cur[i - 1]) ||
+          (x + 1 < w && cur[i + 1]) ||
+          (y > 0 && cur[i - w]) ||
+          (y + 1 < h && cur[i + w])
+        ) {
+          next[i] = 1;
+        }
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+// ---------- Color Conversions ----------
+
+export function rgbToHsv(r, g, b) {
+  const maxC = Math.max(r, g, b);
+  const minC = Math.min(r, g, b);
+  const delta = maxC - minC;
+  let h = 0;
+  if (delta > 1e-6) {
+    if (maxC === r) h = 60 * (((g - b) / delta) % 6);
+    else if (maxC === g) h = 60 * ((b - r) / delta + 2);
+    else h = 60 * ((r - g) / delta + 4);
+    if (h < 0) h += 360;
+  }
+  const s = maxC > 1e-6 ? delta / maxC : 0;
+  return [h, s, maxC];
+}
+
+export function rgbToLab(r, g, b) {
+  const pivot = (c) => {
+    const x = Math.max(0, Math.min(1, c));
+    return x > 0.04045 ? Math.pow((x + 0.055) / 1.055, 2.4) : x / 12.92;
+  };
+  const lr = pivot(r), lg = pivot(g), lb = pivot(b);
+  const x = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047;
+  const y = (0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb) / 1.00000;
+  const z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883;
+  const f = (t) => (t > 0.008856 ? Math.cbrt(Math.max(0, t)) : (903.3 * t + 16) / 116);
+  const fx = f(x), fy = f(y), fz = f(z);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+function circularMeanDeg(hues) {
+  if (!hues.length) return 0;
+  let s = 0, c = 0;
+  for (let i = 0; i < hues.length; i++) {
+    const rad = (hues[i] * Math.PI) / 180;
+    s += Math.sin(rad);
+    c += Math.cos(rad);
+  }
+  let deg = (Math.atan2(s, c) * 180) / Math.PI;
+  return deg < 0 ? deg + 360 : deg;
+}
+
+// ---------- Stage 1: Preprocessing ----------
+
+function preprocessRGBA(rgba, origW, origH, maxDim) {
+  const longSide = Math.max(origW, origH);
+  let scale = 1.0;
+  let w = origW, h = origH;
+  if (longSide > maxDim) {
+    scale = maxDim / longSide;
+    w = Math.max(1, Math.round(origW * scale));
+    h = Math.max(1, Math.round(origH * scale));
+  }
+
+  const origCount = origW * origH;
+  const r0 = new Float32Array(origCount);
+  const g0 = new Float32Array(origCount);
+  const b0 = new Float32Array(origCount);
+  const inv255 = 1 / 255;
+  for (let i = 0; i < origCount; i++) {
+    const p = i * 4;
+    r0[i] = rgba[p] * inv255;
+    g0[i] = rgba[p + 1] * inv255;
+    b0[i] = rgba[p + 2] * inv255;
+  }
+
+  const r = scale < 1 ? resizeBilinear(r0, origW, origH, w, h) : r0;
+  const g = scale < 1 ? resizeBilinear(g0, origW, origH, w, h) : g0;
+  const b = scale < 1 ? resizeBilinear(b0, origW, origH, w, h) : b0;
+
+  const count = w * h;
+  const luma = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    luma[i] = 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
+  }
+
+  // Eyepiece FOV vignette detection
+  const { fovMask, vignetteDetected } = detectEyepieceFOV(luma, w, h);
+  let fovOn = 0;
+  for (let i = 0; i < count; i++) fovOn += fovMask[i];
+  const fovCoverage = fovOn / Math.max(count, 1);
+
+  // Downsampled normalized flat-field illumination correction
+  const { illum, flatR, flatG, flatB, flatLuma, uniformity } = flatField(r, g, b, luma, fovMask, w, h);
+
+  // Focus & glare QC
+  const focusScore = computeFocusScore(flatLuma, fovMask, w, h);
+  let glareCount = 0;
+  for (let i = 0; i < count; i++) {
+    if (fovMask[i] && luma[i] >= 0.98) glareCount++;
+  }
+  const glareRatio = fovOn > 0 ? Math.round((glareCount / fovOn) * 10000) / 10000 : 0;
+
+  return {
+    w, h, origW, origH, scale,
+    luma, flatR, flatG, flatB, flatLuma, illum,
+    fovMask, vignetteDetected, fovCoverage,
+    focusScore, glareRatio, uniformity,
+  };
+}
+
+function detectEyepieceFOV(luma, w, h) {
+  const count = w * h;
+  const center = [];
+  const y0 = h >> 2, y1 = (h * 3) >> 2;
+  const x0 = w >> 2, x1 = (w * 3) >> 2;
+  for (let y = y0; y < y1; y += 2) {
+    const row = y * w;
+    for (let x = x0; x < x1; x += 2) center.push(luma[row + x]);
+  }
+  const centerMed = medianFloat(center);
+
+  const cs = Math.max(8, Math.floor(Math.min(w, h) / 12));
+  const corners = [];
+  for (let y = 0; y < cs; y++) {
+    for (let x = 0; x < cs; x++) {
+      corners.push(
+        luma[y * w + x],
+        luma[y * w + (w - 1 - x)],
+        luma[(h - 1 - y) * w + x],
+        luma[(h - 1 - y) * w + (w - 1 - x)]
+      );
+    }
+  }
+  const cornerMed = medianFloat(corners);
+  if (centerMed < 0.12 || cornerMed > centerMed * 0.52) {
+    const all = new Uint8Array(count);
+    all.fill(1);
+    return { fovMask: all, vignetteDetected: false };
+  }
+
+  const sw = Math.max(16, w >> 2);
+  const sh = Math.max(16, h >> 2);
+  const small = resizeBilinear(luma, w, h, sw, sh);
+  const smooth = gaussianBlur(small, sw, sh, Math.max(1.5, Math.min(sw, sh) / 40));
+  const thresh = Math.max(0.08, centerMed * 0.32);
+  const raw = new Uint8Array(sw * sh);
+  for (let i = 0; i < raw.length; i++) raw[i] = smooth[i] > thresh ? 1 : 0;
+  const eroded = erodeMask(raw, sw, sh, Math.max(1, Math.floor(Math.min(sw, sh) / 55)));
+
+  const mask = new Uint8Array(count);
+  let on = 0;
+  for (let y = 0; y < h; y++) {
+    const sy = Math.min(sh - 1, Math.floor((y * sh) / h));
+    for (let x = 0; x < w; x++) {
+      const sx = Math.min(sw - 1, Math.floor((x * sw) / w));
+      const v = eroded[sy * sw + sx];
+      mask[y * w + x] = v;
+      on += v;
+    }
+  }
+  if (on / count < 0.15) {
+    mask.fill(1);
+    return { fovMask: mask, vignetteDetected: false };
+  }
+  return { fovMask: mask, vignetteDetected: true };
+}
+
+function flatField(r, g, b, luma, fovMask, w, h) {
+  const count = w * h;
+  const ds = Math.min(w, h) >= 256 ? 4 : 1;
+  const sw = Math.max(16, Math.floor(w / ds));
+  const sh = Math.max(16, Math.floor(h / ds));
+  const sigma = Math.max(4.5, Math.min(sw, sh) * 0.045);
+
+  const fovF = new Float32Array(count);
+  for (let i = 0; i < count; i++) fovF[i] = fovMask[i];
+  const fovS = ds > 1 ? resizeBilinear(fovF, w, h, sw, sh) : fovF;
+  const weightS = gaussianBlur(fovS, sw, sh, sigma);
+  for (let i = 0; i < weightS.length; i++) if (weightS[i] < 1e-4) weightS[i] = 1e-4;
+
+  const processChannel = (ch) => {
+    const masked = new Float32Array(count);
+    for (let i = 0; i < count; i++) masked[i] = ch[i] * fovF[i];
+    const chS = ds > 1 ? resizeBilinear(masked, w, h, sw, sh) : masked;
+    const blurS = gaussianBlur(chS, sw, sh, sigma);
+    const bgS = new Float32Array(sw * sh);
+    for (let i = 0; i < bgS.length; i++) bgS[i] = Math.max(0.05, blurS[i] / weightS[i]);
+    const bg = ds > 1 ? resizeBilinear(bgS, sw, sh, w, h) : bgS;
+    const flat = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const v = ch[i] / Math.max(0.05, bg[i]);
+      flat[i] = v < 0 ? 0 : v > 2 ? 2 : v;
+    }
+    return { bg, flat };
+  };
+
+  const flatR = processChannel(r).flat;
+  const flatG = processChannel(g).flat;
+  const flatB = processChannel(b).flat;
+  const { bg: illum, flat: flatLuma } = processChannel(luma);
+
+  const vals = [];
+  for (let i = 0; i < count; i += 4) if (fovMask[i]) vals.push(illum[i]);
+  let uniformity = 1.0;
+  if (vals.length > 16) {
+    vals.sort((a, b) => a - b);
+    const p10 = percentileSorted(vals, 10);
+    const p50 = percentileSorted(vals, 50);
+    const p90 = percentileSorted(vals, 90);
+    uniformity = Math.max(0, Math.min(1, 1 - (p90 - p10) / Math.max(p50, 1e-4)));
+  }
+
+  return { illum, flatR, flatG, flatB, flatLuma, uniformity };
+}
+
+function computeFocusScore(flatLuma, fovMask, w, h) {
+  if (w < 5 || h < 5) return 0;
+  const inner = erodeMask(fovMask, w, h, 3);
+  let sum = 0, sumSq = 0, n = 0;
+  for (let y = 2; y < h - 2; y++) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x++) {
+      const i = row + x;
+      if (!inner[i]) continue;
+      const lap = (flatLuma[i - w] + flatLuma[i + w] + flatLuma[i - 1] + flatLuma[i + 1] - 4 * flatLuma[i]) * 200;
+      sum += lap;
+      sumSq += lap * lap;
+      n++;
+    }
+  }
+  if (n <= 1) return 0;
+  const mean = sum / n;
+  return Math.round(Math.max(0, sumSq / n - mean * mean) * 100) / 100;
+}
+
+// ---------- Stage 2: Neubauer Grid Detection & Inpainting ----------
+
+function analyzeGrid(prep, params) {
+  const { w, h, flatLuma, fovMask, scale } = prep;
+  const count = w * h;
+  const darkDev = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    darkDev[i] = fovMask[i] ? Math.max(0, Math.min(1, 1 - flatLuma[i])) : 0;
+  }
+
+  const { lines: hLines, strength: hStrength } = findAxisLines(darkDev, fovMask, w, h, true);
+  const { lines: vLines, strength: vStrength } = findAxisLines(darkDev, fovMask, w, h, false);
+
+  const gridMask = new Uint8Array(count);
+  const lineHW = Math.max(1, Math.round(Math.min(w, h) / 420));
+  const tripleSearch = Math.max(4, Math.round(Math.min(w, h) / 140));
+
+  for (const y of hLines) {
+    const yLo = Math.max(0, y - tripleSearch);
+    const yHi = Math.min(h - 1, y + tripleSearch);
+    const prof = new Float32Array(yHi - yLo + 1);
+    for (let yy = yLo; yy <= yHi; yy++) {
+      let s = 0;
+      const base = yy * w;
+      for (let x = 0; x < w; x++) s += darkDev[base + x];
+      prof[yy - yLo] = s / w;
+    }
+    const peak = prof[y - yLo];
+    for (let yy = yLo; yy <= yHi; yy++) {
+      if (Math.abs(yy - y) <= lineHW || prof[yy - yLo] >= peak * 0.42) {
+        for (let ky = Math.max(0, yy - 1); ky <= Math.min(h - 1, yy + 1); ky++) {
+          const base = ky * w;
+          for (let x = 0; x < w; x++) if (fovMask[base + x]) gridMask[base + x] = 1;
+        }
+      }
+    }
+  }
+
+  for (const x of vLines) {
+    const xLo = Math.max(0, x - tripleSearch);
+    const xHi = Math.min(w - 1, x + tripleSearch);
+    const prof = new Float32Array(xHi - xLo + 1);
+    for (let xx = xLo; xx <= xHi; xx++) {
+      let s = 0;
+      for (let y = 0; y < h; y++) s += darkDev[y * w + xx];
+      prof[xx - xLo] = s / h;
+    }
+    const peak = prof[x - xLo];
+    for (let xx = xLo; xx <= xHi; xx++) {
+      if (Math.abs(xx - x) <= lineHW || prof[xx - xLo] >= peak * 0.42) {
+        for (let kx = Math.max(0, xx - 1); kx <= Math.min(w - 1, xx + 1); kx++) {
+          for (let y = 0; y < h; y++) if (fovMask[y * w + kx]) gridMask[y * w + kx] = 1;
+        }
+      }
+    }
+  }
+
+  const spH = estimateSpacing(hLines, h);
+  const spV = estimateSpacing(vLines, w);
+  const spacings = [spH, spV].filter((v) => v !== null);
+  const subSpacingWork = spacings.length ? spacings.reduce((a, b) => a + b, 0) / spacings.length : null;
+
+  const invScale = 1 / Math.max(scale, 1e-6);
+  let autoDetected = false;
+  let confidence = 0;
+  let pxPerUmOrig = 0;
+
+  if (params.manual_px_per_micron && params.manual_px_per_micron > 0) {
+    pxPerUmOrig = params.manual_px_per_micron;
+  } else if (subSpacingWork !== null && hLines.length >= 2 && vLines.length >= 2) {
+    const minDim = Math.min(w, h);
+    const ratio = subSpacingWork / minDim;
+    let largeSqWork;
+    if (params.grid_mode === "single_square_1mm") {
+      if (ratio >= 0.08 && ratio <= 0.32) largeSqWork = subSpacingWork * 4;
+      else if (ratio >= 0.04 && ratio < 0.08) largeSqWork = subSpacingWork * 5;
+      else largeSqWork = subSpacingWork;
+    } else if (params.grid_mode === "full_grid_3mm") {
+      largeSqWork = (ratio >= 0.05 && ratio <= 0.14) ? subSpacingWork * 4 : subSpacingWork;
+    } else {
+      largeSqWork = ratio < 0.3 ? subSpacingWork * 4 : subSpacingWork;
+    }
+    pxPerUmOrig = (largeSqWork * invScale) / 1000;
+    autoDetected = true;
+    confidence = Math.max(0, Math.min(1, 0.5 * (hStrength + vStrength)));
+  } else {
+    const fovSpan = Math.min(w, h);
+    const largeSqWork = params.grid_mode === "full_grid_3mm" ? (fovSpan * 0.9) / 3 : fovSpan * 0.82;
+    pxPerUmOrig = (largeSqWork * invScale) / 1000;
+  }
+
+  const largeSqOrig = 1000 * pxPerUmOrig;
+  const spanSq = params.grid_mode === "full_grid_3mm" ? 3 : 1;
+  const gridWOrig = largeSqOrig * spanSq;
+  const gridHOrig = largeSqOrig * spanSq;
+  const origW = w * invScale;
+  const origH = h * invScale;
+
+  let originX = Math.max(0, (origW - gridWOrig) * 0.5);
+  let originY = Math.max(0, (origH - gridHOrig) * 0.5);
+  if (autoDetected && vLines.length >= 2 && hLines.length >= 2) {
+    const spanV = (vLines[vLines.length - 1] - vLines[0]) * invScale;
+    const spanH = (hLines[hLines.length - 1] - hLines[0]) * invScale;
+    if (Math.abs(spanV - gridWOrig) <= gridWOrig * 0.35) originX = vLines[0] * invScale;
+    if (Math.abs(spanH - gridHOrig) <= gridHOrig * 0.35) originY = hLines[0] * invScale;
+  }
+
+  let hasGrid = false;
+  for (let i = 0; i < count; i++) if (gridMask[i]) { hasGrid = true; break; }
+  const inpaintedLuma = params.enable_grid_suppression && hasGrid
+    ? inpaintGridLines(flatLuma, gridMask, w, h)
+    : new Float32Array(flatLuma);
+
+  return {
+    calibration: {
+      px_per_micron: Math.round(pxPerUmOrig * 100000) / 100000,
+      grid_mode: params.grid_mode,
+      origin_x: Math.round(originX * 100) / 100,
+      origin_y: Math.round(originY * 100) / 100,
+      grid_width_px: Math.round(gridWOrig * 100) / 100,
+      grid_height_px: Math.round(gridHOrig * 100) / 100,
+      rotation_deg: 0,
+      auto_detected: autoDetected,
+      confidence: Math.round(confidence * 1000) / 1000,
+      h_line_positions: hLines.map((y) => Math.round(y * invScale * 10) / 10),
+      v_line_positions: vLines.map((x) => Math.round(x * invScale * 10) / 10),
+      sub_spacing_px: subSpacingWork !== null ? Math.round(subSpacingWork * invScale * 100) / 100 : null,
+      large_square_px: Math.round(largeSqOrig * 100) / 100,
+    },
+    gridMask,
+    inpaintedLuma,
+  };
+}
+
+function findAxisLines(darkDev, fovMask, w, h, horizontal) {
+  const n = horizontal ? h : w;
+  const m = horizontal ? w : h;
+  const minSpan = Math.max(32, m * 0.28);
+
+  const bg = gaussianBlur(darkDev, w, h, 4.0);
+  const count = w * h;
+  const ridge = new Float32Array(count);
+  const fovRidges = [];
+  for (let i = 0; i < count; i++) {
+    const v = fovMask[i] ? Math.max(0, darkDev[i] - bg[i]) : 0;
+    ridge[i] = v;
+    if (fovMask[i] && (i & 7) === 0) fovRidges.push(v);
+  }
+  if (fovRidges.length < 64) return { lines: [], strength: 0 };
+
+  const rMed = medianFloat(fovRidges);
+  const rMad = medianFloat(fovRidges.map((v) => Math.abs(v - rMed))) * 1.4826;
+  const pixThresh = Math.max(0.025, (rMad + 0.006) * 2.5);
+
+  const profile = new Float32Array(n);
+  const continuity = new Float32Array(n);
+  const validProfs = [];
+
+  for (let idx = 0; idx < n; idx++) {
+    let hits = 0, sum = 0, cnt = 0;
+    if (horizontal) {
+      const base = idx * w;
+      for (let x = 0; x < w; x++) {
+        if (!fovMask[base + x]) continue;
+        cnt++;
+        const v = ridge[base + x];
+        sum += v;
+        if (v > pixThresh) hits++;
+      }
+    } else {
+      for (let y = 0; y < h; y++) {
+        const i = y * w + idx;
+        if (!fovMask[i]) continue;
+        cnt++;
+        const v = ridge[i];
+        sum += v;
+        if (v > pixThresh) hits++;
+      }
+    }
+    if (cnt < minSpan) continue;
+    const cont = hits / cnt;
+    const meanR = sum / cnt;
+    continuity[idx] = cont;
+    const p = meanR * Math.max(0, Math.min(1, (cont - 0.2) / 0.25));
+    profile[idx] = p;
+    validProfs.push(p);
+  }
+  if (!validProfs.length) return { lines: [], strength: 0 };
+
+  const smooth = new Float32Array(profile);
+  for (let i = 1; i < n - 1; i++) {
+    smooth[i] = 0.25 * profile[i - 1] + 0.5 * profile[i] + 0.25 * profile[i + 1];
+  }
+
+  const med = medianFloat(validProfs);
+  const mad = medianFloat(validProfs.map((v) => Math.abs(v - med))) * 1.4826;
+  const peakThresh = Math.max(0.012, med + Math.max(5 * mad, 0.01));
+  const minSep = Math.max(6, Math.floor(n / 45));
+
+  const lines = [];
+  let contSum = 0;
+  for (let i = 0; i < n; i++) {
+    const v = smooth[i];
+    if (v < peakThresh || continuity[i] < 0.24) continue;
+    let isMax = true;
+    const lo = Math.max(0, i - minSep);
+    const hi = Math.min(n - 1, i + minSep);
+    for (let j = lo; j <= hi; j++) {
+      if (j !== i && smooth[j] > v) { isMax = false; break; }
+    }
+    if (isMax) {
+      lines.push(i);
+      contSum += continuity[i];
+    }
+  }
+  const strength = lines.length >= 2 ? Math.min(1, (contSum / lines.length) * 1.5) : 0;
+  return { lines, strength };
+}
+
+function estimateSpacing(lines, dim) {
+  if (lines.length < 2) return null;
+  const sorted = [...lines].sort((a, b) => a - b);
+  const diffs = [];
+  for (let i = 1; i < sorted.length; i++) {
+    const d = sorted[i] - sorted[i - 1];
+    if (d >= dim * 0.035 && d <= dim * 0.92) diffs.push(d);
+  }
+  if (!diffs.length) return null;
+  if (diffs.length <= 2) return diffs.reduce((a, b) => a + b, 0) / diffs.length;
+  let bestVal = diffs[diffs.length >> 1];
+  let bestCount = 0;
+  for (const d of diffs) {
+    const inliers = diffs.filter((x) => Math.abs(x - d) <= Math.max(4, d * 0.1));
+    if (inliers.length > bestCount) {
+      bestCount = inliers.length;
+      bestVal = medianNumber(inliers);
+    }
+  }
+  return bestVal;
+}
+
+function inpaintGridLines(flatLuma, gridMask, w, h) {
+  const count = w * h;
+  const valid = new Float32Array(count);
+  const masked = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    if (!gridMask[i]) {
+      valid[i] = 1;
+      masked[i] = flatLuma[i];
+    }
+  }
+  const num = gaussianBlur(masked, w, h, 3.5);
+  const den = gaussianBlur(valid, w, h, 3.5);
+  const out = new Float32Array(flatLuma);
+  for (let i = 0; i < count; i++) {
+    if (gridMask[i] && flatLuma[i] < 0.96) {
+      const fill = num[i] / Math.max(1e-4, den[i]);
+      out[i] = Math.max(flatLuma[i], fill);
+    }
+  }
+  return out;
+}
+
+// ---------- Stage 3: Multi-Scale LoG + Watershed Clump Splitting + Viability ----------
+
+function detectCells(prep, grid, params, returnDebug) {
+  const { w, h, flatR, flatG, flatB, fovMask, scale } = prep;
+  const luma = grid.inpaintedLuma;
+  const count = w * h;
+  const pxPerUmWork = grid.calibration.px_per_micron * scale;
+
+  const minR = Math.max(1.5, params.min_cell_diameter_um * 0.5 * pxPerUmWork);
+  const maxR = Math.min(Math.min(w, h) * 0.12, Math.max(minR + 2.2, params.max_cell_diameter_um * 0.5 * pxPerUmWork));
+
+  const darkCombined = new Float32Array(count);
+  const blueExcess = new Float32Array(count);
+  const fovLumaSamples = [];
+  for (let i = 0; i < count; i++) {
+    const bExc = Math.max(0, Math.min(1, flatB[i] - flatR[i]));
+    blueExcess[i] = bExc;
+    const dark = Math.max(0, Math.min(1, 1 - luma[i]));
+    const blueSig = Math.min(1, bExc * 2.5);
+    darkCombined[i] = Math.max(dark, blueSig * 0.9);
+    if (fovMask[i] && (i & 3) === 0) fovLumaSamples.push(luma[i]);
+  }
+  if (fovLumaSamples.length < 64) return { cells: [], debugLayers: {} };
+
+  const bgMed = medianFloat(fovLumaSamples);
+  const bgMad = medianFloat(fovLumaSamples.map((v) => Math.abs(v - bgMed))) * 1.4826;
+  const noiseSigma = Math.max(0.012, bgMad);
+
+  // Multi-scale LoG sigmas
+  const minSigma = Math.max(0.85, (minR * 0.65) / Math.SQRT2);
+  const maxSigma = Math.min(14.0, Math.max(minSigma + 0.6, (maxR * 0.80) / Math.SQRT2));
+  const numScales = Math.max(4, Math.min(6, Math.round(Math.log2(maxSigma / minSigma) * 2.4) + 2));
+  const sigmas = [];
+  for (let k = 0; k < numScales; k++) {
+    const t = numScales > 1 ? k / (numScales - 1) : 0;
+    sigmas.push(minSigma * Math.pow(maxSigma / minSigma, t));
+  }
+
+  const liveMax = new Float32Array(count);
+  const liveBestS = new Float32Array(count).fill(sigmas[0]);
+  const darkMax = new Float32Array(count);
+  const darkBestS = new Float32Array(count).fill(sigmas[0]);
+
+  for (const sf of sigmas) {
+    const logLive = negativeScaleNormalizedLoG(luma, w, h, sf);
+    const logDark = negativeScaleNormalizedLoG(darkCombined, w, h, sf);
+    for (let i = 0; i < count; i++) {
+      if (logLive[i] > liveMax[i]) { liveMax[i] = logLive[i]; liveBestS[i] = sf; }
+      if (logDark[i] > darkMax[i]) { darkMax[i] = logDark[i]; darkBestS[i] = sf; }
+    }
+  }
+
+  const borderMargin = Math.max(2, Math.round(minR * 0.6));
+  const innerFOV = erodeMask(fovMask, w, h, borderMargin);
+  let hasInner = false;
+  for (let i = 0; i < count; i++) if (innerFOV[i]) { hasInner = true; break; }
+  const useFOV = hasInner ? innerFOV : fovMask;
+  for (let i = 0; i < count; i++) {
+    if (!useFOV[i]) { liveMax[i] = 0; darkMax[i] = 0; }
+  }
+
+  const sensScale = Math.max(0.45, Math.min(1.85, 1.65 - 1.18 * params.sensitivity));
+  const liveThresh = Math.max(0.055 * sensScale, noiseSigma * 2.6 * sensScale);
+  const darkThresh = Math.max(0.072 * sensScale, noiseSigma * 3.1 * sensScale);
+  const darkFgThresh = Math.max(0.11 * sensScale, noiseSigma * 3.6 * sensScale);
+
+  let darkFg = new Uint8Array(count);
+  for (let i = 0; i < count; i++) {
+    darkFg[i] = fovMask[i] && darkCombined[i] > darkFgThresh ? 1 : 0;
+  }
+  if (minR >= 3.2) darkFg = dilateMask(erodeMask(darkFg, w, h, 1), w, h, 1);
+  darkFg = erodeMask(dilateMask(darkFg, w, h, 1), w, h, 1);
+
+  const peakR = Math.max(2, Math.round(minR));
+  const darkPeakR = Math.max(2, Math.round(minR * 1.2));
+  const invScale = 1 / Math.max(scale, 1e-6);
+
+  // (A) Bright-core live peaks
+  const liveCoreMin = bgMed + Math.max(0.036 * sensScale, noiseSigma * 1.7);
+  const validatedLive = [];
+  const liveWorkCircles = [];
+  const liveHaloExcl = new Uint8Array(count);
+
+  for (let y = peakR; y < h - peakR; y++) {
+    const row = y * w;
+    for (let x = peakR; x < w - peakR; x++) {
+      const idx = row + x;
+      const val = liveMax[idx];
+      if (val < liveThresh || luma[idx] < liveCoreMin) continue;
+      if (!isLocalMax(liveMax, w, h, x, y, peakR)) continue;
+      const rEst = liveBestS[idx] * Math.SQRT2;
+      if (rEst < minR * 0.85 || rEst > maxR * 1.25) continue;
+
+      const cell = validateCandidate(
+        { x, y, r: rEst, score: val, isBright: true, wasSplit: false, preCirc: null },
+        luma, prep, grid, params, sensScale, noiseSigma, liveThresh, invScale, []
+      );
+      if (cell) {
+        validatedLive.push(cell);
+        liveWorkCircles.push({ x, y, r: rEst });
+        const exclR = Math.max(rEst * 1.9, minR * 1.6);
+        const rr = Math.ceil(exclR);
+        const rSq = exclR * exclR;
+        for (let ey = Math.max(0, y - rr); ey <= Math.min(h - 1, y + rr); ey++) {
+          const erow = ey * w;
+          const dy = ey - y;
+          for (let ex = Math.max(0, x - rr); ex <= Math.min(w - 1, x + rr); ex++) {
+            const dx = ex - x;
+            if (dx * dx + dy * dy <= rSq) liveHaloExcl[erow + ex] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // (B) Dark / Trypan Blue peaks + Watershed clump splitting
+  const darkFgClean = new Uint8Array(count);
+  const bluePixMin = params.blue_excess_threshold * 0.8;
+  for (let i = 0; i < count; i++) {
+    darkFgClean[i] = darkFg[i] && (!liveHaloExcl[i] || blueExcess[i] >= bluePixMin) ? 1 : 0;
+  }
+
+  const darkCands = params.split_clumps
+    ? detectDarkWithWatershed(darkFgClean, darkMax, darkBestS, blueExcess, w, h, minR, maxR, darkPeakR, darkThresh, params)
+    : detectDarkSimple(darkFgClean, darkMax, darkBestS, w, h, darkPeakR, darkThresh);
+
+  const validatedDark = [];
+  for (const cand of darkCands) {
+    if (cand.r < minR * 0.65 || cand.r > maxR * 1.25) continue;
+    const cell = validateCandidate(
+      cand, luma, prep, grid, params, sensScale, noiseSigma, liveThresh, invScale, liveWorkCircles
+    );
+    if (cell) validatedDark.push(cell);
+  }
+
+  const kept = nmsCircles([...validatedLive, ...validatedDark], params.nms_iou_threshold);
+  kept.sort((a, b) => {
+    const ra = Math.round(a.y / 20), rb = Math.round(b.y / 20);
+    return ra === rb ? a.x - b.x : ra - rb;
+  });
+  kept.forEach((c, i) => { c.id = i + 1; });
+
+  const debugLayers = {};
+  if (returnDebug) {
+    const toU8 = (arr, gain) => {
+      const out = new Uint8ClampedArray(count);
+      for (let i = 0; i < count; i++) out[i] = Math.max(0, Math.min(255, Math.round(arr[i] * gain)));
+      return { width: w, height: h, gray: out };
+    };
+    const blueVis = new Float32Array(count);
+    for (let i = 0; i < count; i++) blueVis[i] = Math.min(1, blueExcess[i] * 2.5);
+    debugLayers.illumination = toU8(prep.illum, 255);
+    debugLayers.flat_luma = toU8(prep.flatLuma, 180);
+    debugLayers.grid_mask = toU8(grid.gridMask, 255);
+    debugLayers.blue_map = toU8(blueVis, 255);
+  }
+
+  return { cells: kept, debugLayers };
+}
+
+function isLocalMax(arr, w, h, x, y, r) {
+  const v = arr[y * w + x];
+  const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+  const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
+  for (let ny = y0; ny <= y1; ny++) {
+    const row = ny * w;
+    for (let nx = x0; nx <= x1; nx++) {
+      if ((nx !== x || ny !== y) && arr[row + nx] > v) return false;
+    }
+  }
+  return true;
+}
+
+function detectDarkSimple(darkFg, darkMax, darkBestS, w, h, peakR, darkThresh) {
+  const list = [];
+  for (let y = peakR; y < h - peakR; y++) {
+    const row = y * w;
+    for (let x = peakR; x < w - peakR; x++) {
+      const i = row + x;
+      if (!darkFg[i] || darkMax[i] < darkThresh) continue;
+      if (!isLocalMax(darkMax, w, h, x, y, peakR)) continue;
+      list.push({ x, y, r: darkBestS[i] * Math.SQRT2, score: darkMax[i], isBright: false, wasSplit: false, preCirc: null });
+    }
+  }
+  return list;
+}
+
+function detectDarkWithWatershed(darkFg, darkMax, darkBestS, blueExcess, w, h, minR, maxR, peakR, darkThresh, params) {
+  const count = w * h;
+  const ccLabels = new Int32Array(count);
+  let ccCount = 0;
+  const stack = [];
+  const ccPoints = [[]];
+
+  for (let i = 0; i < count; i++) {
+    if (!darkFg[i] || ccLabels[i] !== 0) continue;
+    ccCount++;
+    ccLabels[i] = ccCount;
+    stack.length = 0;
+    stack.push(i);
+    const pts = [];
+    while (stack.length) {
+      const cur = stack.pop();
+      pts.push(cur);
+      const cx = cur % w, cy = (cur / w) | 0;
+      if (cx > 0) { const n = cur - 1; if (darkFg[n] && !ccLabels[n]) { ccLabels[n] = ccCount; stack.push(n); } }
+      if (cx + 1 < w) { const n = cur + 1; if (darkFg[n] && !ccLabels[n]) { ccLabels[n] = ccCount; stack.push(n); } }
+      if (cy > 0) { const n = cur - w; if (darkFg[n] && !ccLabels[n]) { ccLabels[n] = ccCount; stack.push(n); } }
+      if (cy + 1 < h) { const n = cur + w; if (darkFg[n] && !ccLabels[n]) { ccLabels[n] = ccCount; stack.push(n); } }
+    }
+    ccPoints.push(pts);
+  }
+
+  const minArea = Math.max(5, Math.floor(Math.PI * (minR * 0.55) ** 2));
+  const out = [];
+
+  for (let ccId = 1; ccId <= ccCount; ccId++) {
+    const pts = ccPoints[ccId];
+    if (pts.length < minArea) continue;
+
+    const seeds = [];
+    for (const p of pts) {
+      if (darkMax[p] < darkThresh) continue;
+      if (isLocalMax(darkMax, w, h, p % w, (p / w) | 0, peakR)) seeds.push(p);
+    }
+    if (!seeds.length) continue;
+
+    const { circ: ccCirc, aspect: ccAspect } = shapeMetrics(pts, w);
+    let blueSum = 0;
+    for (const p of pts) blueSum += blueExcess[p];
+    if (blueSum / pts.length < params.blue_excess_threshold * 0.7 && ccAspect > 2.35 && ccCirc < 0.45) continue;
+
+    if (seeds.length === 1) {
+      const area = pts.length;
+      const rEq = Math.sqrt(area / Math.PI);
+      if (rEq < minR * 0.6 || rEq > maxR * 1.45) continue;
+      if (ccCirc < params.min_circularity * 0.85 || ccAspect > params.max_aspect_ratio) continue;
+      let sx = 0, sy = 0, maxScore = 0;
+      for (const p of pts) {
+        sx += p % w; sy += (p / w) | 0;
+        if (darkMax[p] > maxScore) maxScore = darkMax[p];
+      }
+      const cx = sx / area, cy = sy / area;
+      const rLog = darkBestS[Math.round(cy) * w + Math.round(cx)] * Math.SQRT2;
+      const rEst = Math.max(minR * 0.75, Math.min(maxR * 1.15, 0.55 * rEq + 0.45 * rLog));
+      out.push({ x: cx, y: cy, r: rEst, score: maxScore, isBright: false, wasSplit: false, preCirc: ccCirc });
+    } else {
+      // Priority-flood watershed splitting inside component
+      const ptSet = new Set(pts);
+      const regionOf = new Map();
+      const frontier = [];
+      seeds.forEach((sp, idx) => {
+        const lbl = idx + 1;
+        regionOf.set(sp, lbl);
+        frontier.push({ score: darkMax[sp], idx: sp, label: lbl });
+      });
+      while (frontier.length) {
+        let bestPos = 0;
+        for (let i = 1; i < frontier.length; i++) {
+          if (frontier[i].score > frontier[bestPos].score) bestPos = i;
+        }
+        const cur = frontier.splice(bestPos, 1)[0];
+        const cx = cur.idx % w, cy = (cur.idx / w) | 0;
+        const nbs = [
+          cx > 0 ? cur.idx - 1 : -1,
+          cx + 1 < w ? cur.idx + 1 : -1,
+          cy > 0 ? cur.idx - w : -1,
+          cy + 1 < h ? cur.idx + w : -1,
+        ];
+        for (const nb of nbs) {
+          if (nb >= 0 && ptSet.has(nb) && !regionOf.has(nb)) {
+            regionOf.set(nb, cur.label);
+            frontier.push({ score: darkMax[nb], idx: nb, label: cur.label });
+          }
+        }
+      }
+
+      const buckets = Array.from({ length: seeds.length + 1 }, () => []);
+      for (const [p, lbl] of regionOf.entries()) buckets[lbl].push(p);
+
+      for (let lbl = 1; lbl <= seeds.length; lbl++) {
+        const sub = buckets[lbl];
+        if (sub.length < minArea) continue;
+        const area = sub.length;
+        const rEq = Math.sqrt(area / Math.PI);
+        if (rEq < minR * 0.6 || rEq > maxR * 1.45) continue;
+        const { circ, aspect } = shapeMetrics(sub, w);
+        if (circ < params.min_circularity * 0.85 || aspect > params.max_aspect_ratio) continue;
+        let sx = 0, sy = 0, maxScore = 0;
+        for (const p of sub) {
+          sx += p % w; sy += (p / w) | 0;
+          if (darkMax[p] > maxScore) maxScore = darkMax[p];
+        }
+        const cx = sx / area, cy = sy / area;
+        const rLog = darkBestS[Math.round(cy) * w + Math.round(cx)] * Math.SQRT2;
+        const rEst = Math.max(minR * 0.75, Math.min(maxR * 1.15, 0.55 * rEq + 0.45 * rLog));
+        out.push({ x: cx, y: cy, r: rEst, score: maxScore, isBright: false, wasSplit: true, preCirc: circ });
+      }
+    }
+  }
+  return out;
+}
+
+function shapeMetrics(pts, w) {
+  const n = pts.length;
+  if (n <= 3) return { circ: 0, aspect: 99 };
+  const set = new Set(pts);
+  let perim = 0, sumX = 0, sumY = 0;
+  for (const p of pts) {
+    sumX += p % w;
+    sumY += (p / w) | 0;
+    if (!set.has(p - 1) || !set.has(p + 1) || !set.has(p - w) || !set.has(p + w)) perim++;
+  }
+  const perimAdj = Math.max(perim * 1.08, 1);
+  const circ = Math.max(0, Math.min(1, (4 * Math.PI * n) / (perimAdj * perimAdj)));
+  const mx = sumX / n, my = sumY / n;
+  let cxx = 0.15, cyy = 0.15, cxy = 0;
+  for (const p of pts) {
+    const dx = (p % w) - mx;
+    const dy = ((p / w) | 0) - my;
+    cxx += (dx * dx) / n;
+    cyy += (dy * dy) / n;
+    cxy += (dx * dy) / n;
+  }
+  const trace = cxx + cyy;
+  const det = cxx * cyy - cxy * cxy;
+  const disc = Math.max(0, trace * trace * 0.25 - det);
+  const lam1 = trace * 0.5 + Math.sqrt(disc);
+  const lam2 = Math.max(trace * 0.5 - Math.sqrt(disc), 1e-4);
+  return { circ, aspect: Math.sqrt(lam1 / lam2) };
+}
+
+function validateCandidate(cand, luma, prep, grid, params, sensScale, noiseSigma, liveThresh, invScale, liveWorkCircles) {
+  const { w, h, flatR, flatG, flatB } = prep;
+  const { x: cx, y: cy, r: rW } = cand;
+  const patchR = Math.max(5, Math.ceil(rW * 1.85));
+  const x0 = Math.max(0, Math.round(cx) - patchR);
+  const x1 = Math.min(w - 1, Math.round(cx) + patchR);
+  const y0 = Math.max(0, Math.round(cy) - patchR);
+  const y1 = Math.min(h - 1, Math.round(cy) + patchR);
+  if (x1 - x0 < 4 || y1 - y0 < 4) return null;
+
+  const coreLim = rW < 2.8 ? 0.9 : Math.max(1.1, rW * 0.58);
+  const bodyLim = Math.max(1.8, rW * 1.12);
+  const ringLo = Math.max(1.0, rW * 0.72), ringHi = Math.max(2.6, rW * 1.35);
+  const bgLo = Math.max(2.2, rW * 1.35), bgHi = Math.max(4.2, rW * 1.85);
+
+  let coreLumaSum = 0, coreCount = 0, coreMaxLuma = -1;
+  let coreBlueSum = 0, coreSatSum = 0, coreValSum = 0;
+  let coreLabLSum = 0, coreLabASum = 0, coreLabBSum = 0;
+  const coreHues = [];
+
+  let ringLumaSum = 0, ringCount = 0;
+  const bgLumas = [];
+  const ringSectorMin = new Float64Array(8).fill(99);
+  const bgSectorMax = new Float64Array(8).fill(-99);
+
+  for (let py = y0; py <= y1; py++) {
+    const row = py * w;
+    const dy = py - cy;
+    for (let px = x0; px <= x1; px++) {
+      const dx = px - cx;
+      const dist = Math.hypot(dx, dy);
+      const idx = row + px;
+      const lv = luma[idx];
+
+      if (dist <= coreLim) {
+        coreCount++;
+        coreLumaSum += lv;
+        if (lv > coreMaxLuma) coreMaxLuma = lv;
+        const fr = flatR[idx], fg = flatG[idx], fb = flatB[idx];
+        coreBlueSum += fb - fr;
+        const nr = Math.min(1, Math.max(0, fr * 0.8));
+        const ng = Math.min(1, Math.max(0, fg * 0.8));
+        const nb = Math.min(1, Math.max(0, fb * 0.8));
+        const [hh, ss, vv] = rgbToHsv(nr, ng, nb);
+        const [ll, aa, bb] = rgbToLab(nr, ng, nb);
+        coreHues.push(hh);
+        coreSatSum += ss; coreValSum += vv;
+        coreLabLSum += ll; coreLabASum += aa; coreLabBSum += bb;
+      }
+      if (dist >= ringLo && dist <= ringHi) {
+        ringCount++;
+        ringLumaSum += lv;
+        const sec = Math.floor(((Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI)) * 8) & 7;
+        if (lv < ringSectorMin[sec]) ringSectorMin[sec] = lv;
+      }
+      if (dist >= bgLo && dist <= bgHi) {
+        bgLumas.push(lv);
+        const sec = Math.floor(((Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI)) * 8) & 7;
+        if (lv > bgSectorMax[sec]) bgSectorMax[sec] = lv;
+      }
+    }
+  }
+  if (!coreCount || !bgLumas.length) return null;
+
+  const coreLuma = coreLumaSum / coreCount;
+  const bgLuma = medianFloat(bgLumas);
+  const coreContrast = coreLuma - bgLuma;
+  const ringLuma = ringCount > 0 ? ringLumaSum / ringCount : bgLuma;
+  const haloContrast = coreLuma - ringLuma;
+
+  const bExcess = coreBlueSum / coreCount;
+  const meanH = circularMeanDeg(coreHues);
+  const meanS = coreSatSum / coreCount;
+  const meanV = coreValSum / coreCount;
+  const meanLabL = coreLabLSum / coreCount;
+  const meanLabA = coreLabASum / coreCount;
+  const meanLabB = coreLabBSum / coreCount;
+
+  const hueInBlue = params.blue_hue_min <= params.blue_hue_max
+    ? (meanH >= params.blue_hue_min && meanH <= params.blue_hue_max)
+    : (meanH >= params.blue_hue_min || meanH <= params.blue_hue_max);
+  const isBlueLab = meanLabB <= params.blue_lab_b_threshold;
+  const isBlueRgb = bExcess >= params.blue_excess_threshold;
+  const isBlueHsv = hueInBlue && meanS >= params.min_blue_saturation;
+  const isDarkInt = coreContrast < -0.04;
+  const votes = (isBlueLab ? 1 : 0) + (isBlueRgb ? 1 : 0) + (isBlueHsv ? 1 : 0);
+  const isDead = isDarkInt && (votes >= 2 || (isBlueLab && isBlueRgb));
+
+  if (cand.isBright && !isDead) {
+    // Reject tiny bright gaps trapped inside triple-ruling grid lines
+    const cxI = Math.max(0, Math.min(w - 1, Math.round(cx)));
+    const cyI = Math.max(0, Math.min(h - 1, Math.round(cy)));
+    if (grid.gridMask[cyI * w + cxI] && rW < 3.0) return null;
+    if (coreContrast < Math.max(0.032 * sensScale, noiseSigma * 1.6)) return null;
+    const secThresh = coreLuma - Math.max(0.065 * sensScale, noiseSigma * 2.3);
+    let darkSec = 0;
+    for (let s = 0; s < 8; s++) if (ringSectorMin[s] < secThresh) darkSec++;
+    if (darkSec < 6) return null;
+  } else {
+    if (-coreContrast < Math.max(0.09 * sensScale, noiseSigma * 3.2)) return null;
+    if (!isDead) {
+      for (const lc of liveWorkCircles) {
+        if (Math.hypot(cx - lc.x, cy - lc.y) < lc.r * 1.65 + rW) return null;
+      }
+      if (coreMaxLuma > bgLuma + 0.04) return null;
+      if (-coreContrast < Math.max(0.16 * sensScale, noiseSigma * 4.8)) return null;
+    }
+    const outerThresh = coreLuma + Math.max(0.075 * sensScale, noiseSigma * 2.5);
+    let brightSec = 0;
+    for (let s = 0; s < 8; s++) if (bgSectorMax[s] > outerThresh) brightSec++;
+    if (brightSec < (isDead ? 5 : 7)) return null;
+  }
+
+  // Local weighted aspect ratio & solidity
+  let wSum = 0, wmx = 0, wmy = 0, maxDev = 0, bodyArea = 0;
+  for (let py = y0; py <= y1; py++) {
+    const dy = py - cy;
+    for (let px = x0; px <= x1; px++) {
+      const dx = px - cx;
+      if (Math.hypot(dx, dy) > bodyLim) continue;
+      const dev = Math.abs(luma[py * w + px] - bgLuma);
+      wSum += dev; wmx += px * dev; wmy += py * dev;
+      if (dev > maxDev) maxDev = dev;
+      bodyArea++;
+    }
+  }
+  if (wSum <= 1e-6) return null;
+  wmx /= wSum; wmy /= wSum;
+  let cxx = 0.25, cyy = 0.25, cxy = 0, activePix = 0;
+  for (let py = y0; py <= y1; py++) {
+    const dy = py - cy;
+    for (let px = x0; px <= x1; px++) {
+      const dx = px - cx;
+      if (Math.hypot(dx, dy) > bodyLim) continue;
+      const dev = Math.abs(luma[py * w + px] - bgLuma);
+      const rx = px - wmx, ry = py - wmy;
+      cxx += (dev * rx * rx) / wSum;
+      cyy += (dev * ry * ry) / wSum;
+      cxy += (dev * rx * ry) / wSum;
+      if (dev >= maxDev * 0.22) activePix++;
+    }
+  }
+  const trace = cxx + cyy;
+  const det = cxx * cyy - cxy * cxy;
+  const disc = Math.max(0, trace * trace * 0.25 - det);
+  const aspect = Math.sqrt((trace * 0.5 + Math.sqrt(disc)) / Math.max(trace * 0.5 - Math.sqrt(disc), 1e-4));
+  const rawSol = Math.min(1, activePix / Math.max(bodyArea, 1));
+  const solidity = cand.preCirc !== null ? Math.max(rawSol, 0.72) : rawSol;
+  const circ = cand.preCirc !== null ? cand.preCirc : Math.min(1, (1 / Math.max(aspect, 1)) * 0.75 + 0.25 * solidity);
+  if (aspect > params.max_aspect_ratio || circ < params.min_circularity || solidity < params.min_solidity) return null;
+
+  const baseConf = Math.max(0.35, Math.min(0.96, cand.score / Math.max(liveThresh * 2.2, 0.12)));
+  const conf = isDead
+    ? Math.max(0.5, Math.min(0.99, 0.55 + 0.35 * baseConf + Math.max(0, Math.min(0.18, -meanLabB / 25))))
+    : Math.max(0.5, Math.min(0.99, 0.52 + 0.35 * baseConf + Math.max(0, Math.min(0.18, haloContrast * 0.8))));
+
+  const origX = cx * invScale;
+  const origY = cy * invScale;
+  const origR = rW * invScale;
+  const diamUm = (2 * origR) / Math.max(grid.calibration.px_per_micron, 1e-6);
+
+  return {
+    id: 0,
+    x: Math.round(origX * 100) / 100,
+    y: Math.round(origY * 100) / 100,
+    radius_px: Math.round(origR * 100) / 100,
+    diameter_um: Math.round(diamUm * 100) / 100,
+    area_px: Math.round(Math.PI * origR * origR * 10) / 10,
+    circularity: Math.round(circ * 1000) / 1000,
+    solidity: Math.round(solidity * 1000) / 1000,
+    is_live: !isDead,
+    confidence: Math.round(conf * 1000) / 1000,
+    hue: Math.round(meanH * 10) / 10,
+    saturation: Math.round(meanS * 1000) / 1000,
+    value: Math.round(meanV * 1000) / 1000,
+    lab_l: Math.round(meanLabL * 100) / 100,
+    lab_a: Math.round(meanLabA * 100) / 100,
+    lab_b: Math.round(meanLabB * 100) / 100,
+    core_contrast: Math.round(coreContrast * 1000) / 1000,
+    was_clump_split: cand.wasSplit,
+    square_index: null,
+    is_included: true,
+    is_manual: false,
+  };
+}
+
+function circleIoU(a, b) {
+  const d = Math.hypot(a.x - b.x, a.y - b.y);
+  const r1 = a.radius_px, r2 = b.radius_px;
+  if (d >= r1 + r2) return 0;
+  let inter;
+  if (d <= Math.abs(r1 - r2)) {
+    const mr = Math.min(r1, r2);
+    inter = Math.PI * mr * mr;
+  } else {
+    const r1s = r1 * r1, r2s = r2 * r2;
+    const alpha = Math.acos(Math.max(-1, Math.min(1, (d * d + r1s - r2s) / (2 * d * r1))));
+    const beta = Math.acos(Math.max(-1, Math.min(1, (d * d + r2s - r1s) / (2 * d * r2))));
+    const term = Math.max(0, (-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2));
+    inter = r1s * alpha + r2s * beta - 0.5 * Math.sqrt(term);
+  }
+  const union = Math.PI * (r1 * r1 + r2 * r2) - inter;
+  return inter / Math.max(union, 1e-6);
+}
+
+function nmsCircles(cells, iouThresh) {
+  if (cells.length <= 1) return cells;
+  const ordered = [...cells].sort((a, b) =>
+    b.confidence === a.confidence ? Math.abs(b.core_contrast) - Math.abs(a.core_contrast) : b.confidence - a.confidence
+  );
+  const kept = [];
+  for (const cand of ordered) {
+    let suppress = false;
+    for (const k of kept) {
+      const d = Math.hypot(cand.x - k.x, cand.y - k.y);
+      if (d < Math.min(cand.radius_px, k.radius_px) * 0.72 || circleIoU(cand, k) >= iouThresh) {
+        suppress = true;
+        break;
+      }
+    }
+    if (!suppress) kept.push(cand);
+  }
+  return kept;
+}
+
+// ---------- Stage 4: Hemocytometer Counting & Seeding Math ----------
+
+export function mapToSquare(xPx, yPx, cal) {
+  if (cal.grid_mode === "free_fov") return 0;
+  const ppm = Math.max(cal.px_per_micron, 1e-6);
+  const uUm = (xPx - cal.origin_x) / ppm;
+  const vUm = (yPx - cal.origin_y) / ppm;
+  const nSq = cal.grid_mode === "full_grid_3mm" ? 3 : 1;
+  const spanUm = 1000 * nSq;
+  if (uUm < 0 || vUm < 0 || uUm >= spanUm || vUm >= spanUm) return null;
+  const col = Math.min(nSq - 1, Math.floor(uUm / 1000));
+  const row = Math.min(nSq - 1, Math.floor(vUm / 1000));
+  return row * nSq + col;
+}
+
+function robustInliers(values, threshold = 2.8) {
+  const n = values.length;
+  if (n < 4) return values.map(() => true);
+  const med = medianNumber(values);
+  const mad = medianNumber(values.map((v) => Math.abs(v - med)));
+  if (mad <= 1e-9) return values.map(() => true);
+  return values.map((v) => Math.abs((0.6745 * (v - med)) / mad) <= threshold);
+}
+
+export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
+  const nGrid = cal.grid_mode === "full_grid_3mm" ? 3 : 1;
+  const totalSquares = nGrid * nGrid;
+  let selectedSet;
+  if (cal.grid_mode === "full_grid_3mm") {
+    selectedSet = new Set((params.selected_squares || [0, 2, 6, 8]).filter((s) => s >= 0 && s < 9));
+    if (!selectedSet.size) selectedSet = new Set([0, 2, 6, 8]);
+  } else {
+    selectedSet = new Set([0]);
+  }
+
+  const liveBySq = new Array(totalSquares).fill(0);
+  const deadBySq = new Array(totalSquares).fill(0);
+  let totalLive = 0, totalDead = 0;
+
+  for (const c of cells) {
+    if (c.is_live) totalLive++; else totalDead++;
+    const sq = mapToSquare(c.x, c.y, cal);
+    c.square_index = sq;
+    c.is_included = sq !== null && selectedSet.has(sq);
+    if (sq !== null && sq >= 0 && sq < totalSquares) {
+      if (c.is_live) liveBySq[sq]++; else deadBySq[sq]++;
+    }
+  }
+
+  const selectedIndices = [...selectedSet].sort((a, b) => a - b);
+  const selectedTotals = selectedIndices.map((i) => liveBySq[i] + deadBySq[i]);
+  const inliers = robustInliers(selectedTotals, 2.8);
+  const outlierSet = new Set();
+  selectedIndices.forEach((idx, k) => { if (!inliers[k]) outlierSet.add(idx); });
+
+  const per_square = [];
+  for (let idx = 0; idx < totalSquares; idx++) {
+    per_square.push({
+      index: idx,
+      row: Math.floor(idx / nGrid),
+      col: idx % nGrid,
+      live: liveBySq[idx],
+      dead: deadBySq[idx],
+      total: liveBySq[idx] + deadBySq[idx],
+      selected: selectedSet.has(idx),
+      is_outlier: outlierSet.has(idx),
+    });
+  }
+
+  const includedLive = selectedIndices.reduce((s, i) => s + liveBySq[i], 0);
+  const includedDead = selectedIndices.reduce((s, i) => s + deadBySq[i], 0);
+  const includedTotal = includedLive + includedDead;
+
+  let meanPerSq = 0, squaresCounted = 1;
+  if (cal.grid_mode === "free_fov") {
+    const ppm = Math.max(cal.px_per_micron, 1e-6);
+    const areaMm2 = (imageWidth / (ppm * 1000)) * (imageHeight / (ppm * 1000));
+    meanPerSq = includedTotal / Math.max(areaMm2, 1e-4);
+    squaresCounted = 1;
+  } else {
+    const keptCounts = selectedIndices.filter((i) => !outlierSet.has(i)).map((i) => liveBySq[i] + deadBySq[i]);
+    const used = keptCounts.length >= 2 ? keptCounts : selectedTotals;
+    meanPerSq = used.reduce((a, b) => a + b, 0) / Math.max(used.length, 1);
+    squaresCounted = used.length;
+  }
+
+  const chamber = CHAMBER_FACTORS[params.chamber_type] || CHAMBER_FACTORS.neubauer_improved;
+  const conc = meanPerSq * chamber.factorPerMl * params.dilution_factor;
+  const vLive = includedTotal > 0 ? includedLive : totalLive;
+  const vDead = includedTotal > 0 ? includedDead : totalDead;
+  const vTot = vLive + vDead;
+  const viability = vTot > 0 ? (100 * vLive) / vTot : 0;
+
+  let cvPct = 0, ciLow = 0, ciHigh = 0;
+  if (includedTotal > 0) {
+    const rootN = Math.sqrt(includedTotal);
+    cvPct = 100 / rootN;
+    const se = conc / rootN;
+    ciLow = Math.max(0, conc - 1.96 * se);
+    ciHigh = conc + 1.96 * se;
+  }
+
+  const warnings = [];
+  let densityStatus = "optimal";
+  if (meanPerSq === 0) densityStatus = "low";
+  else if (meanPerSq < 20) {
+    densityStatus = "low";
+    warnings.push(`Low density (${meanPerSq.toFixed(1)}/sq; ideal 25–150).`);
+  } else if (meanPerSq > 200) {
+    densityStatus = "high";
+    warnings.push(`High density (${meanPerSq.toFixed(1)}/sq; consider diluting).`);
+  }
+  if (outlierSet.size) warnings.push("Uneven counts across squares; gently resuspend.");
+
+  return {
+    live_count: totalLive,
+    dead_count: totalDead,
+    total_count: totalLive + totalDead,
+    included_live: includedLive,
+    included_dead: includedDead,
+    included_total: includedTotal,
+    viability_percent: Math.round(viability * 100) / 100,
+    mean_per_large_square: Math.round(meanPerSq * 100) / 100,
+    concentration_per_ml: Math.round(conc * 10) / 10,
+    poisson_cv_percent: Math.round(cvPct * 100) / 100,
+    concentration_ci95_low: Math.round(ciLow * 10) / 10,
+    concentration_ci95_high: Math.round(ciHigh * 10) / 10,
+    squares_counted: squaresCounted,
+    dilution_factor: params.dilution_factor,
+    chamber_type: params.chamber_type,
+    grid_mode: cal.grid_mode,
+    per_square,
+    density_status: densityStatus,
+    warnings,
+  };
+}
+
+export function computeSeedingPlan({
+  concentration_per_ml,
+  target_cells_per_well,
+  num_wells = 6,
+  volume_per_well_ml = 2.0,
+  overage_percent = 10.0,
+  use_live_only = true,
+  viability_percent = 100.0,
+}) {
+  const effConc = concentration_per_ml * (use_live_only ? viability_percent / 100 : 1);
+  const mult = 1 + Math.max(0, overage_percent) / 100;
+  const totalCells = target_cells_per_well * Math.max(1, num_wells) * mult;
+  const totalVol = volume_per_well_ml * Math.max(1, num_wells) * mult;
+
+  if (effConc <= 0) {
+    return {
+      total_cells_needed: Math.round(totalCells),
+      total_final_volume_ml: Math.round(totalVol * 1000) / 1000,
+      cell_suspension_ml: 0,
+      fresh_media_ml: Math.round(totalVol * 1000) / 1000,
+      feasible: false,
+      guidance: "Concentration is 0 cells/mL.",
+    };
+  }
+  const cellVol = totalCells / effConc;
+  const feasible = cellVol <= totalVol;
+  const mediaVol = feasible ? totalVol - cellVol : 0;
+  let guidance;
+  if (!feasible) {
+    guidance = `Need ${cellVol.toFixed(2)} mL (> ${totalVol.toFixed(2)} mL target). Spin down and resuspend.`;
+  } else if (cellVol < 0.01) {
+    guidance = `Small volume (${(cellVol * 1000).toFixed(1)} µL). Make a 1:10 dilution first.`;
+  } else {
+    guidance = `Mix ${cellVol.toFixed(3)} mL cells + ${mediaVol.toFixed(3)} mL media, dispense ${volume_per_well_ml.toFixed(2)} mL/well.`;
+  }
+  return {
+    total_cells_needed: Math.round(totalCells),
+    total_final_volume_ml: Math.round(totalVol * 1000) / 1000,
+    cell_suspension_ml: Math.round(cellVol * 10000) / 10000,
+    fresh_media_ml: Math.round(mediaVol * 10000) / 10000,
+    feasible,
+    guidance,
+  };
+}
+
+// ---------- Full Analysis Entry Point ----------
+
+export function analyzeRGBA(rgba, width, height, userParams = {}, returnDebug = true) {
+  const tStart = performance.now();
+  const params = defaultParams(userParams);
+
+  const t0 = performance.now();
+  const prep = preprocessRGBA(rgba, width, height, params.max_processing_dim);
+  const tPre = performance.now() - t0;
+
+  const t1 = performance.now();
+  const grid = analyzeGrid(prep, params);
+  const tGrid = performance.now() - t1;
+
+  const t2 = performance.now();
+  const { cells, debugLayers } = detectCells(prep, grid, params, returnDebug);
+  const tDet = performance.now() - t2;
+
+  const t3 = performance.now();
+  const summary = summarizeCounts(cells, grid.calibration, params, width, height);
+  const warnings = [...summary.warnings];
+  let qcStatus = "pass";
+  if (prep.focusScore < params.min_focus_score) {
+    warnings.push(`Soft focus (${prep.focusScore.toFixed(0)}).`);
+    qcStatus = "warn";
+  }
+  if (prep.glareRatio > params.max_glare_ratio) {
+    warnings.push(`High glare (${(prep.glareRatio * 100).toFixed(1)}%).`);
+    qcStatus = "warn";
+  }
+  if (prep.uniformity < 0.65) {
+    warnings.push(`Uneven lighting (${Math.round(prep.uniformity * 100)}%); corrected.`);
+    if (qcStatus === "pass") qcStatus = "warn";
+  }
+  if (prep.focusScore < params.min_focus_score * 0.35) qcStatus = "fail";
+
+  const quality = {
+    focus_score: prep.focusScore,
+    glare_ratio: prep.glareRatio,
+    illumination_uniformity: Math.round(prep.uniformity * 1000) / 1000,
+    eyepiece_vignette_detected: prep.vignetteDetected,
+    fov_coverage_ratio: Math.round(prep.fovCoverage * 1000) / 1000,
+    warnings,
+    qc_status: qcStatus,
+  };
+  const tCount = performance.now() - t3;
+
+  return {
+    image_width: width,
+    image_height: height,
+    cells,
+    calibration: grid.calibration,
+    quality,
+    summary,
+    params,
+    timings_ms: {
+      preprocess: Math.round(tPre * 10) / 10,
+      grid_detection: Math.round(tGrid * 10) / 10,
+      cell_detection: Math.round(tDet * 10) / 10,
+      counting: Math.round(tCount * 10) / 10,
+      total: Math.round((performance.now() - tStart) * 10) / 10,
+    },
+    debug_layers: debugLayers,
+  };
+}
+
+// ---------- Built-In Offline Synthetic Demo Slide Generator ----------
+
+export const DEMO_PRESETS = [
+  { name: "standard_10x", title: "Standard 10× (80% viable)", width: 840, height: 840, grid_mode: "single_square_1mm", numLive: 44, numDead: 11, clumps: 4, vignette: true, debris: 4, seed: 202 },
+  { name: "clumped_doublets", title: "Clumped doublets", width: 840, height: 840, grid_mode: "single_square_1mm", numLive: 48, numDead: 16, clumps: 12, vignette: false, debris: 3, seed: 303 },
+  { name: "low_viability", title: "Low viability (~30%)", width: 840, height: 840, grid_mode: "single_square_1mm", numLive: 16, numDead: 38, clumps: 4, vignette: true, debris: 3, seed: 505 },
+  { name: "blank_control", title: "Blank control (0 cells)", width: 840, height: 840, grid_mode: "single_square_1mm", numLive: 0, numDead: 0, clumps: 0, vignette: true, debris: 5, seed: 101 },
+  { name: "full_3x3_grid", title: "4× Full 3×3 mm grid", width: 1120, height: 1120, grid_mode: "full_grid_3mm", numLive: 76, numDead: 18, clumps: 5, vignette: false, debris: 3, seed: 808 },
+];
+
+export function generateSyntheticSlide(preset) {
+  let state = BigInt(preset.seed || 42);
+  const nextRand = () => {
+    state = (state + 0x9e3779b97f4a7c15n) & 0xffffffffffffffffn;
+    let z = state;
+    z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & 0xffffffffffffffffn;
+    z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & 0xffffffffffffffffn;
+    z = z ^ (z >> 31n);
+    return Number(z >> 11n) / Math.pow(2, 53);
+  };
+  const uniform = (lo, hi) => lo + (hi - lo) * nextRand();
+
+  const w = preset.width || 840;
+  const h = preset.height || 840;
+  const count = w * h;
+  const r = new Float32Array(count);
+  const g = new Float32Array(count);
+  const b = new Float32Array(count);
+
+  const is3x3 = preset.grid_mode === "full_grid_3mm";
+  const gridSpan = Math.min(w, h) * (is3x3 ? 0.84 : 0.72);
+  const largeSq = is3x3 ? gridSpan / 3 : gridSpan;
+  const pxPerUm = largeSq / 1000;
+  const ox = (w - gridSpan) * 0.5;
+  const oy = (h - gridSpan) * 0.5;
+
+  for (let y = 0; y < h; y++) {
+    const ny = y / h - 0.5;
+    for (let x = 0; x < w; x++) {
+      const nx = x / w - 0.5;
+      const illum = Math.max(0.58, Math.min(1.14, 1 + 0.14 * nx - 0.16 * (nx * nx + ny * ny)));
+      const i = y * w + x;
+      r[i] = 0.83 * illum;
+      g[i] = 0.84 * illum;
+      b[i] = 0.82 * illum;
+    }
+  }
+
+  // Ruling lines
+  const nMajor = is3x3 ? 3 : 1;
+  const subPerMajor = 4;
+  const subPx = largeSq / subPerMajor;
+  for (let k = 0; k <= nMajor * subPerMajor; k++) {
+    const isMajor = k % subPerMajor === 0;
+    const strength = isMajor ? 0.24 : 0.16;
+    const offsets = isMajor && !is3x3 ? [-3, 0, 3] : [0];
+    for (const off of offsets) {
+      const ly = Math.round(oy + k * subPx + off);
+      for (let ky = Math.max(0, ly - 1); ky <= Math.min(h - 1, ly + 1); ky++) {
+        for (let x = Math.max(0, Math.floor(ox - 8)); x <= Math.min(w - 1, Math.ceil(ox + gridSpan + 8)); x++) {
+          const i = ky * w + x;
+          r[i] *= 1 - strength; g[i] *= 1 - strength; b[i] *= 1 - strength;
+        }
+      }
+      const lx = Math.round(ox + k * subPx + off);
+      for (let kx = Math.max(0, lx - 1); kx <= Math.min(w - 1, lx + 1); kx++) {
+        for (let y = Math.max(0, Math.floor(oy - 8)); y <= Math.min(h - 1, Math.ceil(oy + gridSpan + 8)); y++) {
+          const i = y * w + kx;
+          r[i] *= 1 - strength; g[i] *= 1 - strength; b[i] *= 1 - strength;
+        }
+      }
+    }
+  }
+
+  // Place cells
+  const gt = [];
+  const minR = (is3x3 ? 7.0 : 6.2) * pxPerUm;
+  const maxR = (is3x3 ? 10.5 : 9.4) * pxPerUm;
+  const margin = Math.max(14, maxR * 1.6);
+  const loX = ox + margin, hiX = ox + gridSpan - margin;
+  const loY = oy + margin, hiY = oy + gridSpan - margin;
+
+  const canPlace = (cx, cy, rad) => {
+    for (const c of gt) if (Math.hypot(cx - c.x, cy - c.y) < (rad + c.radius_px) * 1.24) return false;
+    return true;
+  };
+
+  let liveRem = preset.numLive || 0;
+  let deadRem = preset.numDead || 0;
+  for (let cp = 0; cp < (preset.clumps || 0) && liveRem + deadRem >= 2; cp++) {
+    for (let att = 0; att < 60; att++) {
+      const r1 = uniform(minR, maxR), r2 = uniform(minR, maxR);
+      const x1 = uniform(loX + r1, hiX - r1), y1 = uniform(loY + r1, hiY - r1);
+      const ang = uniform(0, Math.PI * 2);
+      const dist = (r1 + r2) * uniform(0.95, 1.05);
+      const x2 = x1 + dist * Math.cos(ang), y2 = y1 + dist * Math.sin(ang);
+      if (x2 < loX || x2 > hiX || y2 < loY || y2 > hiY) continue;
+      if (canPlace(x1, y1, r1) && canPlace(x2, y2, r2)) {
+        const l1 = liveRem > 0 && (deadRem === 0 || nextRand() < liveRem / (liveRem + deadRem));
+        if (l1) liveRem--; else deadRem--;
+        const l2 = liveRem > 0 && (deadRem === 0 || nextRand() < liveRem / (liveRem + deadRem));
+        if (l2) liveRem--; else deadRem--;
+        gt.push({ x: x1, y: y1, radius_px: r1, is_live: l1 });
+        gt.push({ x: x2, y: y2, radius_px: r2, is_live: l2 });
+        break;
+      }
+    }
+  }
+
+  for (let i = 0; i < liveRem + deadRem; i++) {
+    const isLive = i < liveRem;
+    const rad = uniform(minR, maxR);
+    for (let att = 0; att < 80; att++) {
+      const cx = uniform(loX, hiX), cy = uniform(loY, hiY);
+      if (canPlace(cx, cy, rad)) {
+        gt.push({ x: cx, y: cy, radius_px: rad, is_live: isLive });
+        break;
+      }
+    }
+  }
+
+  // Render cells
+  for (const c of gt) {
+    const pad = Math.ceil(c.radius_px * 1.8);
+    const x0 = Math.max(0, Math.floor(c.x) - pad), x1 = Math.min(w - 1, Math.ceil(c.x) + pad);
+    const y0 = Math.max(0, Math.floor(c.y) - pad), y1 = Math.min(h - 1, Math.ceil(c.y) + pad);
+    for (let py = y0; py <= y1; py++) {
+      for (let px = x0; px <= x1; px++) {
+        const d = Math.hypot(px - c.x, py - c.y) / Math.max(c.radius_px, 1);
+        const i = py * w + px;
+        if (c.is_live) {
+          const bright = Math.exp(-((d / 0.56) ** 2)) * 0.24;
+          const dark = Math.exp(-(((d - 0.88) / 0.20) ** 2)) * 0.38;
+          const f = Math.max(0.35, Math.min(1.28, 1 + bright - dark));
+          r[i] = Math.min(1, r[i] * f);
+          g[i] = Math.min(1, g[i] * f);
+          b[i] = Math.min(1, b[i] * f);
+        } else {
+          const interior = Math.max(0, Math.min(1, 1 - Math.pow(Math.min(1.5, d / 1.02), 3)));
+          const rim = Math.exp(-(((d - 0.90) / 0.18) ** 2)) * 0.25;
+          const st = 0.62;
+          r[i] = Math.max(0.04, r[i] * (1 - st * (0.86 * interior + 0.35 * rim)));
+          g[i] = Math.max(0.05, g[i] * (1 - st * (0.68 * interior + 0.30 * rim)));
+          b[i] = Math.max(0.08, b[i] * (1 - st * (0.28 * interior + 0.20 * rim)));
+        }
+      }
+    }
+  }
+
+  // Elongated dust fibers
+  for (let d = 0; d < (preset.debris || 0); d++) {
+    const fx = uniform(loX, hiX), fy = uniform(loY, hiY);
+    const len = uniform(22, 52), ang = uniform(0, Math.PI);
+    const steps = Math.ceil(len * 2);
+    for (let s = 0; s <= steps; s++) {
+      const t = -len * 0.5 + (len * s) / steps;
+      const px = Math.max(1, Math.min(w - 2, Math.round(fx + t * Math.cos(ang))));
+      const py = Math.max(1, Math.min(h - 2, Math.round(fy + t * Math.sin(ang))));
+      for (let ky = py - 1; ky <= py + 1; ky++) {
+        for (let kx = px - 1; kx <= px + 1; kx++) {
+          const i = ky * w + kx;
+          r[i] *= 0.65; g[i] *= 0.65; b[i] *= 0.65;
+        }
+      }
+    }
+  }
+
+  const blurS = is3x3 ? 0.5 : 0.65;
+  const rb = gaussianBlur(r, w, h, blurS);
+  const gb = gaussianBlur(g, w, h, blurS);
+  const bb = gaussianBlur(b, w, h, blurS);
+
+  const keptGt = preset.vignette
+    ? gt.filter((c) => Math.hypot(c.x / w - 0.5, c.y / h - 0.5) < 0.445)
+    : gt;
+
+  const rgba = new Uint8ClampedArray(count * 4);
+  for (let y = 0; y < h; y++) {
+    const ny = y / h - 0.5;
+    for (let x = 0; x < w; x++) {
+      const nx = x / w - 0.5;
+      const i = y * w + x;
+      let rr = rb[i], gg = gb[i], bbb = bb[i];
+      if (preset.vignette) {
+        const vig = 1 / (1 + Math.exp((Math.hypot(nx, ny) - 0.475) * 55));
+        rr = rr * vig + 0.02 * (1 - vig);
+        gg = gg * vig + 0.02 * (1 - vig);
+        bbb = bbb * vig + 0.02 * (1 - vig);
+      }
+      const noise = (nextRand() + nextRand() - 1) * 0.015;
+      const p = i * 4;
+      rgba[p] = Math.max(0, Math.min(255, Math.round((rr + noise) * 255)));
+      rgba[p + 1] = Math.max(0, Math.min(255, Math.round((gg + noise) * 255)));
+      rgba[p + 2] = Math.max(0, Math.min(255, Math.round((bbb + noise) * 255)));
+      rgba[p + 3] = 255;
+    }
+  }
+
+  return {
+    rgba,
+    width: w,
+    height: h,
+    px_per_micron: pxPerUm,
+    ground_truth: keptGt,
+    meta: {
+      name: preset.name,
+      title: preset.title,
+      gt_count: keptGt.length,
+      gt_live: keptGt.filter((c) => c.is_live).length,
+      gt_dead: keptGt.filter((c) => !c.is_live).length,
+    },
+  };
+}

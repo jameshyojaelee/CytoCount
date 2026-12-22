@@ -1,4 +1,4 @@
-name: SmartCellCounter
+name: CytoCount
 options:
   minimumXcodeGenVersion: 2.38.0
   deploymentTarget:
@@ -8,20 +8,15 @@ packages:
   GRDB:
     url: https://github.com/groue/GRDB.swift
     from: 6.0.0
-  Firebase:
-    url: https://github.com/firebase/firebase-ios-sdk.git
-    from: 10.0.0
-  GoogleSignIn:
-    url: https://github.com/google/GoogleSignIn-iOS.git
-    from: 7.0.0
+  CytoCountCore:
+    path: Packages/CytoCountCore
 settings:
   base:
-    DEVELOPMENT_TEAM: ABCDE12345
     SWIFT_VERSION: 5.9
     IPHONEOS_DEPLOYMENT_TARGET: 16.0
     TARGETED_DEVICE_FAMILY: "1,2"
-    CURRENT_PROJECT_VERSION: 1
-    MARKETING_VERSION: 1.0.0
+    CURRENT_PROJECT_VERSION: 2
+    MARKETING_VERSION: 2.0.0
     CODE_SIGN_STYLE: Automatic
   configs:
     Debug:
@@ -30,66 +25,41 @@ settings:
       SWIFT_COMPILATION_MODE: wholemodule
       SWIFT_OPTIMIZATION_LEVEL: -O
       DEAD_CODE_STRIPPING: YES
-      STRIP_INSTALLED_PRODUCT: YES
-      OTHER_LDFLAGS: "$(inherited) -dead_strip"
       ENABLE_TESTABILITY: NO
-      ENABLE_BITCODE: NO
-      SWIFT_STRICT_CONCURRENCY: complete
 
 targets:
-  SmartCellCounter:
+  CytoCount:
     type: application
     platform: iOS
     sources:
-      - path: Sources/SmartCellCounter
+      - path: Sources/CytoCount
     info:
-      path: Sources/SmartCellCounter/Info.plist
+      path: Sources/CytoCount/Info.plist
       properties:
-        CFBundleDisplayName: SmartCellCounter
-        CFBundleIdentifier: com.example.SmartCellCounter
+        CFBundleDisplayName: CytoCount
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
-        NSCameraUsageDescription: "Camera access is required to capture hemocytometer images."
-        NSPhotoLibraryUsageDescription: "Photo library access is used to import images."
-        NSPhotoLibraryAddUsageDescription: "Saving analysis results to Photos requires permission."
-        NSUserTrackingUsageDescription: "Tracking is used only to personalize ads, if enabled."
+        NSCameraUsageDescription: "Camera access is required to capture hemocytometer micrographs."
+        NSPhotoLibraryUsageDescription: "Photo library access is used to import microscope images."
+        NSPhotoLibraryAddUsageDescription: "Saving annotated micrographs to Photos requires permission."
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        UIRequiredDeviceCapabilities: [camera]
-        CFBundleURLTypes:
-                  - CFBundleTypeRole: Editor
-                    CFBundleURLSchemes:
-                      - com.googleusercontent.apps.12646043017-b5ojc052qv978ja3t778drbrmb75c9il
-        GIDClientID: 12646043017-b5ojc052qv978ja3t778drbrmb75c9il.apps.googleusercontent.com
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.SmartCellCounter
+        PRODUCT_BUNDLE_IDENTIFIER: com.jameshyojaelee.cytocount
     dependencies:
       - package: GRDB
-      - package: Firebase
-        products: [FirebaseAuth, FirebaseAnalytics]
-      - package: GoogleSignIn
-        products: [GoogleSignIn, GoogleSignInSwift]
+      - package: CytoCountCore
 
-  SmartCellCounterTests:
+  CytoCountTests:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - path: Tests/SmartCellCounterTests
+      - path: Tests/CytoCountTests
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
-      - target: SmartCellCounter
-
-  SmartCellCounterUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources:
-      - path: Tests/SmartCellCounterUITests
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
-    dependencies:
-      - target: SmartCellCounter
+      - target: CytoCount
+      - package: CytoCountCore

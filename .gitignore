@@ -25,4 +25,19 @@ Podfile.lock
 # Swift Package Manager
 .swiftpm/
 Package.resolved
+.build/
+Packages/**/.build/
 prompts.md
+last_build.log
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+data/samples.db
+data/samples/
+engine/benchmarks/results/
+
+

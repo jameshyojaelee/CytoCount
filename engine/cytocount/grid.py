@@ -1,0 +1,354 @@
+"""Neubauer Improved hemocytometer grid line detection, deskew estimation, and calibration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import numpy as np
+from scipy import ndimage
+
+from .models import GridCalibration, GridMode
+
+
+@dataclass
+class GridAnalysis:
+    calibration: GridCalibration
+    grid_mask: np.ndarray         # bool [H, W] detected ruling lines (working coords)
+    inpainted_luma: np.ndarray    # float32 [H, W] flat_luma with ruling lines gently removed
+    rotation_deg: float
+
+
+class GridDetector:
+    """Detects straight hemocytometer ruling lines via directional continuity profiling."""
+
+    @staticmethod
+    def analyze(
+        flat_luma: np.ndarray,
+        fov_mask: np.ndarray,
+        grid_mode: GridMode,
+        manual_px_per_micron: Optional[float] = None,
+        enable_suppression: bool = True,
+        auto_deskew: bool = True,
+        scale_factor: float = 1.0,
+    ) -> GridAnalysis:
+        h, w = flat_luma.shape
+
+        # Dark line contrast map: ruling lines are darker than flat-fielded background (~1.0)
+        # Also detect bright phase-contrast lines via abs deviation if dark lines aren't found
+        dark_dev = np.clip(1.0 - flat_luma, 0.0, 1.0) * fov_mask.astype(np.float32)
+
+        # 1) Estimate small tilt angle (-10..+10 deg) using directional projection variance
+        rotation_deg = 0.0
+        if auto_deskew:
+            rotation_deg = GridDetector._estimate_tilt_angle(dark_dev, fov_mask)
+
+        # Rotate dark_dev if tilt is noticeable so line profiles are crisp
+        if abs(rotation_deg) >= 0.35:
+            work_dark = ndimage.rotate(dark_dev, -rotation_deg, reshape=False, order=1, mode="constant", cval=0.0)
+            work_fov = ndimage.rotate(fov_mask.astype(np.float32), -rotation_deg, reshape=False, order=0, mode="constant", cval=0.0) > 0.5
+        else:
+            rotation_deg = 0.0
+            work_dark = dark_dev
+            work_fov = fov_mask
+
+        # 2) Detect continuous horizontal & vertical ruling lines
+        h_lines, h_strength = GridDetector._find_axis_lines(work_dark, work_fov, axis=1)
+        v_lines, v_strength = GridDetector._find_axis_lines(work_dark, work_fov, axis=0)
+
+        # Build thin line mask in deskewed space (expanding across adjacent triple-ruling lines!)
+        grid_mask_rot = np.zeros((h, w), dtype=bool)
+        line_half_width = max(1, int(round(min(h, w) / 420.0)))
+        triple_search = max(4, int(round(min(h, w) / 140.0)))
+        for y in h_lines:
+            # Capture main line AND any closely spaced triple-ruling companion lines
+            y_lo = max(0, y - triple_search)
+            y_hi = min(h, y + triple_search + 1)
+            row_prof = np.mean(work_dark[y_lo:y_hi, :], axis=1)
+            peak_val = float(row_prof[y - y_lo])
+            for yy in range(y_lo, y_hi):
+                if abs(yy - y) <= line_half_width or row_prof[yy - y_lo] >= peak_val * 0.42:
+                    grid_mask_rot[max(0, yy - 1):min(h, yy + 2), :] = True
+        for x in v_lines:
+            x_lo = max(0, x - triple_search)
+            x_hi = min(w, x + triple_search + 1)
+            col_prof = np.mean(work_dark[:, x_lo:x_hi], axis=0)
+            peak_val = float(col_prof[x - x_lo])
+            for xx in range(x_lo, x_hi):
+                if abs(xx - x) <= line_half_width or col_prof[xx - x_lo] >= peak_val * 0.42:
+                    grid_mask_rot[:, max(0, xx - 1):min(w, xx + 2)] = True
+        grid_mask_rot &= work_fov
+
+        if abs(rotation_deg) >= 0.35:
+            grid_mask = ndimage.rotate(
+                grid_mask_rot.astype(np.float32),
+                rotation_deg,
+                reshape=False,
+                order=0,
+                mode="constant",
+                cval=0.0,
+            ) > 0.5
+            grid_mask &= fov_mask
+        else:
+            grid_mask = grid_mask_rot
+
+        # 3) Estimate spacing & px_per_micron
+        spacing_h = GridDetector._estimate_spacing(h_lines, h)
+        spacing_v = GridDetector._estimate_spacing(v_lines, w)
+        spacings = [s for s in (spacing_h, spacing_v) if s is not None]
+        sub_spacing_work = float(np.median(spacings)) if spacings else None
+
+        auto_detected = False
+        confidence = 0.0
+        inv_scale = 1.0 / max(scale_factor, 1e-6)
+
+        if manual_px_per_micron is not None and manual_px_per_micron > 0:
+            px_per_um_orig = manual_px_per_micron
+            large_sq_work = (1000.0 * px_per_um_orig) * scale_factor
+        elif sub_spacing_work is not None and len(h_lines) >= 2 and len(v_lines) >= 2:
+            # Determine whether detected spacing is a 250um sub-square (4 per 1mm) or 1000um large square
+            # In single_square_1mm mode, a 1mm large square spans ~55-95% of the FOV,
+            # so 250um sub-squares span ~14-24% of min(h, w).
+            min_dim = float(min(h, w))
+            ratio = sub_spacing_work / min_dim
+            if grid_mode == GridMode.SINGLE_SQUARE_1MM:
+                if 0.08 <= ratio <= 0.32:
+                    # 250 um sub-squares (4x4 inside a 1mm Neubauer corner square)
+                    large_sq_work = sub_spacing_work * 4.0
+                elif 0.04 <= ratio < 0.08:
+                    # 50 um small squares (central square) or 200 um (5x5)
+                    large_sq_work = sub_spacing_work * 5.0
+                else:
+                    # Large 1000 um outer lines
+                    large_sq_work = sub_spacing_work
+            elif grid_mode == GridMode.FULL_GRID_3MM:
+                if 0.05 <= ratio <= 0.14:
+                    # 250 um sub-squares inside 3x3 mm grid (12 per 3mm)
+                    large_sq_work = sub_spacing_work * 4.0
+                else:
+                    # 1000 um large squares (3 per 3mm)
+                    large_sq_work = sub_spacing_work
+            else:
+                large_sq_work = sub_spacing_work * 4.0 if ratio < 0.3 else sub_spacing_work
+
+            px_per_um_orig = (large_sq_work * inv_scale) / 1000.0
+            auto_detected = True
+            confidence = float(np.clip(0.5 * (h_strength + v_strength), 0.0, 1.0))
+        else:
+            # Sensible fallback based on grid mode & FOV bounds
+            ys, xs = np.where(fov_mask)
+            fov_span = float(min(ys.max() - ys.min() + 1, xs.max() - xs.min() + 1)) if ys.size else float(min(h, w))
+            if grid_mode == GridMode.FULL_GRID_3MM:
+                large_sq_work = (fov_span * 0.90) / 3.0
+            else:
+                large_sq_work = fov_span * 0.82
+            px_per_um_orig = (large_sq_work * inv_scale) / 1000.0
+
+        # Determine grid origin & total grid size in original image coordinates
+        large_sq_orig = 1000.0 * px_per_um_orig
+        grid_span_squares = 3.0 if grid_mode == GridMode.FULL_GRID_3MM else 1.0
+        grid_w_orig = large_sq_orig * grid_span_squares
+        grid_h_orig = large_sq_orig * grid_span_squares
+
+        orig_w = w * inv_scale
+        orig_h = h * inv_scale
+
+        if auto_detected and len(h_lines) >= 2 and len(v_lines) >= 2 and abs(rotation_deg) < 1.0:
+            origin_x = float(v_lines[0]) * inv_scale
+            origin_y = float(h_lines[0]) * inv_scale
+            # Ensure origin makes sense relative to total span
+            span_v = (v_lines[-1] - v_lines[0]) * inv_scale
+            span_h = (h_lines[-1] - h_lines[0]) * inv_scale
+            if abs(span_v - grid_w_orig) > grid_w_orig * 0.35:
+                origin_x = max(0.0, (orig_w - grid_w_orig) * 0.5)
+            if abs(span_h - grid_h_orig) > grid_h_orig * 0.35:
+                origin_y = max(0.0, (orig_h - grid_h_orig) * 0.5)
+        else:
+            origin_x = max(0.0, (orig_w - grid_w_orig) * 0.5)
+            origin_y = max(0.0, (orig_h - grid_h_orig) * 0.5)
+
+        # 4) Gently inpaint thin ruling lines in flat_luma so dark lines don't cause false positives
+        if enable_suppression and np.any(grid_mask):
+            inpainted = GridDetector._inpaint_grid_lines(flat_luma, grid_mask)
+        else:
+            inpainted = flat_luma.copy()
+
+        calibration = GridCalibration(
+            px_per_micron=round(float(px_per_um_orig), 5),
+            grid_mode=grid_mode,
+            origin_x=round(float(origin_x), 2),
+            origin_y=round(float(origin_y), 2),
+            grid_width_px=round(float(grid_w_orig), 2),
+            grid_height_px=round(float(grid_h_orig), 2),
+            rotation_deg=round(float(rotation_deg), 2),
+            auto_detected=auto_detected,
+            confidence=round(float(confidence), 3),
+            h_line_positions=[round(float(y * inv_scale), 1) for y in h_lines],
+            v_line_positions=[round(float(x * inv_scale), 1) for x in v_lines],
+            sub_spacing_px=round(float(sub_spacing_work * inv_scale), 2) if sub_spacing_work else None,
+            large_square_px=round(float(large_sq_orig), 2),
+        )
+
+        return GridAnalysis(
+            calibration=calibration,
+            grid_mask=grid_mask,
+            inpainted_luma=inpainted,
+            rotation_deg=rotation_deg,
+        )
+
+    @staticmethod
+    def _estimate_tilt_angle(dark_dev: np.ndarray, fov_mask: np.ndarray) -> float:
+        """Find rotation angle in [-8, +8] degrees that maximizes row/col projection sharpness."""
+        h, w = dark_dev.shape
+        # Downsample for fast coarse-to-fine angle search
+        step = max(1, max(h, w) // 180)
+        small = dark_dev[::step, ::step]
+        small_fov = fov_mask[::step, ::step]
+        if np.mean(small_fov) < 0.1:
+            return 0.0
+
+        # Emphasize thin linear features by subtracting local isotropic blur
+        hp = np.clip(small - ndimage.gaussian_filter(small, sigma=2.5), 0.0, 1.0)
+        if float(np.percentile(hp[small_fov], 98)) < 0.03:
+            return 0.0
+
+        def score_angle(deg: float) -> float:
+            if deg == 0.0:
+                rot = hp
+            else:
+                rot = ndimage.rotate(hp, -deg, reshape=False, order=1, mode="constant", cval=0.0)
+            r_prof = rot.mean(axis=1)
+            c_prof = rot.mean(axis=0)
+            return float(np.var(r_prof) + np.var(c_prof))
+
+        zero_score = score_angle(0.0)
+        best_deg = 0.0
+        best_score = zero_score
+
+        # Coarse sweep every 1.0 deg
+        for deg in np.linspace(-8.0, 8.0, 17):
+            if abs(deg) < 1e-6:
+                continue
+            sc = score_angle(float(deg))
+            if sc > best_score:
+                best_score = sc
+                best_deg = float(deg)
+
+        # Require meaningful improvement over 0 deg to avoid spurious rotations on gridless slides
+        if best_score < zero_score * 1.12:
+            return 0.0
+
+        # Fine sweep around best_deg every 0.25 deg
+        for deg in np.linspace(best_deg - 1.0, best_deg + 1.0, 9):
+            sc = score_angle(float(deg))
+            if sc > best_score:
+                best_score = sc
+                best_deg = float(deg)
+
+        return best_deg if best_score >= zero_score * 1.12 else 0.0
+
+    @staticmethod
+    def _find_axis_lines(
+        dark_dev: np.ndarray,
+        fov_mask: np.ndarray,
+        axis: int,
+    ) -> Tuple[List[int], float]:
+        """Detect ruling lines along axis=1 (horizontal lines) or axis=0 (vertical lines).
+
+        Uses continuity gating: a true ruling line is dark along a substantial fraction of the
+        valid FOV along that row/column, unlike isolated cells.
+        """
+        h, w = dark_dev.shape
+        # High-pass perpendicular to the line to suppress broad shading
+        if axis == 1:
+            bg = ndimage.gaussian_filter1d(dark_dev, sigma=5.0, axis=0)
+        else:
+            bg = ndimage.gaussian_filter1d(dark_dev, sigma=5.0, axis=1)
+        ridge = np.clip(dark_dev - bg, 0.0, 1.0) * fov_mask.astype(np.float32)
+
+        # Compute fraction of valid pixels on each row/col that exceed a dark-ridge threshold
+        # AND robust trimmed mean (60th percentile along the line — immune to sparse cells!)
+        counts = fov_mask.sum(axis=axis).astype(np.float32)
+        min_span = max(32.0, (w if axis == 1 else h) * 0.28)
+        valid_idx = counts >= min_span
+
+        n = h if axis == 1 else w
+        profile = np.zeros(n, dtype=np.float32)
+        continuity = np.zeros(n, dtype=np.float32)
+
+        # Estimate noise floor inside FOV
+        fov_vals = ridge[fov_mask]
+        if fov_vals.size < 100:
+            return [], 0.0
+        noise_sigma = float(np.median(np.abs(fov_vals - np.median(fov_vals))) * 1.4826) + 0.006
+        pix_thresh = max(0.025, noise_sigma * 2.5)
+
+        if axis == 1:
+            dark_hits = (ridge > pix_thresh).sum(axis=1).astype(np.float32)
+            sums = ridge.sum(axis=1)
+        else:
+            dark_hits = (ridge > pix_thresh).sum(axis=0).astype(np.float32)
+            sums = ridge.sum(axis=0)
+
+        safe_counts = np.maximum(counts, 1.0)
+        continuity = np.where(valid_idx, dark_hits / safe_counts, 0.0)
+        mean_ridge = np.where(valid_idx, sums / safe_counts, 0.0)
+
+        # Combined line score: requires BOTH continuity across >= 25% of the FOV AND strong ridge
+        profile = mean_ridge * np.clip((continuity - 0.20) / 0.25, 0.0, 1.0)
+        profile_s = ndimage.gaussian_filter1d(profile, sigma=1.0)
+
+        # Threshold peaks
+        med = float(np.median(profile_s[valid_idx])) if np.any(valid_idx) else 0.0
+        mad = float(np.median(np.abs(profile_s[valid_idx] - med)) * 1.4826) if np.any(valid_idx) else 0.0
+        peak_thresh = max(0.012, med + max(5.0 * mad, 0.010))
+
+        # Local maxima with minimum separation (merge triple lines into single center or keep distinct)
+        min_sep = max(6, n // 45)
+        max_f = ndimage.maximum_filter1d(profile_s, size=min_sep * 2 + 1)
+        peaks = np.where((profile_s == max_f) & (profile_s >= peak_thresh) & (continuity >= 0.24))[0]
+
+        lines = [int(p) for p in peaks]
+        strength = float(np.clip(np.mean(continuity[peaks]) * 1.5, 0.0, 1.0)) if len(peaks) >= 2 else 0.0
+        return lines, strength
+
+    @staticmethod
+    def _estimate_spacing(lines: List[int], dim: int) -> Optional[float]:
+        """Estimate dominant regular spacing between detected grid lines."""
+        if len(lines) < 2:
+            return None
+        diffs = np.diff(sorted(lines)).astype(np.float64)
+        # Filter out tiny triple-line micro-gaps (< 3% of dim) and huge gaps (> 95% of dim)
+        valid = diffs[(diffs >= dim * 0.035) & (diffs <= dim * 0.92)]
+        if valid.size == 0:
+            return None
+        # Cluster around the most consistent spacing (mode via pairwise proximity)
+        if valid.size <= 2:
+            return float(np.median(valid))
+        best_val = float(np.median(valid))
+        best_count = 0
+        for d in valid:
+            inliers = valid[np.abs(valid - d) <= max(4.0, d * 0.10)]
+            if inliers.size > best_count:
+                best_count = inliers.size
+                best_val = float(np.median(inliers))
+        return best_val
+
+    @staticmethod
+    def _inpaint_grid_lines(flat_luma: np.ndarray, grid_mask: np.ndarray) -> np.ndarray:
+        """Replace thin dark ruling-line pixels with local non-grid background estimate."""
+        # Only inpaint pixels that are actually darker than background (ruling lines),
+        # preserving bright refractile live cells that overlap a grid line!
+        target = grid_mask & (flat_luma < 0.96)
+        if not np.any(target):
+            return flat_luma.copy()
+
+        valid = (~grid_mask).astype(np.float32)
+        num = ndimage.gaussian_filter(flat_luma * valid, sigma=3.5)
+        den = np.maximum(ndimage.gaussian_filter(valid, sigma=3.5), 1e-4)
+        bg_fill = num / den
+
+        out = flat_luma.copy()
+        # Gently lift dark ruling-line pixels toward local background
+        out[target] = np.maximum(flat_luma[target], bg_fill[target])
+        return out

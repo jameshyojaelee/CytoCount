@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="CytoCount" />
+  <meta name="theme-color" content="#ffffff" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <title>CytoCount</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-title">CytoCount</span>
+        </div>
+        <div class="divider-v"></div>
+        <input id="sampleNameInput" class="sample-title-input" type="text" value="Sample 1" placeholder="Untitled" aria-label="Sample name" />
+      </div>
+
+      <div class="topbar-center">
+        <label class="btn btn-primary" for="fileInput">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span>Open</span>
+        </label>
+        <input id="fileInput" type="file" accept="image/*" hidden />
+        <input id="nativeCameraInput" type="file" accept="image/*" capture="environment" hidden />
+
+        <button id="cameraBtn" class="btn btn-secondary" title="Take photo">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>Camera</span>
+        </button>
+
+        <div class="dropdown" id="demoDropdown">
+          <button id="demoMenuBtn" class="btn btn-secondary">
+            <span>Samples</span>
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div class="dropdown-menu" id="demoList"></div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="segmented" role="radiogroup" aria-label="Appearance">
+          <button class="seg-btn active" data-theme-set="light">Light</button>
+          <button class="seg-btn" data-theme-set="dark">Dark</button>
+        </div>
+
+        <button id="historyBtn" class="btn btn-secondary">
+          <span>History</span>
+          <span class="badge-count" id="historyCount">0</span>
+        </button>
+
+        <div class="dropdown" id="exportDropdown">
+          <button id="exportMenuBtn" class="btn btn-secondary" disabled>
+            <span>Export</span>
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div class="dropdown-menu dropdown-menu-right">
+            <button class="dropdown-item" data-export="pdf">PDF Report</button>
+            <button class="dropdown-item" data-export="summary">Summary CSV</button>
+            <button class="dropdown-item" data-export="detections">Cell List CSV</button>
+            <button class="dropdown-item" data-export="png">Annotated PNG</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="workbench">
+      <section class="stage-pane" id="dropZone">
+        <div class="empty-stage" id="emptyStage">
+          <div class="empty-card">
+            <svg class="empty-icon" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+              <rect x="3" y="3" width="18" height="18" rx="2.5"/>
+              <path d="M9 3v18M15 3v18M3 9h18M3 15h18" stroke-opacity="0.45"/>
+            </svg>
+            <h1>Open a slide photo</h1>
+            <p>Drop an image here, use your camera, or load a sample slide. Runs locally in your browser.</p>
+            <div class="empty-actions">
+              <label class="btn btn-primary btn-lg" for="fileInput">Open Image</label>
+              <button class="btn btn-secondary btn-lg" id="loadDefaultDemoBtn">Sample (10×)</button>
+              <button class="btn btn-ghost btn-lg" id="loadClumpDemoBtn">Clumped Sample</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="canvas-viewport hidden" id="canvasViewport">
+          <canvas id="mainCanvas"></canvas>
+
+          <div class="stage-hud-tl">
+            <div class="hud-pill mono" id="scaleChip">— px/µm</div>
+            <div class="hud-pill mono" id="timingChip">— ms</div>
+            <div class="hud-pill mono hidden" id="demoGtChip">Ref —</div>
+          </div>
+
+          <div class="stage-hud-tr">
+            <div class="zoom-group">
+              <button class="icon-btn" id="zoomOutBtn" title="Zoom out">−</button>
+              <span class="zoom-label mono" id="zoomLabel">100%</span>
+              <button class="icon-btn" id="zoomInBtn" title="Zoom in">+</button>
+              <button class="icon-btn fit-btn" id="zoomFitBtn" title="Fit">Fit</button>
+            </div>
+
+            <div class="dropdown" id="layerDropdown">
+              <button class="btn btn-floating" id="layerMenuBtn">
+                <span>View</span>
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div class="dropdown-menu dropdown-menu-right layer-menu" id="layerMenu">
+                <div class="menu-section-title">Overlay</div>
+                <label class="toggle-row"><input type="checkbox" id="layerDetections" checked /><span>Cells</span></label>
+                <label class="toggle-row"><input type="checkbox" id="layerGrid" checked /><span>Grid lines</span></label>
+                <label class="toggle-row"><input type="checkbox" id="layerClumps" /><span>Split clumps</span></label>
+                <label class="toggle-row"><input type="checkbox" id="layerExcluded" checked /><span>Outside-grid cells</span></label>
+                <div class="menu-section-title">Channel</div>
+                <div class="radio-stack">
+                  <label class="toggle-row"><input type="radio" name="underlay" value="original" checked /><span>Original</span></label>
+                  <label class="toggle-row"><input type="radio" name="underlay" value="flat_luma" /><span>Flat-fielded</span></label>
+                  <label class="toggle-row"><input type="radio" name="underlay" value="blue_map" /><span>Trypan blue</span></label>
+                  <label class="toggle-row"><input type="radio" name="underlay" value="grid_mask" /><span>Grid mask</span></label>
+                  <label class="toggle-row"><input type="radio" name="underlay" value="illumination" /><span>Background</span></label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="cell-tooltip hidden" id="cellTooltip"></div>
+          <div class="cursor-pill mono" id="cursorPill">0, 0 px</div>
+
+          <div class="tool-dock" role="toolbar" aria-label="Tools">
+            <button class="tool-btn active" data-tool="toggle" title="Click cell to switch live/dead (1)">Toggle</button>
+            <button class="tool-btn" data-tool="add_live" title="Add live cell (2)">
+              <span class="tool-dot live"></span>Add Live
+            </button>
+            <button class="tool-btn" data-tool="add_dead" title="Add dead cell (3)">
+              <span class="tool-dot dead"></span>Add Dead
+            </button>
+            <button class="tool-btn" data-tool="lasso" title="Click or draw loop to remove (4)">Erase</button>
+            <button class="tool-btn" data-tool="calibrate" title="Adjust counting box (5)">Grid</button>
+            <div class="dock-sep"></div>
+            <button class="tool-btn icon-only" id="undoBtn" disabled title="Undo (Cmd+Z)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+            </button>
+            <button class="tool-btn icon-only" id="redoBtn" disabled title="Redo (Cmd+Shift+Z)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>
+            </button>
+          </div>
+
+          <div class="analyzing-overlay hidden" id="analyzingOverlay">
+            <div class="spinner"></div>
+            <span>Counting…</span>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector-pane">
+        <div class="inspector-tabs" role="tablist">
+          <button class="tab-btn active" data-tab="results">Count</button>
+          <button class="tab-btn" data-tab="params">Settings</button>
+          <button class="tab-btn" data-tab="seeding">Seeding</button>
+        </div>
+
+        <div class="tab-panel active" id="tab-results">
+          <div class="summary-block">
+            <div class="summary-top">
+              <div>
+                <div class="field-caption">Concentration</div>
+                <div class="conc-line">
+                  <span class="conc-value mono" id="concValue">—</span>
+                  <span class="conc-unit">cells/mL</span>
+                </div>
+                <div class="ci-row mono" id="concCI">95% CI —</div>
+              </div>
+              <div class="viab-block">
+                <div class="field-caption">Viability</div>
+                <div class="viab-value mono" id="viabValue">—%</div>
+              </div>
+            </div>
+
+            <div class="viab-bar-track" aria-hidden="true">
+              <div class="viab-bar-fill" id="viabBarFill" style="width: 0%;"></div>
+            </div>
+
+            <div class="counts-strip">
+              <div class="stat-item">
+                <span class="stat-label"><span class="dot live"></span>Live</span>
+                <span class="stat-num mono" id="liveCount">0</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label"><span class="dot dead"></span>Dead</span>
+                <span class="stat-num mono" id="deadCount">0</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label">Per sq</span>
+                <span class="stat-num mono" id="meanPerSq">0.0</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label">CV</span>
+                <span class="stat-num mono" id="poissonCV">—</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <span class="section-title">Dilution</span>
+              <span class="muted" id="chamberLabel">Neubauer (0.1 mm)</span>
+            </div>
+            <div class="chip-row">
+              <button class="chip-btn" data-dilution="1">1×</button>
+              <button class="chip-btn active" data-dilution="2">2×</button>
+              <button class="chip-btn" data-dilution="5">5×</button>
+              <button class="chip-btn" data-dilution="10">10×</button>
+              <input id="dilutionInput" type="number" min="0.1" max="1000" step="0.5" value="2" class="chip-num-input mono" aria-label="Custom dilution" />
+            </div>
+          </div>
+
+          <div class="section-block" id="squareCard">
+            <div class="section-head">
+              <span class="section-title">Grid</span>
+              <span class="muted" id="gridModeBadge">1×1 mm</span>
+            </div>
+            <div class="square-matrix" id="squareMatrix"></div>
+            <p class="hint-text">Top and left borders included; bottom and right excluded.</p>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <span class="section-title">Image check</span>
+              <span class="status-text" id="qcBadge">Ready</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span>Focus</span><span class="mono" id="qcFocus">—</span></div>
+              <div class="kv-row"><span>Glare</span><span class="mono" id="qcGlare">—</span></div>
+              <div class="kv-row"><span>Lighting</span><span class="mono" id="qcUniform">—</span></div>
+              <div class="kv-row"><span>Calibration</span><span class="mono" id="qcCal">—</span></div>
+            </div>
+            <div class="warnings-list" id="warningsList"></div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-title">Save record</div>
+            <div class="form-grid-2">
+              <input id="projectInput" class="text-input" type="text" placeholder="Project" />
+              <input id="operatorInput" class="text-input" type="text" placeholder="Initials" />
+            </div>
+            <textarea id="notesInput" class="text-input" rows="2" placeholder="Notes"></textarea>
+            <button id="saveSampleBtn" class="btn btn-primary btn-full" disabled>Save</button>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="tab-params">
+          <div class="section-block">
+            <div class="section-title">Presets</div>
+            <div class="preset-grid">
+              <button class="preset-btn active" data-preset="standard_10x">
+                <strong>10× (1 mm)</strong>
+                <span>6–34 µm</span>
+              </button>
+              <button class="preset-btn" data-preset="full_3x3">
+                <strong>4× (3×3 mm)</strong>
+                <span>8–36 µm</span>
+              </button>
+              <button class="preset-btn" data-preset="small_cells">
+                <strong>Small cells</strong>
+                <span>4–18 µm</span>
+              </button>
+              <button class="preset-btn" data-preset="large_cells">
+                <strong>Large cells</strong>
+                <span>12–48 µm</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-title">Chamber</div>
+            <label class="field-label">Type</label>
+            <select id="chamberSelect" class="select-input">
+              <option value="neubauer_improved">Neubauer Improved (0.1 mm)</option>
+              <option value="burker">Bürker (0.1 mm)</option>
+              <option value="fuchs_rosenthal">Fuchs-Rosenthal (0.2 mm)</option>
+            </select>
+
+            <label class="field-label">Field of view</label>
+            <select id="gridModeSelect" class="select-input">
+              <option value="single_square_1mm">Single 1×1 mm square</option>
+              <option value="full_grid_3mm">Full 3×3 mm grid</option>
+              <option value="free_fov">Free FOV</option>
+            </select>
+          </div>
+
+          <div class="section-block">
+            <div class="section-title">Detection</div>
+
+            <div class="slider-field">
+              <div class="slider-head"><span>Sensitivity</span><span class="mono" id="sensVal">0.55</span></div>
+              <input id="sensSlider" type="range" min="0.15" max="0.90" step="0.05" value="0.55" />
+            </div>
+
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label">Min Ø (µm)</label>
+                <input id="minDiamInput" class="text-input mono" type="number" min="2" max="50" step="1" value="6" />
+              </div>
+              <div>
+                <label class="field-label">Max Ø (µm)</label>
+                <input id="maxDiamInput" class="text-input mono" type="number" min="8" max="120" step="1" value="34" />
+              </div>
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-head"><span>Trypan blue cutoff (b*)</span><span class="mono" id="blueLabVal">-4.5</span></div>
+              <input id="blueLabSlider" type="range" min="-18" max="-1" step="0.5" value="-4.5" />
+            </div>
+
+            <label class="toggle-row"><input id="splitClumpsToggle" type="checkbox" checked /><span>Split touching cells</span></label>
+            <label class="toggle-row"><input id="gridSuppressToggle" type="checkbox" checked /><span>Suppress grid lines</span></label>
+
+            <button id="reanalyzeBtn" class="btn btn-primary btn-full" disabled>Recount</button>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="tab-seeding">
+          <div class="section-block">
+            <div class="section-title">Plate</div>
+            <div class="chip-row">
+              <button class="chip-btn" data-plate="6,2.0,200000">6-well</button>
+              <button class="chip-btn" data-plate="12,1.0,100000">12-well</button>
+              <button class="chip-btn" data-plate="24,0.5,50000">24-well</button>
+              <button class="chip-btn" data-plate="96,0.1,10000">96-well</button>
+            </div>
+
+            <label class="field-label">Cells per well</label>
+            <input id="seedTargetInput" class="text-input mono" type="number" value="200000" min="100" step="10000" />
+
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label">Wells</label>
+                <input id="seedWellsInput" class="text-input mono" type="number" value="6" min="1" max="384" />
+              </div>
+              <div>
+                <label class="field-label">Volume / well (mL)</label>
+                <input id="seedVolInput" class="text-input mono" type="number" value="2.0" min="0.02" step="0.1" />
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label">Extra (%)</label>
+                <input id="seedOverageInput" class="text-input mono" type="number" value="10" min="0" max="50" step="5" />
+              </div>
+              <div style="display:flex;align-items:flex-end;padding-bottom:6px;">
+                <label class="toggle-row"><input id="seedLiveOnly" type="checkbox" checked /><span>Live cells only</span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block" id="seedingRecipe">
+            <div class="section-title">Mix</div>
+            <div class="recipe-grid">
+              <div class="recipe-tile primary">
+                <span>Cell suspension</span>
+                <strong class="mono" id="recipeCellVol">— mL</strong>
+              </div>
+              <div class="recipe-tile">
+                <span>Media</span>
+                <strong class="mono" id="recipeMediaVol">— mL</strong>
+              </div>
+            </div>
+            <div class="kv-list" style="margin-top:10px;">
+              <div class="kv-row"><span>Total cells</span><span class="mono" id="recipeTotalCells">—</span></div>
+              <div class="kv-row"><span>Total volume</span><span class="mono" id="recipeTotalVol">— mL</span></div>
+            </div>
+            <p class="hint-text" id="recipeGuidance" style="margin-top:8px;">Open a slide to calculate volumes.</p>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div class="drawer-backdrop hidden" id="historyBackdrop"></div>
+  <aside class="drawer hidden" id="historyDrawer" aria-label="History">
+    <div class="drawer-header">
+      <h2>History</h2>
+      <button class="icon-btn" id="closeHistoryBtn" aria-label="Close">✕</button>
+    </div>
+    <div class="drawer-search">
+      <input id="historySearchInput" class="text-input" type="search" placeholder="Search" />
+    </div>
+    <div class="drawer-list" id="historyList"></div>
+  </aside>
+
+  <div class="modal-backdrop hidden" id="cameraModal">
+    <div class="modal-card">
+      <div class="drawer-header">
+        <h2>Camera</h2>
+        <button class="icon-btn" id="closeCameraBtn" aria-label="Close">✕</button>
+      </div>
+      <div class="camera-stage">
+        <video id="cameraVideo" autoplay playsinline></video>
+        <div class="camera-reticle"></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="cancelCameraBtn">Cancel</button>
+        <button class="btn btn-primary" id="snapCameraBtn">Capture</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
