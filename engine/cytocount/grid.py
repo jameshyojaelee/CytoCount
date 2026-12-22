@@ -8,7 +8,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 from scipy import ndimage
 
-from .models import GridCalibration, GridMode
+from .models import ChamberType, GridCalibration, GridMode
 
 
 @dataclass
@@ -31,6 +31,7 @@ class GridDetector:
         enable_suppression: bool = True,
         auto_deskew: bool = True,
         scale_factor: float = 1.0,
+        chamber_type: ChamberType = ChamberType.NEUBAUER_IMPROVED,
     ) -> GridAnalysis:
         h, w = flat_luma.shape
 
@@ -111,7 +112,18 @@ class GridDetector:
             # so 250um sub-squares span ~14-24% of min(h, w).
             min_dim = float(min(h, w))
             ratio = sub_spacing_work / min_dim
-            if grid_mode == GridMode.SINGLE_SQUARE_1MM:
+            ruling_um = chamber_type.spec.ruling_um
+            if grid_mode == GridMode.CENTER_5X5_SUBSQUARES:
+                # 0.2 mm squares (x5 = 1000 um); 0.05 mm rulings inside them; or only the 1 mm border
+                large_sq_work = GridDetector._large_square_px(sub_spacing_work, (200.0, 50.0), min_dim * 0.75)
+            elif ruling_um != (250.0,):
+                # Rulings that are not 1/4 mm: Makler, KOVA, Malassez. The geometric mean over both axes
+                # does not depend on which way round a Malassez grid was photographed.
+                target = min_dim * (0.28 if grid_mode == GridMode.FULL_GRID_3MM else 0.75)
+                spacing = float(np.exp(np.mean(np.log(spacings))))
+                pitch_um = float(np.exp(np.mean(np.log(ruling_um))))
+                large_sq_work = GridDetector._large_square_px(spacing, (pitch_um,), target)
+            elif grid_mode == GridMode.SINGLE_SQUARE_1MM:
                 if 0.08 <= ratio <= 0.32:
                     # 250 um sub-squares (4x4 inside a 1mm Neubauer corner square)
                     large_sq_work = sub_spacing_work * 4.0
@@ -130,6 +142,12 @@ class GridDetector:
                     large_sq_work = sub_spacing_work
             else:
                 large_sq_work = sub_spacing_work * 4.0 if ratio < 0.3 else sub_spacing_work
+
+            if grid_mode == GridMode.CENTER_5X5_SUBSQUARES:
+                combs = [GridDetector._fit_comb(v_lines, large_sq_work / 5.0, w), GridDetector._fit_comb(h_lines, large_sq_work / 5.0, h)]
+                pitches = [c[1] for c in combs if c is not None]
+                if pitches:
+                    large_sq_work = 5.0 * float(np.mean(pitches))
 
             px_per_um_orig = (large_sq_work * inv_scale) / 1000.0
             auto_detected = True
@@ -153,7 +171,11 @@ class GridDetector:
         orig_w = w * inv_scale
         orig_h = h * inv_scale
 
-        if auto_detected and len(h_lines) >= 2 and len(v_lines) >= 2 and abs(rotation_deg) < 1.0:
+        if auto_detected and grid_mode == GridMode.CENTER_5X5_SUBSQUARES and abs(rotation_deg) < 1.0:
+            # Trusting the outermost line would shift every cell by a whole square if one line were missed
+            origin_x = combs[0][0] * inv_scale if combs[0] else max(0.0, (orig_w - grid_w_orig) * 0.5)
+            origin_y = combs[1][0] * inv_scale if combs[1] else max(0.0, (orig_h - grid_h_orig) * 0.5)
+        elif auto_detected and len(h_lines) >= 2 and len(v_lines) >= 2 and abs(rotation_deg) < 1.0:
             origin_x = float(v_lines[0]) * inv_scale
             origin_y = float(h_lines[0]) * inv_scale
             # Ensure origin makes sense relative to total span
@@ -333,6 +355,35 @@ class GridDetector:
                 best_count = inliers.size
                 best_val = float(np.median(inliers))
         return best_val
+
+    @staticmethod
+    def _large_square_px(spacing: float, rulings_um: Tuple[float, ...], expected_px: float) -> float:
+        """1 mm in pixels, reading ``spacing`` as whichever ruling (or the 1 mm border) best fits the view."""
+        options = [spacing * 1000.0 / um for um in (*rulings_um, 1000.0)]
+        return min(options, key=lambda px: abs(np.log(px / expected_px)))
+
+    @staticmethod
+    def _fit_comb(lines: List[int], pitch: float, dim: int) -> Optional[Tuple[float, float]]:
+        """Fit six equally spaced lines (five squares) and return (first line, refined pitch).
+
+        The comb matching the most detected lines wins; ties go to the most centered one, so extra
+        outside lines or a missed border line do not shift the grid.
+        """
+        found = np.asarray(lines, dtype=np.float64)
+        k = np.arange(6)
+        best = None
+        for line in found:
+            for tooth in k:
+                comb = line + (k - tooth) * pitch
+                dist = np.abs(comb[:, None] - found[None, :])
+                hit = dist.min(axis=1) <= 0.08 * pitch
+                key = (int(hit.sum()), -abs(float(comb.mean()) - dim * 0.5))
+                if best is None or key > best[0]:
+                    best = (key, k[hit], found[dist.argmin(axis=1)[hit]])
+        if best is None or best[0][0] < 2:
+            return None
+        slope, start = np.polyfit(best[1], best[2], 1)
+        return float(start), float(slope)
 
     @staticmethod
     def _inpaint_grid_lines(flat_luma: np.ndarray, grid_mask: np.ndarray) -> np.ndarray:

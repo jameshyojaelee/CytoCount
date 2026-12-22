@@ -755,7 +755,7 @@ def analyze_fluorescence_only(
     elif scale <= 0:
         raise ValueError("px_per_micron must be positive")
     elif cells_per_ml_per_count is None:
-        volume_ml = (w / scale / 1000.0) * (h / scale / 1000.0) * p.chamber_type.depth_mm / 1000.0
+        volume_ml = (w / scale / 1000.0) * (h / scale / 1000.0) * p.effective_depth_mm / 1000.0
         cells_per_ml_per_count = p.dilution_factor / volume_ml
     px_per_um = scale if scale is not None else 1.0
 

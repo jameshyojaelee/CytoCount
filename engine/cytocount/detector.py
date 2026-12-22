@@ -29,6 +29,16 @@ from .preprocessing import (
 )
 
 
+# Live-cell size and ghost rules. The two TRUE_* / OUTER_* ratios were measured on synthetic ground truth
+# and real Countess 3 captures; the rest were tuned on the Countess development dates.
+TRUE_TO_OUTER_RADIUS = 0.84      # cell radius / radius where the dark rim has half recovered
+OUTER_TO_RING_MAX = 1.5          # typical value 1.3; larger means the profile ran into a neighbor
+GHOST_CENTER_DIST = 0.7          # outer radii: a weaker hit this close is a second hit on the same cell
+GHOST_FAINT_DIST = 2.0           # outer radii: a hit this close ...
+GHOST_FAINT_RATIO = 0.3          # ... with less than this fraction of the contrast is a halo artifact
+DARK_GHOST_DIST = 1.5            # outer radii: unstained dark hits this close are pieces of the rim
+
+
 class CellDetector:
     """Classical, deterministic, physics-grounded hemocytometer cell detector."""
 
@@ -74,6 +84,7 @@ class CellDetector:
             enable_suppression=p.enable_grid_suppression,
             auto_deskew=p.auto_deskew,
             scale_factor=prep.scale_factor,
+            chamber_type=p.chamber_type,
         )
         timings["grid_detection"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -94,6 +105,7 @@ class CellDetector:
             calibration=grid.calibration,
             params=p,
             image_size=prep.original_size,
+            viability_available=not CellDetector._is_grayscale(prep),
         )
         quality = CellDetector._build_quality(prep, p, summary.warnings)
         timings["counting"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -239,7 +251,7 @@ class CellDetector:
 
         for cand in raw_candidates:
             cx, cy, r_w = cand["x"], cand["y"], cand["r"]
-            if r_w < min_r * 0.68 or r_w > max_r * 1.25:
+            if r_w < min_r * 0.60 or r_w > max_r * 1.25:
                 continue
             cell = CellDetector._validate_candidate(
                 cand=cand,
@@ -396,7 +408,9 @@ class CellDetector:
             if cell is not None:
                 validated_dark.append(cell)
 
-        validated = validated_live + validated_dark
+        # Remove ghosts between and beside live cells, using each cell's measured outer radius
+        validated_live = CellDetector._refine_live_cells(validated_live, luma, bg_med, prep.scale_factor, px_per_um_work, params)
+        validated = validated_live + CellDetector._drop_rim_fragments(validated_dark, validated_live)
 
         # Circle-overlap Non-Maximum Suppression (deduplicate bright/dark double-hits)
         kept = CellDetector._nms_circles(validated, iou_threshold=params.nms_iou_threshold)
@@ -595,6 +609,94 @@ class CellDetector:
             core_contrast=round(core_contrast, 3),
             was_clump_split=bool(cand["split"] > 0.5),
         )
+
+    @staticmethod
+    def _is_grayscale(prep: PreprocessedImage) -> bool:
+        """True if no pixel in the field of view has any color, so Trypan Blue cannot be seen."""
+        spread = prep.rgb.max(axis=2) - prep.rgb.min(axis=2)
+        return float(spread[prep.fov_mask].max(initial=0.0)) < 0.015
+
+    @staticmethod
+    def _outer_radii(
+        cells: List[DetectedCell], luma: np.ndarray, bg: float, scale: float, px_per_um: float, params: DetectionParams
+    ) -> np.ndarray:
+        """Outer radius (working px) of bright-core cells: where the first deep dark ring half recovers.
+
+        Uses the median over 16 directions, so a neighbor on one side does not distort the profile.
+        """
+        step = 0.4 * px_per_um
+        radii = np.arange(0.0, 0.75 * params.max_cell_diameter_um * px_per_um + step, step)
+        theta = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+        cx = np.array([c.x for c in cells])[:, None, None] * scale
+        cy = np.array([c.y for c in cells])[:, None, None] * scale
+        rows = cy + radii[None, :, None] * np.sin(theta)
+        cols = cx + radii[None, :, None] * np.cos(theta)
+        profile = np.median(ndimage.map_coordinates(luma, [rows, cols], order=1, mode="nearest"), axis=2) - bg
+
+        lo = max(1, int(np.searchsorted(radii, 0.25 * params.min_cell_diameter_um * px_per_um)))
+        hi = max(lo + 2, int(np.searchsorted(radii, 0.55 * params.max_cell_diameter_um * px_per_um)))
+        window = profile[:, lo:hi]
+        is_ring = (
+            (window <= 0.6 * window.min(axis=1, keepdims=True))
+            & (window <= profile[:, lo - 1:hi - 1])
+            & (window <= profile[:, lo + 1:hi + 1])
+        )
+        ring = lo + np.where(is_ring.any(axis=1), is_ring.argmax(axis=1), window.argmin(axis=1))
+        depth = profile[np.arange(len(cells)), ring]
+        recovered = (np.arange(len(radii))[None, :] >= ring[:, None]) & (profile >= 0.5 * depth[:, None])
+        outer = np.where(recovered.any(axis=1), recovered.argmax(axis=1), len(radii) - 1)
+        return np.minimum(radii[outer], OUTER_TO_RING_MAX * radii[ring])
+
+    @staticmethod
+    def _refine_live_cells(
+        cells: List[DetectedCell], luma: np.ndarray, bg: float, scale: float, px_per_um: float, params: DetectionParams
+    ) -> List[DetectedCell]:
+        """Measure true cell size, then drop undersized hits and ghosts next to a stronger live cell.
+
+        ``radius_px`` stays the bright-core radius, because NMS and fluorescence measurement rely on it.
+        """
+        if not cells:
+            return cells
+        outer = CellDetector._outer_radii(cells, luma, bg, scale, px_per_um, params)
+        for cell, r_out in zip(cells, outer):
+            cell.outer_radius_px = round(float(r_out / scale), 2)
+            cell.diameter_um = round(float(2.0 * TRUE_TO_OUTER_RADIUS * r_out / px_per_um), 2)
+
+        # Strongest first; stained cells are never touched
+        cells = sorted(
+            (c for c in cells if c.diameter_um >= params.min_cell_diameter_um),
+            key=lambda c: c.core_contrast,
+            reverse=True,
+        )
+        if len(cells) < 2:
+            return cells
+        coords = np.array([(c.x, c.y) for c in cells])
+        tree = cKDTree(coords)
+        ghost = np.zeros(len(cells), dtype=bool)
+        for i, strong in enumerate(cells):
+            if ghost[i]:
+                continue
+            for j in tree.query_ball_point(coords[i], GHOST_FAINT_DIST * strong.outer_radius_px):
+                if j <= i or ghost[j]:
+                    continue
+                dist = float(np.hypot(*(coords[j] - coords[i])))
+                ghost[j] = (
+                    dist < GHOST_CENTER_DIST * strong.outer_radius_px
+                    or cells[j].core_contrast < GHOST_FAINT_RATIO * strong.core_contrast
+                )
+        return [c for c, is_ghost in zip(cells, ghost) if not is_ghost]
+
+    @staticmethod
+    def _drop_rim_fragments(dark: List[DetectedCell], live: List[DetectedCell]) -> List[DetectedCell]:
+        """Remove unstained dark hits that lie on or between the dark rims of live cells."""
+        if not dark or not live:
+            return dark
+        coords = np.array([(c.x, c.y) for c in live])
+        reach = DARK_GHOST_DIST * np.array([c.outer_radius_px for c in live])
+        return [
+            c for c in dark
+            if not c.is_live or bool(np.all(np.hypot(coords[:, 0] - c.x, coords[:, 1] - c.y) >= reach))
+        ]
 
     @staticmethod
     def _region_shape(mask: np.ndarray) -> Tuple[float, float]:

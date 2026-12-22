@@ -307,7 +307,7 @@ public enum CellDetector {
         let minArea = max(5, Int(Double.pi * (minR * 0.55) * (minR * 0.55)))
         var out: [RawCandidate] = []
 
-        for ccID in 1 ... max(0, ccCount) {
+        for ccID in 1 ..< ccCount + 1 {
             let pts = ccPoints[ccID]
             if pts.count < minArea { continue }
 

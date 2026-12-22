@@ -1,5 +1,5 @@
 /**
- * CytoCount — 100% Client-Side Static PWA Controller
+ * CytoCount client-side PWA controller
  * Runs CV in a Web Worker, stores History in IndexedDB, exports CSV/PNG/PDF offline.
  */
 
@@ -22,17 +22,39 @@ import {
   runFluorescenceTask,
 } from "./engine/fluorescence.js";
 import { isTIFF } from "./engine/tiff-decoder.js";
-import { saveSampleRecord, listSampleRecords, deleteSampleRecord } from "./db.js";
 import {
+  countSampleRecords,
+  deleteSampleRecord,
+  filterSampleRecords,
+  getSampleRecord,
+  listSampleRecords,
+  newId,
+  saveSampleRecord,
+} from "./db.js";
+import {
+  CHAMBERS,
+  buildBulkHistoryCSV,
   buildSummaryCSV,
   buildDetectionsCSV,
   buildPDFBlob,
+  chamberDepth,
   drawFluorescenceRings,
+  drawSelectedSquares,
+  poolBlocker,
+  pooledName,
+  poolReplicateRecords,
   renderAnnotatedCanvas,
+  replicateNotes,
   triggerDownload,
+  viabilityOf,
 } from "./export.js";
 
 const WORK_SIDE = 1600; // longest image side used for analysis and display
+
+const COUNTESS_PX_PER_UM = 1.148; // at full image size
+
+// Which squares are counted, kept per grid because the numbering differs.
+const SQUARE_DEFAULTS = { full_grid_3mm: [0, 2, 6, 8], center_5x5_1mm: [0, 4, 12, 20, 24] };
 
 const newFluorescence = () => ({
   bf: null,             // { canvas, name, stem, width, height, origWidth, origHeight }
@@ -54,7 +76,11 @@ const state = {
   thumbnailB64: null,
   imageB64: null,
   debugCanvases: {},
-  lastSource: null,       // { kind: 'file', file } | { kind: 'demo', name }
+  photoId: null,          // identifies the open photo in the replicate pool
+  saved: null,            // { id, created_at } once auto-saved, so later edits replace that record
+  dirty: false,           // edited since it was auto-saved
+  countess: null,         // settings to restore after leaving the Countess 3 preset
+  squares: { ...SQUARE_DEFAULTS },
 
   zoom: 1,
   panX: 0,
@@ -156,6 +182,8 @@ function init() {
   bindEvents();
   bindFluorescenceEvents();
   renderChannelList();
+  renderBatch();
+  renderPool();
   refreshHistoryCount();
   resizeCanvas();
   window.addEventListener("resize", resizeCanvas);
@@ -173,7 +201,7 @@ function applyTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme);
   localStorage.setItem("cytocount-theme", theme);
   const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.setAttribute("content", theme === "dark" ? "#1c1c1e" : "#ffffff");
+  if (metaTheme) metaTheme.setAttribute("content", theme === "dark" ? "#141416" : "#ffffff");
   $$("[data-theme-set]").forEach((btn) => btn.classList.toggle("active", btn.dataset.themeSet === theme));
   redrawHistograms();
   draw();
@@ -187,13 +215,15 @@ function toast(msg) {
   setTimeout(() => el.remove(), 2600);
 }
 
+const GRID_LABELS = { single_square_1mm: "1×1 mm", full_grid_3mm: "3×3 mm", center_5x5_1mm: "5×5 center", free_fov: "Free FOV" };
+
 function populateDemoMenu() {
   const menu = $("#demoList");
   menu.innerHTML = "";
   DEMO_PRESETS.forEach((d) => {
     const btn = document.createElement("button");
     btn.className = "dropdown-item";
-    btn.innerHTML = `<span>${d.title}</span><small>${d.grid_mode === "full_grid_3mm" ? "3×3 mm" : "1×1 mm"}</small>`;
+    btn.innerHTML = `<span>${d.title}</span><small>${GRID_LABELS[d.grid_mode] || ""}</small>`;
     btn.addEventListener("click", () => {
       $$(".dropdown").forEach((x) => x.classList.remove("open"));
       loadDemo(d.name);
@@ -238,13 +268,16 @@ function bindEvents() {
     if (!e.target.closest(".dropdown")) $$(".dropdown").forEach((d) => d.classList.remove("open"));
   });
 
-  const handlePickedFile = (e) => {
+  const onPicked = (open) => (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = "";
-    if (files.length) openFiles(files);
+    if (files.length) open(files);
   };
-  $("#fileInput").addEventListener("change", handlePickedFile);
-  $("#nativeCameraInput").addEventListener("change", handlePickedFile);
+  $("#fileInput").addEventListener("change", onPicked(openFiles));
+  // Phones name every photo "image.jpg", so these get a time stamp instead.
+  $("#nativeCameraInput").addEventListener("change", onPicked((files) =>
+    runPhotos(files.map((f) => async () => ({ ...(await readPhoto(f)), name: captureName() })), { from: "phone" })
+  ));
 
   const dropZone = $("#dropZone");
   ["dragenter", "dragover"].forEach((ev) => dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.add("drag-over"); }));
@@ -283,10 +316,29 @@ function bindEvents() {
     state.params.blue_lab_b_threshold = parseFloat(e.target.value);
     $("#blueLabVal").textContent = state.params.blue_lab_b_threshold.toFixed(1);
   });
-  $("#chamberSelect").addEventListener("change", (e) => { state.params.chamber_type = e.target.value; recomputeCounts(); });
+  $("#chamberSelect").addEventListener("change", (e) => {
+    state.params.chamber_type = e.target.value;
+    if (state.countess) {
+      state.countess = null; // chosen by hand, so there is nothing to put back
+      $("[data-preset='countess_3']").classList.remove("active");
+    }
+    recomputeCounts();
+  });
+  $("#depthInput").addEventListener("change", (e) => {
+    const v = parseFloat(e.target.value);
+    state.params.custom_depth_mm = v > 0 ? v : null;
+    if (!(v > 0)) e.target.value = "";
+    recomputeCounts();
+  });
   $("#gridModeSelect").addEventListener("change", (e) => {
     state.params.grid_mode = e.target.value;
-    if (e.target.value !== "free_fov") state.frameScale = null;
+    if (e.target.value === "free_fov") return;
+    state.frameScale = null;
+    if (state.countess) {
+      leaveCountess();
+      syncParamsUI();
+      recomputeCounts();
+    }
   });
   $("#minDiamInput").addEventListener("change", (e) => (state.params.min_cell_diameter_um = parseFloat(e.target.value) || 6));
   $("#maxDiamInput").addEventListener("change", (e) => (state.params.max_cell_diameter_um = parseFloat(e.target.value) || 34));
@@ -315,7 +367,9 @@ function bindEvents() {
   $("#historyBtn").addEventListener("click", openHistory);
   $("#closeHistoryBtn").addEventListener("click", closeHistory);
   $("#historyBackdrop").addEventListener("click", closeHistory);
-  $("#historySearchInput").addEventListener("input", (e) => loadHistory(e.target.value));
+  bindHistoryEvents();
+  bindBatchEvents();
+  bindPoolEvents();
 
   $$("[data-export]").forEach((btn) =>
     btn.addEventListener("click", () => {
@@ -328,6 +382,10 @@ function bindEvents() {
   $("#closeCameraBtn").addEventListener("click", closeCamera);
   $("#cancelCameraBtn").addEventListener("click", closeCamera);
   $("#snapCameraBtn").addEventListener("click", snapCamera);
+  $("#cameraVideo").addEventListener("loadedmetadata", renderCameraControls);
+  $("#keepOpenToggle").addEventListener("change", (e) => { batch.keepOpen = e.target.checked; storeBatch(); renderBatch(); });
+  // The file picker only opens from inside a tap handler, so nothing may be awaited before it.
+  $("#nextPhotoBtn").addEventListener("click", (e) => (e.currentTarget.dataset.from === "phone" ? $("#nativeCameraInput").click() : openCamera()));
 
   canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
   canvas.addEventListener("pointerdown", onPointerDown);
@@ -336,6 +394,7 @@ function bindEvents() {
 
   window.addEventListener("keydown", (e) => {
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    if (e.code === "Space" && document.activeElement?.tagName === "SUMMARY") return;
     if (e.code === "Space") { state.spaceHeld = true; canvas.style.cursor = "grab"; e.preventDefault(); }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
       e.preventDefault();
@@ -351,6 +410,7 @@ function bindEvents() {
     if (e.key === "0") fitImageToCanvas();
   });
   window.addEventListener("keyup", (e) => {
+    if (e.code === "Space" && document.activeElement?.tagName === "SUMMARY") return;
     if (e.code === "Space") { state.spaceHeld = false; updateCursor(); }
   });
 }
@@ -377,17 +437,54 @@ function setDilution(val) {
   recomputeCounts();
 }
 
+const PRESETS = {
+  standard_10x: { grid_mode: "single_square_1mm", min_cell_diameter_um: 6, max_cell_diameter_um: 34, sensitivity: 0.55 },
+  full_3x3: { grid_mode: "full_grid_3mm", min_cell_diameter_um: 8, max_cell_diameter_um: 36, sensitivity: 0.55 },
+  center_5x5: { grid_mode: "center_5x5_1mm", min_cell_diameter_um: 4, max_cell_diameter_um: 24, sensitivity: 0.55 },
+  small_cells: { grid_mode: "single_square_1mm", min_cell_diameter_um: 4, max_cell_diameter_um: 18, sensitivity: 0.62 },
+  large_cells: { grid_mode: "single_square_1mm", min_cell_diameter_um: 12, max_cell_diameter_um: 48, sensitivity: 0.50 },
+  countess_3: {
+    grid_mode: "free_fov", min_cell_diameter_um: 6, max_cell_diameter_um: 34, sensitivity: 0.55,
+    chamber_type: "countess_3", dilution_factor: 1, custom_depth_mm: null,
+  },
+};
+
 function applyPreset(key) {
+  const had = !!state.countess;
+  if (key !== "countess_3") leaveCountess();
+  else if (!had) {
+    state.countess = chamberSettings();
+  }
+  Object.assign(state.params, PRESETS[key]);
   $$("[data-preset]").forEach((b) => b.classList.toggle("active", b.dataset.preset === key));
-  if (key === "standard_10x") Object.assign(state.params, { grid_mode: "single_square_1mm", min_cell_diameter_um: 6, max_cell_diameter_um: 34, sensitivity: 0.55 });
-  else if (key === "full_3x3") Object.assign(state.params, { grid_mode: "full_grid_3mm", min_cell_diameter_um: 8, max_cell_diameter_um: 36, sensitivity: 0.55 });
-  else if (key === "small_cells") Object.assign(state.params, { grid_mode: "single_square_1mm", min_cell_diameter_um: 4, max_cell_diameter_um: 18, sensitivity: 0.62 });
-  else if (key === "large_cells") Object.assign(state.params, { grid_mode: "single_square_1mm", min_cell_diameter_um: 12, max_cell_diameter_um: 48, sensitivity: 0.50 });
   syncParamsUI();
+  if (had !== !!state.countess) recomputeCounts(); // chamber and dilution changed
 }
+
+const chamberSettings = () => {
+  const { chamber_type, dilution_factor, custom_depth_mm = null } = state.params;
+  return { chamber_type, dilution_factor, custom_depth_mm };
+};
+
+/** Put back the chamber, depth, and dilution used before the Countess 3 preset. */
+function leaveCountess() {
+  if (!state.countess) return;
+  Object.assign(state.params, state.countess);
+  state.countess = null;
+  $("[data-preset='countess_3']").classList.remove("active");
+}
+
+/** Settings for a count on the given grid, with the squares chosen for that grid. */
+const countParams = (gridMode = state.params.grid_mode) => ({
+  ...state.params,
+  selected_squares: state.squares[gridMode] || SQUARE_DEFAULTS.full_grid_3mm,
+});
 
 function syncParamsUI() {
   $("#chamberSelect").value = state.params.chamber_type;
+  $("#depthInput").value = state.params.custom_depth_mm ?? "";
+  $("#dilutionInput").value = state.params.dilution_factor;
+  $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === state.params.dilution_factor));
   $("#gridModeSelect").value = state.params.grid_mode;
   $("#minDiamInput").value = state.params.min_cell_diameter_um;
   $("#maxDiamInput").value = state.params.max_cell_diameter_um;
@@ -474,72 +571,173 @@ async function decodeFileToCanvas(file, maxSide = WORK_SIDE) {
 
 async function loadDemo(name) {
   setMode("brightfield");
-  state.frameScale = null;
+  leaveCountess();
+  const token = ++viewJob;
   showAnalyzing(true);
   try {
-    const { result, imageBuffer, width, height } = await runWorkerJob("demo", { name, params: state.params });
-    if (state.mode !== "brightfield") return; // switched away while counting
+    const params = countParams(DEMO_PRESETS.find((d) => d.name === name)?.grid_mode);
+    const { result, imageBuffer, width, height } = await runWorkerJob("demo", { name, params });
+    if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
     const base = canvasFromRGBA(new Uint8ClampedArray(imageBuffer), width, height);
-    $("#sampleNameInput").value = name;
-    hydrateSession(result, base);
+    showPhoto({ id: newId(), base, result, frameScale: null, name, saved: null });
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
   } catch (err) {
     toast(`Error: ${err.message}`);
   } finally {
-    showAnalyzing(false);
+    if (token === viewJob) showAnalyzing(false);
   }
 }
 
-async function analyzeFile(file) {
-  showAnalyzing(true);
+/* ---------- Photos: Count, Then Save or Pool ---------- */
+
+let viewJob = 0;       // a newer photo, sample, or record takes over the view
+let photosRunning = false;
+
+const fileStem = (file) => file.name.replace(/\.[^.]+$/, "");
+const captureName = () => `Capture_${new Date().toTimeString().slice(0, 8).replace(/:/g, "")}`;
+
+async function readPhoto(file) {
+  let tiff, base;
   try {
-    const tiff = await decodeIfTIFF(file);
-    const base = tiff ? tiffToCanvas(tiff) : await decodeFileToCanvas(file);
-    state.frameScale = tiff?.pxPerUm ? (tiff.pxPerUm * tiff.width) / tiff.origWidth : null;
-    $("#sampleNameInput").value = file.name.replace(/\.[^.]+$/, "");
-    await analyzeCanvas(base);
+    tiff = await decodeIfTIFF(file);
+    base = tiff ? tiffToCanvas(tiff) : await decodeFileToCanvas(file);
   } catch (err) {
-    toast(`Could not open image: ${err.message}`);
-    showAnalyzing(false);
+    throw new Error(`Could not open ${file.name}${err?.message ? ` (${err.message})` : ""}`);
   }
+  if (tiff) base.origWidth = tiff.origWidth;
+  return { base, name: fileStem(file), frameScale: tiff?.pxPerUm ? (tiff.pxPerUm * tiff.width) / tiff.origWidth : null };
+}
+
+const isCountess = (p) => p.chamber_type === "countess_3" && p.grid_mode === "free_fov";
+const countSettings = () => ({ params: countParams(), countess: isCountess(state.params) });
+
+/** Count one image. Does not touch the view. */
+async function countCanvas(base, frameScale, { params, countess }) {
+  const origWidth = base.origWidth || base.width;
+  const scale = frameScale || (countess ? (COUNTESS_PX_PER_UM * base.width) / origWidth : null);
+  const { buffer } = base.getContext("2d").getImageData(0, 0, base.width, base.height).data;
+  // A Countess frame has a known scale and no counting grid.
+  const used = scale ? { ...params, grid_mode: "free_fov", manual_px_per_micron: scale, enable_grid_suppression: false } : params;
+  const { result } = await runWorkerJob("analyze", { buffer, width: base.width, height: base.height, params: used }, [buffer]);
+  if (scale) {
+    const { grid_mode, manual_px_per_micron, enable_grid_suppression } = params;
+    Object.assign(result.params, { grid_mode, manual_px_per_micron, enable_grid_suppression });
+    result.calibration.known_scale = true;
+  }
+  result.orig_width = origWidth;
+  return result;
+}
+
+/**
+ * Count photos one after another and show the last one. Each is saved to History, added to the
+ * replicate pool, or just shown. Several at once are always kept, or all but the last would be lost.
+ */
+async function runPhotos(readers, { from = "file", keep = readers.length > 1 } = {}) {
+  if (photosRunning) {
+    toast("Still counting");
+    return;
+  }
+  photosRunning = true;
+  renderCameraControls();
+  const token = ++viewJob;
+  const inView = () => state.mode === "brightfield" && token === viewJob;
+  const settings = countSettings();
+  const goal = pool.on ? "pool" : batch.on || keep ? "save" : "show";
+  // Notes typed while a photo is open belong to that photo, not to the ones after it.
+  const notes = state.analysis ? "" : $("#notesInput").value.trim();
+  const n = readers.length;
+  let last = null, kept = 0, problem = "";
+  for (let i = 0; i < n; i++) {
+    if (inView()) showAnalyzing(true, n > 1 ? `Counting ${i + 1} of ${n}…` : undefined);
+    try {
+      const { base, name, frameScale } = await readers[i]();
+      const result = await countCanvas(base, frameScale, settings);
+      last = { id: newId(), base, result, frameScale, name, saved: null, from: goal === "show" ? "file" : from };
+      if (goal === "show") continue;
+      const numbered = autoName();
+      last.name = numbered || name;
+      if (goal === "pool") putInPool(last);
+      else {
+        last.notes = notes;
+        last.saved = await saveAnalysis(last);
+      }
+      if (numbered) setNextNumber(batch.next + 1);
+      kept++;
+    } catch (err) {
+      problem = err?.message || "Unknown error";
+    }
+  }
+  photosRunning = false;
+  if (inView()) {
+    showAnalyzing(false);
+    if (last) showPhoto(last);
+  }
+  renderCameraControls();
+  if (goal === "save" && kept) refreshHistoryCount();
+  report(photoMessage({ n, kept, last, goal, problem }));
+}
+
+function photoMessage({ n, kept, last, goal, problem }) {
+  if (n > 1) {
+    const done = goal === "pool" ? `Added ${kept}${kept < n ? ` of ${n}` : ""} photos to pool` : `Saved ${kept}${kept < n ? ` of ${n}` : ""} counts`;
+    return problem ? `${done}. ${problem}` : done;
+  }
+  if (!last) return problem;
+  if (problem) return `Not saved: ${problem}`;
+  if (goal === "show") return `Counted in ${Math.round(last.result.timings_ms.total)} ms`;
+  const s = last.result.summary;
+  if (goal === "pool") {
+    const p = poolReplicateRecords(pool.items);
+    return `Added ${last.name} · ${s.included_total} cells · Mean of ${pool.items.length}: ${formatSci(p.summary.concentration_per_ml)}/mL`;
+  }
+  const v = viabilityOf(s);
+  return `Saved ${last.name} · ${formatSci(s.concentration_per_ml)}/mL${v === null ? "" : ` · ${v.toFixed(0)}% live`}`;
+}
+
+/** Messages go to the viewfinder while the camera is open. */
+function report(msg) {
+  if ($("#cameraModal").classList.contains("hidden")) toast(msg);
+  else setCameraStatus(msg);
+}
+
+function showPhoto({ id, base, result, frameScale, name, saved, notes, from = "file" }) {
+  $("#sampleNameInput").value = name;
+  if (notes !== undefined) $("#notesInput").value = notes;
+  state.frameScale = frameScale;
+  state.photoId = id;
+  state.saved = saved;
+  state.dirty = false;
+  hydrateSession(result, base);
+  const next = $("#nextPhotoBtn");
+  next.dataset.from = from;
+  next.classList.toggle("hidden", from === "file");
 }
 
 async function analyzeCurrentCanvas() {
   if (!state.baseCanvas) return;
+  const base = state.baseCanvas;
+  const token = ++viewJob;
   showAnalyzing(true);
-  await analyzeCanvas(state.baseCanvas);
-}
-
-async function analyzeCanvas(base) {
   try {
-    const imgData = base.getContext("2d").getImageData(0, 0, base.width, base.height);
-    const buf = imgData.data.buffer;
-    // A Countess frame has a known scale and no counting grid.
-    const params = state.frameScale
-      ? { ...state.params, grid_mode: "free_fov", manual_px_per_micron: state.frameScale, enable_grid_suppression: false }
-      : state.params;
-    const { result } = await runWorkerJob(
-      "analyze",
-      { buffer: buf, width: base.width, height: base.height, params },
-      [buf]
-    );
-    if (state.mode !== "brightfield") return; // switched away while counting
-    if (state.frameScale) {
-      const { grid_mode, manual_px_per_micron, enable_grid_suppression } = state.params;
-      Object.assign(result.params, { grid_mode, manual_px_per_micron, enable_grid_suppression });
-    }
+    const result = await countCanvas(base, state.frameScale, countSettings());
+    if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
+    state.dirty = true;
     hydrateSession(result, base);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
   } catch (err) {
     toast(`Count failed: ${err.message}`);
   } finally {
-    showAnalyzing(false);
+    if (token === viewJob) showAnalyzing(false);
   }
 }
 
 function hydrateSession(result, baseCanvas) {
   state.analysis = result;
-  state.params = { ...state.params, ...result.params };
+  if (result.params.grid_mode !== "free_fov") leaveCountess();
+  // Records saved before the depth override existed used the chamber's own depth.
+  state.params = { ...state.params, custom_depth_mm: null, ...result.params };
+  const grid = result.calibration.grid_mode;
+  if (SQUARE_DEFAULTS[grid] && result.params.selected_squares) state.squares[grid] = [...result.params.selected_squares];
   syncParamsUI();
 
   state.baseCanvas = baseCanvas;
@@ -556,8 +754,8 @@ function hydrateSession(result, baseCanvas) {
   $("#emptyStage").classList.add("hidden");
   $("#canvasViewport").classList.remove("hidden");
   $("#exportMenuBtn").disabled = false;
-  $("#saveSampleBtn").disabled = false;
   $("#reanalyzeBtn").disabled = false;
+  renderSaveButton();
 
   resizeCanvas();
   fitImageToCanvas();
@@ -568,10 +766,11 @@ function hydrateSession(result, baseCanvas) {
 function recomputeCounts() {
   if (!state.analysis) return;
   const fluorescence = state.analysis.summary.fluorescence;
+  const params = countParams(state.analysis.calibration.grid_mode);
   state.analysis.summary = summarizeCounts(
     state.analysis.cells,
     state.analysis.calibration,
-    state.params,
+    params,
     state.analysis.image_width,
     state.analysis.image_height
   );
@@ -579,7 +778,8 @@ function recomputeCounts() {
     state.analysis.summary.fluorescence = fluorescence;
     refreshFluorescence(state.analysis.summary, state.analysis.cells, { histograms: true });
   }
-  state.analysis.params = { ...state.params };
+  state.analysis.params = params;
+  markDirty();
   renderInspector();
   updateSeeding();
   draw();
@@ -589,18 +789,19 @@ function updateSeeding() {
   if (!state.analysis) return;
   const s = state.analysis.summary;
   if (s.fluorescence && !s.fluorescence.scale_known) {
-    ["#recipeCellVol", "#recipeMediaVol", "#recipeTotalCells", "#recipeTotalVol"].forEach((id) => ($(id).textContent = "—"));
+    ["#recipeCellVol", "#recipeMediaVol", "#recipeTotalCells", "#recipeTotalVol"].forEach((id) => ($(id).textContent = "--"));
     $("#recipeGuidance").textContent = "Set the image scale to calculate volumes.";
     return;
   }
+  const viability = viabilityOf(s);
   const plan = computeSeedingPlan({
     concentration_per_ml: s.concentration_per_ml,
     target_cells_per_well: parseFloat($("#seedTargetInput").value) || 200000,
     num_wells: parseInt($("#seedWellsInput").value, 10) || 6,
     volume_per_well_ml: parseFloat($("#seedVolInput").value) || 2.0,
     overage_percent: parseFloat($("#seedOverageInput").value) || 10,
-    use_live_only: !s.fluorescence && $("#seedLiveOnly").checked,
-    viability_percent: s.viability_percent,
+    use_live_only: !s.fluorescence && viability !== null && $("#seedLiveOnly").checked,
+    viability_percent: viability ?? 100,
   });
   $("#recipeCellVol").textContent = `${plan.cell_suspension_ml.toFixed(3)} mL`;
   $("#recipeMediaVol").textContent = `${plan.fresh_media_ml.toFixed(3)} mL`;
@@ -619,6 +820,13 @@ function formatSci(val) {
   return `${mant.toFixed(2)} × 10${String(exp).split("").map((c) => sup[c] || c).join("")}`;
 }
 
+/** "1.42 ± 0.11 × 10⁶" */
+function formatMeanSd({ concentration_per_ml: mean, between_photo_sd: sd }) {
+  if (!(mean > 0) || sd === null) return formatSci(mean);
+  const [mant, power] = formatSci(mean).split(" × ");
+  return `${mant} ± ${(sd / 10 ** Math.floor(Math.log10(mean))).toFixed(2)} × ${power}`;
+}
+
 function renderInspector() {
   const a = state.analysis;
   if (!a) return;
@@ -633,17 +841,22 @@ function renderInspector() {
   $("#concValue").textContent = formatSci(s.concentration_per_ml);
   $("#concCI").textContent = s.included_total > 0
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
-    : "95% CI —";
+    : "95% CI --";
 
-  const pct = Math.max(0, Math.min(100, s.viability_percent));
-  const bar = $("#viabBarFill");
-  if (bar) bar.style.width = `${pct.toFixed(1)}%`;
-  $("#viabValue").textContent = `${pct.toFixed(1)}%`;
+  const viability = viabilityOf(s);
+  const stained = viability !== null;
+  const pct = Math.max(0, Math.min(100, viability ?? 0));
+  $("#viabBarFill").style.width = `${pct.toFixed(1)}%`;
+  $("#viabBar").style.visibility = stained ? "" : "hidden";
+  $("#viabValue").textContent = stained ? `${pct.toFixed(1)}%` : "N/A";
+  $("#viabNote").classList.toggle("hidden", stained);
 
-  $("#liveCount").textContent = s.included_live;
-  $("#deadCount").textContent = s.included_dead;
+  $("#liveDot").classList.toggle("hidden", !stained);
+  $("#liveLabel").textContent = stained ? "Live" : "Cells";
+  $("#liveCount").textContent = stained ? s.included_live : s.included_total;
+  $("#deadCount").textContent = stained ? s.included_dead : "--";
   $("#meanPerSq").textContent = s.mean_per_large_square.toFixed(1);
-  $("#poissonCV").textContent = s.included_total > 0 ? `${s.poisson_cv_percent.toFixed(1)}%` : "—";
+  $("#poissonCV").textContent = s.included_total > 0 ? `${s.poisson_cv_percent.toFixed(1)}%` : "--";
 
   $("#scaleChip").textContent = `${cal.px_per_micron.toFixed(2)} px/µm`;
   $("#timingChip").textContent = a.timings_ms?.total ? `${Math.round(a.timings_ms.total)} ms` : "Saved";
@@ -658,25 +871,28 @@ function renderInspector() {
 
   $("#dilutionInput").value = s.dilution_factor;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === s.dilution_factor));
-  const chamberNames = {
-    neubauer_improved: "Neubauer (0.1 mm)",
-    burker: "Bürker (0.1 mm)",
-    fuchs_rosenthal: "Fuchs-Rosenthal (0.2 mm)",
-  };
-  $("#chamberLabel").textContent = chamberNames[s.chamber_type] || s.chamber_type;
+  $("#chamberLabel").textContent = chamberLabel(s.chamber_type, a.params.custom_depth_mm);
 
   const mat = $("#squareMatrix");
   mat.innerHTML = "";
-  const is3x3 = cal.grid_mode === "full_grid_3mm";
-  $("#gridModeBadge").textContent = is3x3 ? "3×3 mm" : cal.grid_mode === "free_fov" ? "Free FOV" : "1×1 mm";
-  mat.className = `square-matrix ${is3x3 ? "grid-3" : "grid-1"}`;
+  const side = { full_grid_3mm: 3, center_5x5_1mm: 5 }[cal.grid_mode] || 1;
+  $("#gridModeBadge").textContent = GRID_LABELS[cal.grid_mode] || cal.grid_mode;
+  mat.className = `square-matrix grid-${side}`;
   (s.per_square || []).forEach((sq) => {
     const cell = document.createElement("button");
     cell.className = `sq-cell ${sq.selected ? "selected" : ""} ${sq.is_outlier ? "outlier" : ""}`;
-    cell.innerHTML = `<span class="sq-total mono">${sq.total}</span><span class="sq-sub mono">${sq.live}L · ${sq.dead}D</span>`;
-    if (is3x3) cell.addEventListener("click", () => toggleSquare(sq.index));
+    const split = stained ? `${sq.live}L · ${sq.dead}D` : "";
+    cell.innerHTML = `<span class="sq-total mono">${sq.total}</span>${side < 5 && split ? `<span class="sq-sub mono">${split}</span>` : ""}`;
+    if (side === 5) cell.title = split;
+    if (side > 1) {
+      cell.setAttribute("aria-pressed", String(!!sq.selected));
+      cell.addEventListener("click", () => toggleSquare(sq.index));
+    }
     mat.appendChild(cell);
   });
+  $("#squareQuick").classList.toggle("hidden", side !== 5);
+  const picked = (s.per_square || []).filter((sq) => sq.selected).map((sq) => sq.index).join();
+  $$("[data-squares]").forEach((b) => b.classList.toggle("active", quickSquares(b).join() === picked));
 
   const qcBadge = $("#qcBadge");
   qcBadge.className = `status-text ${q.qc_status}`;
@@ -685,29 +901,44 @@ function renderInspector() {
   $("#qcFocus").textContent = `${focusLabel} (${q.focus_score.toFixed(0)})`;
   $("#qcGlare").textContent = `${(q.glare_ratio * 100).toFixed(1)}%`;
   $("#qcUniform").textContent = `${Math.round(q.illumination_uniformity * 100)}%`;
-  $("#qcCal").textContent = cal.auto_detected ? "Auto" : state.frameScale ? "Countess 3" : "Manual";
+  $("#qcCal").textContent = cal.auto_detected ? "Auto" : state.frameScale || cal.known_scale ? "Countess 3" : "Manual";
 
   const wList = $("#warningsList");
   wList.innerHTML = "";
   const allWarnings = [...new Set([...(q.warnings || []), ...(s.warnings || [])])];
+  $("#warningCount").textContent = allWarnings.length
+    ? `${allWarnings.length} warning${allWarnings.length === 1 ? "" : "s"}` : "";
   allWarnings.forEach((w) => {
     const box = document.createElement("div");
     box.className = "warning-box";
     box.textContent = w;
     wList.appendChild(box);
   });
+  renderPool();
+}
+
+function chamberLabel(type, customDepth) {
+  const depth = chamberDepth(type, customDepth);
+  return `${CHAMBERS[type]?.name || type}${depth ? ` (${depth} mm)` : ""}`;
+}
+
+const quickSquares = (btn) =>
+  btn.dataset.squares === "all" ? Array.from({ length: 25 }, (_, i) => i) : btn.dataset.squares.split(",").map(Number);
+
+function setSquares(list) {
+  state.squares[state.analysis.calibration.grid_mode] = list;
+  recomputeCounts();
 }
 
 function toggleSquare(idx) {
-  let sel = [...(state.params.selected_squares || [0, 2, 6, 8])];
+  let sel = state.analysis.summary.per_square.filter((sq) => sq.selected).map((sq) => sq.index);
   if (sel.includes(idx)) {
     if (sel.length > 1) sel = sel.filter((x) => x !== idx);
   } else {
     sel.push(idx);
     sel.sort((a, b) => a - b);
   }
-  state.params.selected_squares = sel;
-  recomputeCounts();
+  setSquares(sel);
 }
 
 /* ---------- Canvas Rendering ---------- */
@@ -808,7 +1039,11 @@ function drawGridOverlay() {
   const deadCol = getCssVar("--dead");
   const accent = getCssVar("--accent");
 
-  const divs = cal.grid_mode === "full_grid_3mm" ? 3 : 4;
+  if (cal.grid_mode === "center_5x5_1mm") {
+    drawSelectedSquares(ctx, cal, state.analysis.summary, { lineWidth: 1.4 / state.zoom, stroke: accent });
+  }
+
+  const divs = { full_grid_3mm: 3, center_5x5_1mm: 5 }[cal.grid_mode] || 4;
   ctx.strokeStyle = "rgba(110, 110, 115, 0.45)";
   ctx.lineWidth = 1.0 / state.zoom;
   ctx.beginPath();
@@ -1110,40 +1345,281 @@ function pointInPolygon(x, y, poly) {
 /* ---------- IndexedDB History & Offline Exports ---------- */
 
 async function saveCurrentSample() {
-  if (!state.analysis) return;
+  if (!state.analysis) return false;
   if (state.mode === "fluorescence" && state.baseCanvas) {
     // Save the composite as it looks now, with the current channels and opacity.
     state.thumbnailB64 = makeThumbnailB64(state.baseCanvas, 160);
     state.imageB64 = state.baseCanvas.toDataURL("image/jpeg", 0.88);
   }
+  const { saved } = state;
   try {
-    await saveSampleRecord({
+    const record = await saveSampleRecord({
+      ...saved,
+      ...recordMeta(),
       name: $("#sampleNameInput").value.trim() || "Untitled",
-      project: $("#projectInput").value.trim(),
-      operator: $("#operatorInput").value.trim(),
-      notes: $("#notesInput").value.trim(),
       analysis: state.analysis,
       thumbnail_b64: state.thumbnailB64,
       image_b64: state.imageB64,
     });
-    toast("Saved");
+    if (saved && state.saved === saved) {
+      state.dirty = false;
+      renderSaveButton();
+    }
+    toast(saved ? "Updated" : "Saved");
     refreshHistoryCount();
+    return record;
   } catch (err) {
     toast(`Save error: ${err.message}`);
+    return false;
   }
+}
+
+const recordMeta = () => ({
+  project: $("#projectInput").value.trim(),
+  operator: $("#operatorInput").value.trim(),
+  notes: $("#notesInput").value.trim(),
+});
+
+/** Save a photo that is not necessarily the one in view. */
+async function saveAnalysis({ name, base, result, notes }) {
+  const { id, created_at } = await saveSampleRecord({
+    ...recordMeta(),
+    name,
+    notes,
+    analysis: result,
+    thumbnail_b64: makeThumbnailB64(base, 160),
+    image_b64: base.toDataURL("image/jpeg", 0.88),
+  });
+  return { id, created_at };
+}
+
+/** Auto-saved photos are replaced on save; everything else is saved as a new record. */
+function renderSaveButton() {
+  const btn = $("#saveSampleBtn");
+  btn.textContent = !state.saved ? "Save" : state.dirty ? "Update" : "Saved";
+  btn.disabled = !state.analysis || (!!state.saved && !state.dirty);
+}
+
+function markDirty() {
+  state.dirty = true;
+  renderSaveButton();
 }
 
 async function refreshHistoryCount() {
   try {
-    const items = await listSampleRecords();
-    $("#historyCount").textContent = items.length;
+    $("#historyCount").textContent = await countSampleRecords();
   } catch {}
 }
+
+/* ---------- Auto-Save Naming ---------- */
+
+function readStored(store, key) {
+  try {
+    return JSON.parse(store.getItem(key)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStored(store, key, value) {
+  try {
+    store.setItem(key, JSON.stringify(value));
+  } catch {} // full or blocked storage only costs the setting its memory
+}
+
+const BATCH_KEY = "cytocount-batch";
+const batch = { on: false, prefix: "", next: 1, keepOpen: false, ...readStored(localStorage, BATCH_KEY) };
+const storeBatch = () => writeStored(localStorage, BATCH_KEY, batch);
+
+const padNumber = (n) => String(n).padStart(2, "0");
+
+/** Next name in the series, e.g. "HEK_P4_03", or "" without a prefix. */
+function autoName() {
+  const stem = batch.prefix.trim().replace(/[\s_-]+$/, "");
+  return stem ? `${stem}_${padNumber(batch.next)}` : "";
+}
+
+function setNextNumber(n) {
+  batch.next = n >= 1 ? Math.floor(n) : 1;
+  storeBatch();
+  renderBatch();
+}
+
+function renderBatch() {
+  $("#autoSaveToggle").checked = batch.on;
+  $("#nextName").textContent = batch.on ? autoName() || "On" : "";
+  if (document.activeElement !== $("#prefixInput")) $("#prefixInput").value = batch.prefix;
+  $("#nextNumInput").value = padNumber(batch.next);
+  const next = $("#sampleNameInput");
+  // Before the first photo, the title shows the name it will get.
+  if (batch.on && !state.analysis && autoName() && document.activeElement !== next) next.value = autoName();
+  renderCameraControls();
+}
+
+function bindBatchEvents() {
+  $("#autoSaveToggle").addEventListener("change", (e) => { batch.on = e.target.checked; storeBatch(); renderBatch(); });
+  $("#prefixInput").addEventListener("input", (e) => { batch.prefix = e.target.value; storeBatch(); renderBatch(); });
+  $("#nextNumInput").addEventListener("change", (e) => setNextNumber(parseInt(e.target.value, 10) || batch.next));
+  $("#resetNumBtn").addEventListener("click", () => setNextNumber(1));
+  $("#sampleNameInput").addEventListener("input", (e) => {
+    if (!batch.on || state.analysis) return;
+    const m = e.target.value.match(/^(.+)_(\d{1,4})$/);
+    batch.prefix = m ? m[1] : e.target.value;
+    if (m && +m[2]) batch.next = +m[2];
+    storeBatch();
+    renderBatch();
+  });
+  ["#sampleNameInput", "#projectInput", "#operatorInput", "#notesInput"].forEach((id) =>
+    $(id).addEventListener("input", () => { if (state.saved) markDirty(); })
+  );
+}
+
+/* ---------- Replicate Pool ---------- */
+
+// Kept for the browser session, because phones may reload the page after taking a photo.
+const POOL_KEY = "cytocount-pool";
+const pool = { on: false, items: [], ...readStored(sessionStorage, POOL_KEY) };
+
+function putInPool({ id, name, base, result }) {
+  const { per_square, ...summary } = result.summary;
+  const item = { id, name, summary, params: { custom_depth_mm: result.params.custom_depth_mm ?? null }, thumbnail_b64: makeThumbnailB64(base, 160) };
+  const at = pool.items.findIndex((x) => x.id === id);
+  if (at >= 0) pool.items[at] = item;
+  else {
+    pool.items.push(item);
+    $("#poolCard").open = true;
+  }
+  changePool();
+}
+
+function changePool() {
+  writeStored(sessionStorage, POOL_KEY, pool);
+  renderPool();
+}
+
+const countKey = (s) => [s.included_live, s.included_dead, s.included_total, s.concentration_per_ml].join();
+
+function renderPool() {
+  $("#poolToggle").checked = pool.on;
+  $("#cameraPoolToggle").checked = pool.on;
+  const n = pool.items.length;
+  const p = poolReplicateRecords(pool.items);
+  $("#poolCount").textContent = n;
+  $("#poolCount").classList.toggle("warn", !!p?.warnings.length);
+  $("#poolBody").classList.toggle("hidden", !n);
+  $("#savePoolBtn").classList.toggle("hidden", n < 2);
+  $("#clearPoolBtn").classList.toggle("hidden", !n);
+
+  const add = $("#addPoolBtn");
+  const s = state.analysis?.summary;
+  const mine = pool.items.find((x) => x.id === state.photoId);
+  const changed = mine && s && countKey(mine.summary) !== countKey(s);
+  add.textContent = !mine ? "Add to pool" : changed ? "Update in pool" : "In pool";
+  add.disabled = !s || !!s.fluorescence || (!!mine && !changed);
+  if (!p) return;
+
+  const chips = $("#poolChips");
+  chips.innerHTML = replicateChips(p.replicates, true);
+  chips.querySelectorAll("button").forEach((b, i) =>
+    b.addEventListener("click", () => { pool.items.splice(i, 1); changePool(); })
+  );
+  $("#poolMean").textContent = `${formatSci(p.summary.concentration_per_ml)} /mL`;
+  $("#poolCV").textContent = percentOr(p.summary.between_photo_cv_percent);
+  $("#poolViab").textContent = percentOr(viabilityOf(p.summary), "N/A");
+  $("#poolWarnings").innerHTML = p.warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+}
+
+const percentOr = (v, none = "--") => (v === null || v === undefined ? none : `${v.toFixed(1)}%`);
+
+const replicateChips = (reps, removable = false) =>
+  reps.map((r, i) =>
+    `<span class="pool-chip mono ${r.is_outlier ? "outlier" : ""} ${removable ? "" : "static"}" title="${escapeHtml(r.name)}">#${i + 1} · ${r.total}${removable ? `<button aria-label="Remove #${i + 1}">×</button>` : ""}</span>`
+  ).join("");
+
+async function savePooled(records, meta) {
+  const { summary, replicates } = poolReplicateRecords(records);
+  const name = pooledName(records);
+  await saveSampleRecord({
+    ...meta,
+    name,
+    notes: [meta.notes, replicateNotes(replicates)].filter(Boolean).join("\n"),
+    is_pooled: true,
+    replicates,
+    thumbnail_b64: records[0].thumbnail_b64,
+    analysis: {
+      image_width: 0, image_height: 0, cells: [], calibration: null, quality: null,
+      summary, params: { custom_depth_mm: summary.custom_depth_mm },
+    },
+  });
+  refreshHistoryCount();
+  return name;
+}
+
+function bindPoolEvents() {
+  ["#poolToggle", "#cameraPoolToggle"].forEach((id) =>
+    $(id).addEventListener("change", (e) => {
+      pool.on = e.target.checked;
+      if (pool.on) $("#poolCard").open = true;
+      changePool();
+      renderCameraControls();
+    })
+  );
+  $("#addPoolBtn").addEventListener("click", () =>
+    putInPool({ id: state.photoId, name: $("#sampleNameInput").value.trim() || "Untitled", base: state.baseCanvas, result: state.analysis })
+  );
+  $("#clearPoolBtn").addEventListener("click", () => { pool.items = []; changePool(); });
+  $("#savePoolBtn").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const items = [...pool.items];
+      const name = await savePooled(items, recordMeta());
+      // Start empty for the next sample, but keep photos added while saving.
+      pool.items = pool.items.filter((x) => !items.includes(x));
+      changePool();
+      if (!state.saved) $("#notesInput").value = ""; // saved with this pool
+      toast(`Saved ${name}`);
+    } catch (err) {
+      toast(`Save error: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $$("[data-squares]").forEach((b) => b.addEventListener("click", () => setSquares(quickSquares(b))));
+}
+
+/* ---------- History ---------- */
+
+const history = { items: [], selected: new Set(), open: new Set(), poolOpen: false };
+
+function bindHistoryEvents() {
+  $("#historySearchInput").addEventListener("input", renderHistory);
+  $("#selectAllHistory").addEventListener("change", (e) => {
+    for (const r of visibleHistory()) history.selected[e.target.checked ? "add" : "delete"](r.id);
+    renderHistory();
+  });
+  $("#exportHistoryBtn").addEventListener("click", () => {
+    const records = (selectedHistory().length ? selectedHistory() : visibleHistory()).slice().reverse();
+    // The byte order mark makes Excel read names such as "Ångström" correctly.
+    const csv = "\uFEFF" + buildBulkHistoryCSV(records);
+    triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `cytocount_history_${new Date().toISOString().slice(0, 10)}.csv`);
+    toast(`Exported ${records.length} ${records.length === 1 ? "count" : "counts"}`);
+  });
+  $("#poolSelectedBtn").addEventListener("click", () => {
+    history.poolOpen = !history.poolOpen;
+    renderHistoryPool();
+  });
+}
+
+const visibleHistory = () => filterSampleRecords(history.items, $("#historySearchInput").value);
+const selectedHistory = () => history.items.filter((r) => history.selected.has(r.id));
 
 function openHistory() {
   $("#historyBackdrop").classList.remove("hidden");
   $("#historyDrawer").classList.remove("hidden");
-  loadHistory($("#historySearchInput").value);
+  history.selected.clear();
+  history.poolOpen = false;
+  loadHistory();
 }
 
 function closeHistory() {
@@ -1151,73 +1627,180 @@ function closeHistory() {
   $("#historyDrawer").classList.add("hidden");
 }
 
-async function loadHistory(query = "") {
-  const items = await listSampleRecords(query);
-  $("#historyCount").textContent = items.length;
+async function loadHistory() {
+  try {
+    history.items = await listSampleRecords();
+  } catch (err) {
+    toast(`Could not read History: ${err.message}`);
+    return;
+  }
+  const ids = new Set(history.items.map((r) => r.id));
+  for (const id of history.selected) if (!ids.has(id)) history.selected.delete(id);
+  $("#historyCount").textContent = history.items.length;
+  renderHistory();
+}
+
+function renderHistory() {
+  const items = visibleHistory();
   const list = $("#historyList");
   list.innerHTML = "";
   if (!items.length) {
-    list.innerHTML = `<div class="muted" style="text-align:center;padding:28px;">No saved counts yet.</div>`;
+    list.innerHTML = `<div class="muted" style="text-align:center;padding:28px;">${history.items.length ? "No matches." : "No saved counts yet."}</div>`;
+  }
+  items.forEach((item) => list.appendChild(historyRow(item)));
+  renderHistorySelection();
+}
+
+function historyRow(item) {
+  const row = document.createElement("div");
+  row.className = `history-item ${item.is_pooled ? "is-pooled" : ""}`;
+  const dt = new Date(item.created_at).toLocaleString();
+  const s = item.analysis.summary;
+  const pooledLine = item.is_pooled ? `<div class="history-stats">Pooled ${s.replicate_count} photos · CV ${percentOr(s.between_photo_cv_percent)}</div>` : "";
+  row.innerHTML = `
+    <label class="history-check-hit"><input class="history-check" type="checkbox" ${history.selected.has(item.id) ? "checked" : ""} aria-label="Select ${escapeHtml(item.name)}" /></label>
+    ${item.thumbnail_b64 ? `<img class="history-thumb" src="${item.thumbnail_b64}" alt="" />` : `<div class="history-thumb"></div>`}
+    <div class="history-meta">
+      <div class="history-name">${escapeHtml(item.name)}</div>
+      <div class="history-stats mono">${historyStats(item)}</div>
+      ${pooledLine}
+      <div class="history-stats">${dt}${item.project ? ` · ${escapeHtml(item.project)}` : ""}</div>
+    </div>
+    <button class="icon-btn" title="Delete">✕</button>
+    ${item.is_pooled && history.open.has(item.id) ? `<div class="history-detail"><div class="pool-chips">${replicateChips(item.replicates || [])}</div><p class="hint-text">${escapeHtml(item.notes)}</p></div>` : ""}
+  `;
+  row.querySelector(".history-check-hit").addEventListener("click", (e) => e.stopPropagation());
+  row.querySelector(".history-check").addEventListener("change", (e) => {
+    history.selected[e.target.checked ? "add" : "delete"](item.id);
+    renderHistorySelection();
+  });
+  row.querySelector(".icon-btn").addEventListener("click", async (e) => {
+    e.stopPropagation();
+    await deleteSampleRecord(item.id);
+    if (state.saved?.id === item.id) {
+      state.saved = null; // the open photo can be saved again
+      renderSaveButton();
+    }
+    loadHistory();
+  });
+  row.addEventListener("click", () => {
+    if (!item.is_pooled) {
+      openHistoryRecord(item.id);
+      return;
+    }
+    // A pooled record has no image of its own, so it opens in place.
+    history.open[history.open.has(item.id) ? "delete" : "add"](item.id);
+    row.replaceWith(historyRow(item));
+  });
+  return row;
+}
+
+function renderHistorySelection() {
+  const visible = visibleHistory();
+  const n = history.selected.size;
+  const on = visible.filter((r) => history.selected.has(r.id)).length;
+  const all = $("#selectAllHistory");
+  all.checked = on > 0 && on === visible.length;
+  all.indeterminate = on > 0 && on < visible.length;
+  all.disabled = !visible.length;
+  $("#selectAllLabel").textContent = n ? `${n} selected` : "Select all";
+  $("#exportHistoryBtn").disabled = !n && !visible.length;
+  $("#poolSelectedBtn").classList.toggle("hidden", n < 2);
+  if (n < 2) history.poolOpen = false;
+  renderHistoryPool();
+}
+
+function renderHistoryPool() {
+  const box = $("#historyPool");
+  box.classList.toggle("hidden", !history.poolOpen);
+  if (!history.poolOpen) return;
+  const records = selectedHistory().reverse(); // oldest first, so #1 is the first photo
+  const blocked = records.find(poolBlocker);
+  if (blocked) {
+    box.innerHTML = `<div class="muted">${escapeHtml(blocked.name)}: ${poolBlocker(blocked)}.</div>`;
     return;
   }
-  items.forEach((item) => {
-    const row = document.createElement("div");
-    row.className = "history-item";
-    const dt = new Date(item.created_at).toLocaleString();
-    row.innerHTML = `
-      ${item.thumbnail_b64 ? `<img class="history-thumb" src="${item.thumbnail_b64}" alt="" />` : `<div class="history-thumb"></div>`}
-      <div class="history-meta">
-        <div class="history-name">${escapeHtml(item.name)}</div>
-        <div class="history-stats mono">${historyStats(item)}</div>
-        <div class="history-stats">${dt}${item.project ? ` · ${escapeHtml(item.project)}` : ""}</div>
-      </div>
-      <button class="icon-btn" title="Delete">✕</button>
-    `;
-    row.querySelector(".icon-btn").addEventListener("click", async (e) => {
-      e.stopPropagation();
-      await deleteSampleRecord(item.id);
-      loadHistory($("#historySearchInput").value);
-    });
-    row.addEventListener("click", async () => {
-      setMode(item.analysis.summary.fluorescence ? "fluorescence" : "brightfield");
-      const saved = item.analysis;
-      // Brightfield counts at a known frame scale have a free field the user never chose in Settings.
-      state.frameScale = !saved.summary.fluorescence && saved.calibration.grid_mode === "free_fov" && saved.params.grid_mode !== "free_fov"
-        ? saved.calibration.px_per_micron
-        : null;
-      if (item.analysis.summary.fluorescence) {
-        beginFluorescenceJob();
-        state.fl = newFluorescence();
-        state.fl.savedView = true;
-      }
-      $("#sampleNameInput").value = item.name;
-      $("#projectInput").value = item.project || "";
-      $("#operatorInput").value = item.operator || "";
-      $("#notesInput").value = item.notes || "";
-      if (item.image_b64) {
-        const img = await new Promise((res, rej) => {
-          const i = new Image();
-          i.onload = () => res(i);
-          i.onerror = rej;
-          i.src = item.image_b64;
-        });
-        const c = document.createElement("canvas");
-        c.width = item.analysis.image_width;
-        c.height = item.analysis.image_height;
-        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-        hydrateSession(item.analysis, c);
-        if (item.analysis.summary.fluorescence) showSession();
-      } else {
-        state.analysis = item.analysis;
-        renderInspector();
-        updateSeeding();
-        draw();
-      }
-      closeHistory();
-      toast(`Loaded ${item.name}`);
-    });
-    list.appendChild(row);
+  const { summary: s, replicates, warnings } = poolReplicateRecords(records);
+  const name = pooledName(records);
+  const viability = percentOr(viabilityOf(s), "N/A");
+  box.innerHTML = `
+    <div class="pool-banner-name">${escapeHtml(name)}</div>
+    <div class="kv-list">
+      <div class="kv-row"><span>Mean ± SD</span><span class="mono">${formatMeanSd(s)} /mL</span></div>
+      <div class="kv-row"><span>Between-photo CV</span><span class="mono">${percentOr(s.between_photo_cv_percent)}</span></div>
+      <div class="kv-row"><span>Pooled viability</span><span class="mono">${viability}</span></div>
+    </div>
+    <div class="warnings-list">${warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("")}</div>
+    <div class="action-row"><button class="btn btn-primary">Save pooled</button><button class="btn btn-secondary">Copy</button></div>`;
+  const [save, copy] = box.querySelectorAll("button");
+  save.addEventListener("click", async () => {
+    save.disabled = true;
+    const shared = (key) => (records.every((r) => r[key] === records[0][key]) ? records[0][key] : "");
+    try {
+      await savePooled(records, { project: shared("project"), operator: shared("operator"), notes: "" });
+      toast(`Saved ${name}`);
+      history.selected.clear();
+      history.poolOpen = false;
+      loadHistory();
+    } catch (err) {
+      save.disabled = false;
+      toast(`Save error: ${err.message}`);
+    }
   });
+  copy.addEventListener("click", async () => {
+    const text = `${name}: ${formatMeanSd(s)} cells/mL (mean ± SD, ${replicates.length} photos), CV ${percentOr(s.between_photo_cv_percent)}, viability ${viability}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Copied");
+    } catch {
+      toast("Copy is blocked in this browser");
+    }
+  });
+}
+
+async function openHistoryRecord(id) {
+  const item = await getSampleRecord(id);
+  if (!item) {
+    loadHistory();
+    return;
+  }
+  const saved = item.analysis;
+  const isFl = !!saved.summary.fluorescence;
+  setMode(isFl ? "fluorescence" : "brightfield");
+  ++viewJob;
+  showAnalyzing(false);
+  if (isFl) {
+    beginFluorescenceJob();
+    state.fl = newFluorescence();
+    state.fl.savedView = true;
+  }
+  $("#projectInput").value = item.project || "";
+  $("#operatorInput").value = item.operator || "";
+  $("#notesInput").value = item.notes || "";
+  const c = document.createElement("canvas");
+  c.width = saved.image_width;
+  c.height = saved.image_height;
+  c.origWidth = saved.orig_width || saved.image_width;
+  if (item.image_b64) {
+    const img = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i);
+      i.onerror = rej;
+      i.src = item.image_b64;
+    });
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+  }
+  // Brightfield counts at a known frame scale have a free field the user never chose in Settings.
+  const known = !isFl && (saved.calibration.known_scale || (saved.calibration.grid_mode === "free_fov" && saved.params.grid_mode !== "free_fov"));
+  const before = state.countess || chamberSettings();
+  showPhoto({ id: item.id, base: c, result: saved, frameScale: known ? saved.calibration.px_per_micron : null, name: item.name, saved: null });
+  if (isFl) showSession();
+  else if (isCountess(state.params) && !state.countess && before.chamber_type !== "countess_3") {
+    state.countess = before;
+    $$("[data-preset]").forEach((b) => b.classList.toggle("active", b.dataset.preset === "countess_3"));
+  }
+  closeHistory();
+  toast(`Loaded ${item.name}`);
 }
 
 async function triggerExport(kind) {
@@ -1257,7 +1840,9 @@ async function openCamera() {
     });
     state.cameraStream = stream;
     $("#cameraVideo").srcObject = stream;
+    setCameraStatus("");
     $("#cameraModal").classList.remove("hidden");
+    renderCameraControls();
   } catch {
     $("#nativeCameraInput").click();
   }
@@ -1268,23 +1853,39 @@ function closeCamera() {
     state.cameraStream.getTracks().forEach((t) => t.stop());
     state.cameraStream = null;
   }
+  $("#cameraVideo").srcObject = null;
   $("#cameraModal").classList.add("hidden");
+}
+
+function setCameraStatus(msg) {
+  $("#cameraStatus").textContent = msg;
+  $("#cameraStatus").classList.toggle("hidden", !msg);
+}
+
+function renderCameraControls() {
+  $("#keepOpenToggle").checked = batch.keepOpen;
+  $("#cancelCameraBtn").textContent = batch.keepOpen ? "Done" : "Cancel";
+  $("#snapCameraBtn").disabled = photosRunning || !$("#cameraVideo").videoWidth;
+  const next = $("#cameraNext");
+  next.textContent = `Next: ${autoName()}`;
+  next.classList.toggle("hidden", !autoName() || !(batch.on || batch.keepOpen || pool.on));
 }
 
 function snapCamera() {
   const video = $("#cameraVideo");
   const c = document.createElement("canvas");
-  c.width = video.videoWidth || 1280;
-  c.height = video.videoHeight || 960;
+  if (photosRunning || !video.videoWidth) return;
+  c.width = video.videoWidth;
+  c.height = video.videoHeight;
   c.getContext("2d").drawImage(video, 0, 0);
-  closeCamera();
-  $("#sampleNameInput").value = `Capture_${new Date().toISOString().slice(11, 19).replace(/:/g, "")}`;
-  state.frameScale = null;
-  showAnalyzing(true);
-  analyzeCanvas(c);
+  if (batch.keepOpen) setCameraStatus("Counting…");
+  else closeCamera();
+  // With the camera left open, the next capture replaces this one, so it has to be kept.
+  runPhotos([async () => ({ base: c, name: captureName(), frameScale: null })], { from: "camera", keep: batch.keepOpen });
 }
 
-function showAnalyzing(show) {
+function showAnalyzing(show, text = "Counting…") {
+  $("#analyzingText").textContent = text;
   $("#analyzingOverlay").classList.toggle("hidden", !show);
 }
 
@@ -1297,11 +1898,13 @@ function escapeHtml(s) {
 // Each mode keeps its own image, counts, settings, and undo history.
 const SESSION_KEYS = [
   "analysis", "baseCanvas", "thumbnailB64", "imageB64", "debugCanvases", "undoStack", "redoStack", "params", "frameScale",
+  "photoId", "saved", "dirty", "countess", "squares",
 ];
 const parkedSessions = {
   fluorescence: {
     analysis: null, baseCanvas: null, thumbnailB64: null, imageB64: null, debugCanvases: {},
     undoStack: [], redoStack: [], params: defaultFluorescenceParams(), frameScale: null, sampleName: "Sample 1",
+    photoId: null, saved: null, dirty: false, countess: null, squares: { ...SQUARE_DEFAULTS },
   },
 };
 
@@ -1309,12 +1912,15 @@ function setMode(mode) {
   if (mode === state.mode) return;
   beginFluorescenceJob();
   showAnalyzing(false);
-  const parked = { sampleName: $("#sampleNameInput").value };
+  const parked = { sampleName: $("#sampleNameInput").value, notes: $("#notesInput").value };
+  const hadPhoto = !!state.analysis;
   for (const k of SESSION_KEYS) parked[k] = state[k];
   parkedSessions[state.mode] = parked;
   const next = parkedSessions[mode];
   for (const k of SESSION_KEYS) state[k] = next[k];
   $("#sampleNameInput").value = next.sampleName;
+  if (next.analysis) $("#notesInput").value = next.notes || "";
+  else if (hadPhoto) $("#notesInput").value = "";
 
   state.mode = mode;
   state.hoverCellId = null;
@@ -1327,8 +1933,6 @@ function setMode(mode) {
   if (state.tool === "add_dead" || state.tool === "calibrate") setTool("toggle");
 
   syncParamsUI();
-  $("#dilutionInput").value = state.params.dilution_factor;
-  $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === state.params.dilution_factor));
   updateUndoButtons();
   showSession();
   // Leaving mid-count cancels it, so finish the job on return.
@@ -1341,7 +1945,7 @@ function showSession() {
   $("#emptyStage").classList.toggle("hidden", has);
   $("#canvasViewport").classList.toggle("hidden", !has);
   $("#exportMenuBtn").disabled = !has;
-  $("#saveSampleBtn").disabled = !has;
+  renderSaveButton();
   $("#reanalyzeBtn").disabled = !has || (state.mode === "fluorescence" && !Object.keys(state.fl.channels).length);
   if (state.mode === "fluorescence") {
     renderChannelList();
@@ -1354,10 +1958,12 @@ function showSession() {
     renderInspector();
     updateSeeding();
   } else {
-    ["#concValue", "#flTotal"].forEach((id) => ($(id).textContent = "—"));
-    $("#concCI").textContent = "95% CI —";
+    ["#concValue", "#flTotal"].forEach((id) => ($(id).textContent = "--"));
+    $("#concCI").textContent = "95% CI --";
     $("#flStrip").innerHTML = "";
     $("#flCombos").innerHTML = "";
+    renderBatch();
+    renderPool();
   }
 }
 
@@ -1401,7 +2007,11 @@ function openFiles(files) {
     openChannels(usable);
     return;
   }
-  analyzeFile((items.find((i) => i.slot === "BF") || items[0]).file);
+  // A merged image next to its brightfield frame is the same sample, not another photo.
+  const photos = items.filter((i) => i.slot !== "Composite");
+  const queue = (photos.length ? photos : items.slice(0, 1)).map((i) => i.file);
+  queue.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  runPhotos(queue.map((f) => () => readPhoto(f)));
 }
 
 /** Load images into channel slots, then count. A different sample name starts over. */
@@ -1442,11 +2052,27 @@ async function openChannels(items, { keepOthers = false } = {}) {
   state.fl = next;
   if (resetGates) state.params.thresholds = {};
   if (newSample) {
+    if (batch.on && state.analysis) $("#notesInput").value = ""; // they belong to the previous sample
     // Drop the previous counts with the previous name, so they can never be saved under the new one.
     clearFluorescenceResult();
     $("#sampleNameInput").value = items[0].stem || items[0].file.name;
   }
-  await runFluorescence();
+  if ((await runFluorescence()) && batch.on) await autoSaveFluorescence();
+}
+
+/** Save a new sample under the next name. Channels added to it later update the same record. */
+async function autoSaveFluorescence() {
+  const isNew = !state.saved;
+  const numbered = isNew ? autoName() : "";
+  if (numbered) $("#sampleNameInput").value = numbered;
+  const analysis = state.analysis;
+  const record = await saveCurrentSample();
+  if (!record || !isNew) return;
+  if (numbered) setNextNumber(batch.next + 1);
+  if (state.analysis !== analysis) return;
+  state.saved = { id: record.id, created_at: record.created_at };
+  state.dirty = false;
+  renderSaveButton();
 }
 
 async function decodeChannelFile(file) {
@@ -1490,7 +2116,7 @@ async function runFluorescence() {
   const { width, height } = ref;
   showAnalyzing(true);
   try {
-    const { manual_px_per_micron, ...params } = state.params;
+    const { manual_px_per_micron, ...params } = countParams();
     const { result, signals } = await runWorkerJob("fluorescence", {
       bf: fl.bf ? { rgba: fl.bf.canvas.getContext("2d").getImageData(0, 0, width, height).data } : null,
       channels: keys.map((key) => ({ key, data: fl.channels[key].plane, white: fl.channels[key].white })),
@@ -1499,8 +2125,10 @@ async function runFluorescence() {
       params: { ...params, px_per_micron: fl.pxPerUm ? (fl.pxPerUm * width) / ref.origWidth : null },
     });
     if (token !== flJob) return;
+    markDirty();
     showFluorescence(result, signals);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
+    return true;
   } catch (err) {
     if (token === flJob) {
       clearFluorescenceResult(); // old counts would no longer match the loaded images
@@ -1527,6 +2155,7 @@ async function loadFluorescenceDemo() {
     fl.scaleSource = "Sample";
     fl.isDemo = true;
     state.fl = fl;
+    Object.assign(state, { photoId: newId(), saved: null });
     $("#sampleNameInput").value = "fluorescence_sample";
     showFluorescence(result, signals);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
@@ -1550,7 +2179,7 @@ function showFluorescence(result, signals) {
 
 function clearFluorescenceResult() {
   beginFluorescenceJob();
-  Object.assign(state, { analysis: null, baseCanvas: null, thumbnailB64: null, imageB64: null, undoStack: [], redoStack: [] });
+  Object.assign(state, { analysis: null, baseCanvas: null, thumbnailB64: null, imageB64: null, undoStack: [], redoStack: [], saved: null });
   updateUndoButtons();
   showAnalyzing(false);
   showSession();
@@ -1630,10 +2259,10 @@ function renderFluorescenceInspector() {
   const a = state.analysis;
   const s = a.summary;
   const f = s.fluorescence;
-  $("#concValue").textContent = f.scale_known ? formatSci(s.concentration_per_ml) : "—";
+  $("#concValue").textContent = f.scale_known ? formatSci(s.concentration_per_ml) : "--";
   $("#concCI").textContent = f.scale_known && f.total
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
-    : "95% CI —";
+    : "95% CI --";
   $("#flTotalCaption").textContent = f.has_brightfield ? "Cells" : "Labeled cells";
   $("#flTotal").textContent = f.total;
 
@@ -1645,7 +2274,7 @@ function renderFluorescenceInspector() {
 
   $("#dilutionInput").value = s.dilution_factor;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === s.dilution_factor));
-  $("#chamberLabel").textContent = s.chamber_type === "fuchs_rosenthal" ? "0.2 mm deep" : "0.1 mm deep";
+  $("#chamberLabel").textContent = `${chamberDepth(s.chamber_type, a.params.custom_depth_mm) ?? 0.1} mm deep`;
 
   $("#flWarnings").innerHTML = [...f.warnings, ...(s.warnings || [])].map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
   renderThresholds();
@@ -1656,7 +2285,7 @@ function renderFluorescenceInspector() {
 function updateGateReadout() {
   const f = state.analysis.summary.fluorescence;
   const stat = (dot, label, v) =>
-    `<div class="stat-item"><span class="stat-label">${dot}${label}</span><span class="stat-num mono">${f.total ? pctText(v.percent) : "—"}</span><span class="stat-sub mono">${v.positive}</span></div>`;
+    `<div class="stat-item"><span class="stat-label">${dot}${label}</span><span class="stat-num mono">${f.total ? pctText(v.percent) : "--"}</span><span class="stat-sub mono">${v.positive}</span></div>`;
   let html = f.channels.map((k) => stat(`<span class="ch-dot ${k}"></span>`, `${k}+`, f.by_channel[k])).join("");
   if (f.channels.length === 2) html += stat("", "Double+", f.coexpression[0]);
   $("#flStrip").innerHTML = html;
@@ -1714,6 +2343,7 @@ function setThreshold(key, value) {
   else manual[key] = value;
   state.params.thresholds = manual;
   refreshFluorescence(summary, cells);
+  markDirty();
   updateGateReadout();
   drawThreshold(key);
   scheduleDraw();
@@ -1826,7 +2456,7 @@ function renderScale() {
 
 function historyStats(item) {
   const f = item.analysis.summary.fluorescence;
-  if (!f) return `${formatSci(item.concentration_per_ml)} /mL · ${item.viability_percent.toFixed(1)}%`;
+  if (!f) return `${formatSci(item.concentration_per_ml)} /mL · ${percentOr(viabilityOf(item.analysis.summary), "N/A")}`;
   const conc = f.scale_known ? `${formatSci(item.concentration_per_ml)} /mL` : `${f.total} cells`;
   return `${conc} · ${f.channels.map((k) => `${k}+ ${f.by_channel[k].percent.toFixed(0)}%`).join(" ")}`;
 }

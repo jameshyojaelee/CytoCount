@@ -5,23 +5,45 @@ public enum ChamberType: String, CaseIterable, Codable, Sendable {
     case neubauerImproved = "neubauer_improved"
     case burker = "burker"
     case fuchsRosenthal = "fuchs_rosenthal"
+    case burkerTurk = "burker_turk"
+    case malassez = "malassez"
+    case makler = "makler"
+    case kova = "kova"
+    case countess3 = "countess_3"
 
     public var displayName: String {
         switch self {
         case .neubauerImproved: return "Neubauer Improved (0.1 mm)"
         case .burker: return "Bürker (0.1 mm)"
         case .fuchsRosenthal: return "Fuchs-Rosenthal (0.2 mm)"
+        case .burkerTurk: return "Bürker-Türk (0.1 mm)"
+        case .malassez: return "Malassez (0.2 mm)"
+        case .makler: return "Makler (0.01 mm)"
+        case .kova: return "Kova Glasstic (0.1 mm)"
+        case .countess3: return "Countess 3 Slide (0.1 mm)"
         }
     }
 
-    public var depthMM: Double {
-        self == .fuchsRosenthal ? 0.2 : 0.1
+    /// Nominal chamber depth in millimetres.
+    public var depthMm: Double {
+        switch self {
+        case .neubauerImproved, .burker, .burkerTurk, .kova, .countess3: return 0.1
+        case .fuchsRosenthal, .malassez: return 0.2
+        case .makler: return 0.01
+        }
     }
 
-    /// Multiplier converting average cells per 1×1 mm large square to cells/mL.
+    /// Earlier spelling of `depthMm`, kept for source compatibility.
+    public var depthMM: Double { depthMm }
+
+    /// Multiplier converting average cells per 1×1 mm large square to cells/mL at the nominal depth.
     public var volumeFactorPerML: Double {
-        let volML = (1.0 * 1.0 * depthMM) / 1000.0
-        return 1.0 / volML
+        Self.volumeFactorPerML(depthMm: depthMm)
+    }
+
+    /// Multiplier converting average cells per mm² to cells/mL for a given depth (1 mL = 1000 mm³).
+    public static func volumeFactorPerML(depthMm: Double) -> Double {
+        1000.0 / depthMm
     }
 }
 
@@ -29,13 +51,45 @@ public enum GridMode: String, CaseIterable, Codable, Sendable {
     case singleSquare1mm = "single_square_1mm"
     case fullGrid3mm = "full_grid_3mm"
     case freeFOV = "free_fov"
+    /// Central 1×1 mm Neubauer Improved square ruled into 5×5 squares of 0.2×0.2 mm.
+    case center5x5Subsquares = "center_5x5_1mm"
 
     public var displayName: String {
         switch self {
         case .singleSquare1mm: return "1×1 mm Square (10×)"
         case .fullGrid3mm: return "3×3 mm Grid (4×)"
         case .freeFOV: return "Calibrated FOV"
+        case .center5x5Subsquares: return "Center 5×5 (0.2 mm squares)"
         }
+    }
+
+    /// Counting squares along each side of the grid.
+    public var squaresPerSide: Int {
+        switch self {
+        case .fullGrid3mm: return 3
+        case .center5x5Subsquares: return 5
+        case .singleSquare1mm, .freeFOV: return 1
+        }
+    }
+
+    /// Side length of one counting square in µm.
+    public var squareSideUm: Double {
+        self == .center5x5Subsquares ? 200.0 : 1000.0
+    }
+
+    /// Area of one counting square in mm² (free FOV means are already normalized to 1 mm²).
+    public var squareAreaMm2: Double {
+        self == .center5x5Subsquares ? 0.04 : 1.0
+    }
+
+    /// Side length of the whole counting grid in µm.
+    public var gridSpanUm: Double {
+        Double(squaresPerSide) * squareSideUm
+    }
+
+    /// Conventional squares to count: four corners (3×3), or four corners plus center (5×5).
+    public var defaultSelectedSquares: [Int] {
+        self == .center5x5Subsquares ? [0, 4, 12, 20, 24] : [0, 2, 6, 8]
     }
 }
 
@@ -62,6 +116,8 @@ public struct DetectionParams: Codable, Equatable, Sendable {
     public var manualPxPerMicron: Double?
     public var selectedSquares: [Int]
     public var maxProcessingDim: Int
+    /// Overrides the nominal chamber depth when finite and positive; otherwise ignored.
+    public var customDepthMm: Double?
 
     public var minFocusScore: Double
     public var maxGlareRatio: Double
@@ -85,10 +141,11 @@ public struct DetectionParams: Codable, Equatable, Sendable {
         dilutionFactor: Double = 2.0,
         enableGridSuppression: Bool = true,
         manualPxPerMicron: Double? = nil,
-        selectedSquares: [Int] = [0, 2, 6, 8],
+        selectedSquares: [Int]? = nil,
         maxProcessingDim: Int = 960,
         minFocusScore: Double = 25.0,
-        maxGlareRatio: Double = 0.12
+        maxGlareRatio: Double = 0.12,
+        customDepthMm: Double? = nil
     ) {
         self.minCellDiameterUm = minCellDiameterUm
         self.maxCellDiameterUm = maxCellDiameterUm
@@ -108,14 +165,22 @@ public struct DetectionParams: Codable, Equatable, Sendable {
         self.dilutionFactor = dilutionFactor
         self.enableGridSuppression = enableGridSuppression
         self.manualPxPerMicron = manualPxPerMicron
-        self.selectedSquares = selectedSquares
+        self.selectedSquares = selectedSquares ?? gridMode.defaultSelectedSquares
         self.maxProcessingDim = maxProcessingDim
         self.minFocusScore = minFocusScore
         self.maxGlareRatio = maxGlareRatio
+        self.customDepthMm = customDepthMm
+    }
+
+    /// Chamber depth used for concentration: a valid `customDepthMm`, else the chamber's nominal depth.
+    public var effectiveDepthMm: Double {
+        if let custom = customDepthMm, custom.isFinite, custom > 0 { return custom }
+        return chamberType.depthMm
     }
 
     public static let standard10x = DetectionParams()
     public static let full3x3 = DetectionParams(minCellDiameterUm: 8.0, maxCellDiameterUm: 36.0, gridMode: .fullGrid3mm)
+    public static let center5x5 = DetectionParams(gridMode: .center5x5Subsquares)
     public static let smallCells = DetectionParams(minCellDiameterUm: 4.0, maxCellDiameterUm: 18.0, sensitivity: 0.62)
     public static let largeCells = DetectionParams(minCellDiameterUm: 12.0, maxCellDiameterUm: 48.0, sensitivity: 0.50)
 }
@@ -292,6 +357,7 @@ public struct CountSummary: Codable, Equatable, Sendable {
     public let includedDead: Int
     public let includedTotal: Int
     public let viabilityPercent: Double
+    /// Mean cells per counting square: 1 mm² squares, or 0.04 mm² squares in `center5x5Subsquares` mode.
     public let meanPerLargeSquare: Double
     public let concentrationPerML: Double
     public let poissonCVPercent: Double
@@ -304,6 +370,61 @@ public struct CountSummary: Codable, Equatable, Sendable {
     public let perSquare: [SquareCount]
     public let densityStatus: String
     public let warnings: [String]
+    /// False when live/dead cannot be judged (e.g. a grayscale photo); `viabilityPercent` is then meaningless.
+    public var viabilityAvailable: Bool = true
+}
+
+extension CountSummary {
+    /// Decodes summaries saved before `viabilityAvailable` existed as `true`.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            liveCount: try c.decode(Int.self, forKey: .liveCount),
+            deadCount: try c.decode(Int.self, forKey: .deadCount),
+            totalCount: try c.decode(Int.self, forKey: .totalCount),
+            includedLive: try c.decode(Int.self, forKey: .includedLive),
+            includedDead: try c.decode(Int.self, forKey: .includedDead),
+            includedTotal: try c.decode(Int.self, forKey: .includedTotal),
+            viabilityPercent: try c.decode(Double.self, forKey: .viabilityPercent),
+            meanPerLargeSquare: try c.decode(Double.self, forKey: .meanPerLargeSquare),
+            concentrationPerML: try c.decode(Double.self, forKey: .concentrationPerML),
+            poissonCVPercent: try c.decode(Double.self, forKey: .poissonCVPercent),
+            concentrationCI95Low: try c.decode(Double.self, forKey: .concentrationCI95Low),
+            concentrationCI95High: try c.decode(Double.self, forKey: .concentrationCI95High),
+            squaresCounted: try c.decode(Int.self, forKey: .squaresCounted),
+            dilutionFactor: try c.decode(Double.self, forKey: .dilutionFactor),
+            chamberType: try c.decode(ChamberType.self, forKey: .chamberType),
+            gridMode: try c.decode(GridMode.self, forKey: .gridMode),
+            perSquare: try c.decode([SquareCount].self, forKey: .perSquare),
+            densityStatus: try c.decode(String.self, forKey: .densityStatus),
+            warnings: try c.decode([String].self, forKey: .warnings),
+            viabilityAvailable: try c.decodeIfPresent(Bool.self, forKey: .viabilityAvailable) ?? true
+        )
+    }
+}
+
+/// Several photos of the same sample pooled into one estimate.
+public struct PooledReplicateSummary: Codable, Equatable, Sendable {
+    public let replicateCount: Int
+    /// Unweighted mean of the per-photo concentrations. Outliers are flagged, not removed.
+    public let meanConcentrationPerML: Double
+    /// Between-photo sample SD (n − 1); nil with fewer than two photos.
+    public let sdConcentrationPerML: Double?
+    /// 100 × SD / mean; nil without an SD or when the mean is 0.
+    public let cvPercent: Double?
+    /// 95% interval from Poisson counting error only; between-photo spread is in `sdConcentrationPerML`.
+    public let concentrationCI95Low: Double
+    public let concentrationCI95High: Double
+    /// Included cells summed over all photos.
+    public let pooledLive: Int
+    public let pooledDead: Int
+    public let pooledTotal: Int
+    /// Σlive / Σ(live + dead) over photos with `viabilityAvailable` only; nil when those hold no cells.
+    public let viabilityPercent: Double?
+    /// True when at least one photo has a usable live/dead call.
+    public let viabilityAvailable: Bool
+    /// Positions in the input array flagged by the MAD test (needs at least four photos).
+    public let outlierIndices: [Int]
 }
 
 public struct SeedingPlan: Codable, Equatable, Sendable {

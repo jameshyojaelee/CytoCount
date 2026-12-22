@@ -1,7 +1,8 @@
 """CytoCount 2.0 — On-device hemocytometer cell counting & viability engine."""
 
-from .counting import CountingEngine
+from .counting import CountingEngine, pool_replicate_summaries
 from .detector import CellDetector
+from .export import export_bulk_summary_csv
 from .fluorescence import (
     CHANNEL_PRESETS,
     ChannelMeasurement,
@@ -19,6 +20,7 @@ from .fluorescence import (
 from .grid import GridDetector
 from .models import (
     AnalysisResult,
+    CHAMBER_SPECS,
     ChamberType,
     CountSummary,
     DetectionParams,
@@ -33,6 +35,7 @@ from .preprocessing import ImagePreprocessor
 
 __all__ = [
     "AnalysisResult",
+    "CHAMBER_SPECS",
     "CHANNEL_PRESETS",
     "CellDetector",
     "ChamberType",
@@ -57,5 +60,7 @@ __all__ = [
     "analyze_brightfield_fluorescence",
     "analyze_fluorescence_only",
     "channel_preset",
+    "export_bulk_summary_csv",
     "generate_synthetic_fluorescence",
+    "pool_replicate_summaries",
 ]

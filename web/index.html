@@ -6,7 +6,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="CytoCount" />
-  <meta name="theme-color" content="#1c1c1e" />
+  <meta name="theme-color" content="#141416" />
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
@@ -18,6 +18,7 @@
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand">
+          <img src="./icon.svg" alt="" width="25" height="25" />
           <span class="brand-title">CytoCount</span>
         </div>
         <div class="divider-v"></div>
@@ -80,15 +81,21 @@
     <main class="workbench">
       <section class="stage-pane" id="dropZone">
         <div class="empty-stage" id="emptyStage">
+          <svg class="reticle" viewBox="-240 -240 480 480" fill="none" stroke="currentColor" aria-hidden="true">
+            <circle r="204" stroke-opacity=".45"/>
+            <circle r="217" stroke-width="5" pathLength="180" stroke-dasharray=".12 .88"/>
+            <circle r="223" stroke-width="13" pathLength="36" stroke-dasharray=".025 .975"/>
+            <path d="M-234 0h36m396 0h36M0-234v36m0 396v36"/>
+          </svg>
           <div class="empty-card fl-only">
             <svg class="empty-icon" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
               <circle cx="9" cy="10" r="5.5"/><circle cx="15" cy="10" r="5.5"/><circle cx="12" cy="15" r="5.5"/>
             </svg>
-            <h1>Open fluorescence images</h1>
-            <p>Drop brightfield and GFP, RFP, or CFP images together. Countess TIFFs, PNG, and JPEG all work.</p>
+            <h1>Open a fluorescence set</h1>
+            <p>Drop brightfield and GFP, RFP or CFP images together.</p>
             <div class="empty-actions">
-              <label class="btn btn-primary btn-lg" for="fileInput">Open Images</label>
-              <button class="btn btn-secondary btn-lg" id="loadFluorDemoBtn">Sample (GFP + RFP)</button>
+              <label class="btn btn-primary btn-lg" for="fileInput">Open images</label>
+              <button class="btn btn-secondary btn-lg" id="loadFluorDemoBtn">Try GFP + RFP</button>
             </div>
           </div>
           <div class="empty-card bf-only">
@@ -97,22 +104,23 @@
               <path d="M9 3v18M15 3v18M3 9h18M3 15h18" stroke-opacity="0.45"/>
             </svg>
             <h1>Open a slide photo</h1>
-            <p>Drop an image here, use your camera, or load a sample slide. Runs locally in your browser.</p>
+            <p>Drop an image here or use your camera.</p>
             <div class="empty-actions">
-              <label class="btn btn-primary btn-lg" for="fileInput">Open Image</label>
-              <button class="btn btn-secondary btn-lg" id="loadDefaultDemoBtn">Sample (10×)</button>
-              <button class="btn btn-ghost btn-lg" id="loadClumpDemoBtn">Clumped Sample</button>
+              <label class="btn btn-primary btn-lg" for="fileInput">Open image</label>
+              <button class="btn btn-secondary btn-lg" id="loadDefaultDemoBtn">Try 10×</button>
+              <button class="btn btn-ghost btn-lg" id="loadClumpDemoBtn">Try clumps</button>
             </div>
           </div>
+          <span class="stage-note">TIFF, PNG, JPEG · Processed on this device</span>
         </div>
 
         <div class="canvas-viewport hidden" id="canvasViewport">
           <canvas id="mainCanvas"></canvas>
 
           <div class="stage-hud-tl">
-            <div class="hud-pill mono" id="scaleChip">— px/µm</div>
-            <div class="hud-pill mono" id="timingChip">— ms</div>
-            <div class="hud-pill mono hidden" id="demoGtChip">Ref —</div>
+            <div class="hud-pill mono" id="scaleChip">-- px/µm</div>
+            <div class="hud-pill mono" id="timingChip">-- ms</div>
+            <div class="hud-pill mono hidden" id="demoGtChip">Ref --</div>
           </div>
 
           <div class="stage-hud-tr">
@@ -147,6 +155,8 @@
             </div>
           </div>
 
+          <button class="btn btn-primary btn-lg next-photo hidden" id="nextPhotoBtn">Next photo</button>
+
           <div class="cell-tooltip hidden" id="cellTooltip"></div>
           <div class="cursor-pill mono" id="cursorPill">0, 0 px</div>
 
@@ -173,7 +183,7 @@
 
         <div class="analyzing-overlay hidden" id="analyzingOverlay">
           <div class="spinner"></div>
-          <span>Counting…</span>
+          <span id="analyzingText">Counting…</span>
         </div>
       </section>
 
@@ -188,24 +198,24 @@
           <div class="summary-block">
             <div class="summary-top">
               <div>
-                <div class="field-caption">Concentration</div>
+                <div class="field-caption">Concentration <span class="conc-unit">· cells/mL</span></div>
                 <div class="conc-line">
-                  <span class="conc-value mono" id="concValue">—</span>
-                  <span class="conc-unit">cells/mL</span>
+                  <span class="conc-value mono" id="concValue">--</span>
                 </div>
-                <div class="ci-row mono" id="concCI">95% CI —</div>
+                <div class="ci-row mono" id="concCI">95% CI --</div>
               </div>
               <div class="viab-block fl-only">
                 <div class="field-caption" id="flTotalCaption">Cells</div>
-                <div class="viab-value mono" id="flTotal">—</div>
+                <div class="viab-value mono" id="flTotal">--</div>
               </div>
               <div class="viab-block bf-only">
                 <div class="field-caption">Viability</div>
-                <div class="viab-value mono" id="viabValue">—%</div>
+                <div class="viab-value mono" id="viabValue">--%</div>
+                <div class="ci-row hidden" id="viabNote">Grayscale</div>
               </div>
             </div>
 
-            <div class="viab-bar-track bf-only" aria-hidden="true">
+            <div class="viab-bar-track bf-only" id="viabBar" aria-hidden="true">
               <div class="viab-bar-fill" id="viabBarFill" style="width: 0%;"></div>
             </div>
 
@@ -213,20 +223,20 @@
             <div class="kv-list fl-only" id="flCombos"></div>
             <div class="counts-strip bf-only">
               <div class="stat-item">
-                <span class="stat-label"><span class="dot live"></span>Live</span>
-                <span class="stat-num mono" id="liveCount">0</span>
+                <span class="stat-label"><span class="dot live" id="liveDot"></span><span id="liveLabel">Live</span></span>
+                <span class="stat-num mono" id="liveCount">--</span>
               </div>
               <div class="stat-item">
                 <span class="stat-label"><span class="dot dead"></span>Dead</span>
-                <span class="stat-num mono" id="deadCount">0</span>
+                <span class="stat-num mono" id="deadCount">--</span>
               </div>
               <div class="stat-item">
                 <span class="stat-label">Per sq</span>
-                <span class="stat-num mono" id="meanPerSq">0.0</span>
+                <span class="stat-num mono" id="meanPerSq">--</span>
               </div>
               <div class="stat-item">
                 <span class="stat-label">CV</span>
-                <span class="stat-num mono" id="poissonCV">—</span>
+                <span class="stat-num mono" id="poissonCV">--</span>
               </div>
             </div>
           </div>
@@ -252,7 +262,7 @@
               <span class="muted" id="scaleSource">Not set</span>
             </div>
             <div class="scale-row">
-              <input id="scaleInput" type="number" min="0.02" max="50" step="0.001" placeholder="—" class="chip-num-input mono" aria-label="Image scale in pixels per micron" />
+              <input id="scaleInput" type="number" min="0.02" max="50" step="0.001" placeholder="--" class="chip-num-input mono" aria-label="Image scale in pixels per micron" />
               <span class="muted">px/µm at full image size</span>
             </div>
             <p class="hint-text" id="scaleHint">Cell size limits and concentration need the image scale.</p>
@@ -278,32 +288,78 @@
               <span class="muted" id="gridModeBadge">1×1 mm</span>
             </div>
             <div class="square-matrix" id="squareMatrix"></div>
-            <p class="hint-text">Top and left borders included; bottom and right excluded.</p>
+            <div class="chip-row hidden" id="squareQuick">
+              <button class="chip-btn chip-sm" data-squares="0,4,12,20,24">5 RBC</button>
+              <button class="chip-btn chip-sm" data-squares="all">All 25</button>
+            </div>
+            <p class="hint-text">Count top and left edges. Exclude bottom and right.</p>
           </div>
 
-          <div class="section-block bf-only">
-            <div class="section-head">
-              <span class="section-title">Image check</span>
-              <span class="status-text" id="qcBadge">Ready</span>
+          <details class="fold-block">
+            <summary>
+              <span>Auto-save</span>
+              <span class="fold-meta" id="nextName"></span>
+              <input id="autoSaveToggle" class="switch" type="checkbox" role="switch" aria-label="Auto-save" />
+            </summary>
+            <div class="batch-row">
+              <input id="prefixInput" class="text-input" type="text" placeholder="Prefix" aria-label="Name prefix" autocomplete="off" autocapitalize="off" spellcheck="false" />
+              <label class="muted" for="nextNumInput">Next #</label>
+              <input id="nextNumInput" class="chip-num-input mono" type="text" inputmode="numeric" value="01" />
+              <button class="link-btn" id="resetNumBtn" title="Start again at 01">Reset</button>
             </div>
+          </details>
+
+          <details class="fold-block bf-only" id="poolCard">
+            <summary>
+              <span>Replicate pool</span>
+              <span class="fold-badge" id="poolCount">0</span>
+              <label class="switch-label"><span class="muted">Pool photos</span><input id="poolToggle" class="switch" type="checkbox" role="switch" /></label>
+            </summary>
+            <div class="hidden" id="poolBody">
+              <div class="pool-chips" id="poolChips"></div>
+              <div class="kv-list">
+                <div class="kv-row"><span>Pooled mean</span><span class="mono" id="poolMean">--</span></div>
+                <div class="kv-row"><span>Between-photo CV</span><span class="mono" id="poolCV">--</span></div>
+                <div class="kv-row"><span>Pooled viability</span><span class="mono" id="poolViab">--</span></div>
+              </div>
+              <div class="warnings-list" id="poolWarnings"></div>
+            </div>
+            <div class="action-row">
+              <button class="btn btn-secondary" id="addPoolBtn" disabled>Add to pool</button>
+              <button class="btn btn-primary hidden" id="savePoolBtn">Save pooled</button>
+              <button class="btn btn-ghost hidden" id="clearPoolBtn">Clear</button>
+            </div>
+          </details>
+
+          <details class="fold-block bf-only">
+            <summary>
+              <span>Image check</span>
+              <span class="fold-meta" id="warningCount"></span>
+              <span class="status-text" id="qcBadge">Ready</span>
+            </summary>
             <div class="kv-list">
-              <div class="kv-row"><span>Focus</span><span class="mono" id="qcFocus">—</span></div>
-              <div class="kv-row"><span>Glare</span><span class="mono" id="qcGlare">—</span></div>
-              <div class="kv-row"><span>Lighting</span><span class="mono" id="qcUniform">—</span></div>
-              <div class="kv-row"><span>Calibration</span><span class="mono" id="qcCal">—</span></div>
+              <div class="kv-row"><span>Focus</span><span class="mono" id="qcFocus">--</span></div>
+              <div class="kv-row"><span>Glare</span><span class="mono" id="qcGlare">--</span></div>
+              <div class="kv-row"><span>Lighting</span><span class="mono" id="qcUniform">--</span></div>
+              <div class="kv-row"><span>Calibration</span><span class="mono" id="qcCal">--</span></div>
             </div>
             <div class="warnings-list" id="warningsList"></div>
-          </div>
+          </details>
 
-          <div class="section-block">
-            <div class="section-title">Save record</div>
+          <details class="fold-block record-notes">
+            <summary>
+              <span>Record notes</span>
+              <span class="fold-meta">Added</span>
+            </summary>
             <div class="form-grid-2">
               <input id="projectInput" class="text-input" type="text" placeholder="Project" />
               <input id="operatorInput" class="text-input" type="text" placeholder="Initials" />
             </div>
             <textarea id="notesInput" class="text-input" rows="2" placeholder="Notes"></textarea>
-            <button id="saveSampleBtn" class="btn btn-primary btn-full" disabled>Save</button>
-          </div>
+          </details>
+        </div>
+        <div class="save-bar">
+          <button id="saveSampleBtn" class="btn btn-primary btn-full" disabled>Save</button>
         </div>
 
         <div class="tab-panel" id="tab-params">
@@ -318,6 +374,10 @@
                 <strong>4× (3×3 mm)</strong>
                 <span>8–36 µm</span>
               </button>
+              <button class="preset-btn" data-preset="center_5x5">
+                <strong>20× Center (5×5)</strong>
+                <span>4–24 µm</span>
+              </button>
               <button class="preset-btn" data-preset="small_cells">
                 <strong>Small cells</strong>
                 <span>4–18 µm</span>
@@ -325,6 +385,10 @@
               <button class="preset-btn" data-preset="large_cells">
                 <strong>Large cells</strong>
                 <span>12–48 µm</span>
+              </button>
+              <button class="preset-btn" data-preset="countess_3">
+                <strong>Countess 3</strong>
+                <span>1.148 px/µm, 1×</span>
               </button>
             </div>
           </div>
@@ -335,13 +399,22 @@
             <select id="chamberSelect" class="select-input">
               <option value="neubauer_improved">Neubauer Improved (0.1 mm)</option>
               <option value="burker">Bürker (0.1 mm)</option>
+              <option value="burker_turk">Bürker-Türk (0.1 mm)</option>
               <option value="fuchs_rosenthal">Fuchs-Rosenthal (0.2 mm)</option>
+              <option value="malassez">Malassez (0.2 mm)</option>
+              <option value="makler">Makler (0.01 mm)</option>
+              <option value="kova">Kova (0.1 mm)</option>
+              <option value="countess_3">Countess 3 (0.1 mm)</option>
             </select>
+
+            <label class="field-label" for="depthInput">Depth override (mm)</label>
+            <input id="depthInput" class="text-input mono" type="number" min="0.001" max="5" step="any" placeholder="Default" />
 
             <label class="field-label">Field of view</label>
             <select id="gridModeSelect" class="select-input">
               <option value="single_square_1mm">Single 1×1 mm square</option>
               <option value="full_grid_3mm">Full 3×3 mm grid</option>
+              <option value="center_5x5_1mm">Center 5×5 (0.2 mm squares)</option>
               <option value="free_fov">Free FOV</option>
             </select>
           </div>
@@ -417,16 +490,16 @@
             <div class="recipe-grid">
               <div class="recipe-tile primary">
                 <span>Cell suspension</span>
-                <strong class="mono" id="recipeCellVol">— mL</strong>
+                <strong class="mono" id="recipeCellVol">-- mL</strong>
               </div>
               <div class="recipe-tile">
                 <span>Media</span>
-                <strong class="mono" id="recipeMediaVol">— mL</strong>
+                <strong class="mono" id="recipeMediaVol">-- mL</strong>
               </div>
             </div>
             <div class="kv-list" style="margin-top:10px;">
-              <div class="kv-row"><span>Total cells</span><span class="mono" id="recipeTotalCells">—</span></div>
-              <div class="kv-row"><span>Total volume</span><span class="mono" id="recipeTotalVol">— mL</span></div>
+              <div class="kv-row"><span>Total cells</span><span class="mono" id="recipeTotalCells">--</span></div>
+              <div class="kv-row"><span>Total volume</span><span class="mono" id="recipeTotalVol">-- mL</span></div>
             </div>
             <p class="hint-text" id="recipeGuidance" style="margin-top:8px;">Open a slide to calculate volumes.</p>
           </div>
@@ -439,10 +512,18 @@
   <aside class="drawer hidden" id="historyDrawer" aria-label="History">
     <div class="drawer-header">
       <h2>History</h2>
-      <button class="icon-btn" id="closeHistoryBtn" aria-label="Close">✕</button>
+      <div class="drawer-actions">
+        <button class="btn btn-secondary" id="exportHistoryBtn" disabled>Export CSV</button>
+        <button class="icon-btn" id="closeHistoryBtn" aria-label="Close">✕</button>
+      </div>
     </div>
     <div class="drawer-search">
-      <input id="historySearchInput" class="text-input" type="search" placeholder="Search" />
+      <input id="historySearchInput" class="text-input" type="search" placeholder="Filter by name or prefix…" />
+      <div class="select-bar">
+        <label class="toggle-row"><input type="checkbox" id="selectAllHistory" /><span id="selectAllLabel">Select all</span></label>
+        <button class="btn btn-secondary hidden" id="poolSelectedBtn">Pool selected</button>
+      </div>
+      <div class="pool-banner hidden" id="historyPool"></div>
     </div>
     <div class="drawer-list" id="historyList"></div>
   </aside>
@@ -456,10 +537,16 @@
       <div class="camera-stage">
         <video id="cameraVideo" autoplay playsinline></video>
         <div class="camera-reticle"></div>
+        <div class="camera-status mono hidden" id="cameraStatus" role="status"></div>
       </div>
       <div class="modal-actions">
-        <button class="btn btn-secondary" id="cancelCameraBtn">Cancel</button>
-        <button class="btn btn-primary" id="snapCameraBtn">Capture</button>
+        <label class="switch-label"><input id="keepOpenToggle" class="switch" type="checkbox" role="switch" /><span>Keep open</span></label>
+        <label class="switch-label"><input id="cameraPoolToggle" class="switch" type="checkbox" role="switch" /><span>Pool</span></label>
+        <span class="next-pill mono hidden" id="cameraNext"></span>
+        <div class="modal-buttons">
+          <button class="btn btn-secondary" id="cancelCameraBtn">Cancel</button>
+          <button class="btn btn-primary" id="snapCameraBtn" disabled>Capture</button>
+        </div>
       </div>
     </div>
   </div>

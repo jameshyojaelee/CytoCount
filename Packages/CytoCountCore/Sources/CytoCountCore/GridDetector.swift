@@ -98,6 +98,10 @@ public enum GridDetector {
                 largeSqWork = (ratio >= 0.05 && ratio <= 0.14) ? sub * 4.0 : sub
             case .freeFOV:
                 largeSqWork = ratio < 0.3 ? sub * 4.0 : sub
+            case .center5x5Subsquares:
+                if ratio < 0.08 { largeSqWork = sub * 20.0 } // 50 µm smallest squares
+                else if ratio <= 0.32 { largeSqWork = sub * 5.0 } // 200 µm squares
+                else { largeSqWork = sub } // only the outer 1 mm borders
             }
             pxPerUmOrig = (largeSqWork * invScale) / 1000.0
             autoDetected = true
@@ -109,7 +113,7 @@ public enum GridDetector {
         }
 
         let largeSqOrig = 1000.0 * pxPerUmOrig
-        let spanSquares = gridMode == .fullGrid3mm ? 3.0 : 1.0
+        let spanSquares = gridMode.gridSpanUm / 1000.0
         let gridWOrig = largeSqOrig * spanSquares
         let gridHOrig = largeSqOrig * spanSquares
         let origW = Double(w) * invScale
@@ -117,7 +121,13 @@ public enum GridDetector {
 
         var originX = max(0.0, (origW - gridWOrig) * 0.5)
         var originY = max(0.0, (origH - gridHOrig) * 0.5)
-        if autoDetected, let firstV = vLines.first, let lastV = vLines.last,
+        if gridMode == .center5x5Subsquares {
+            // Being one 200 µm line off would shift every cell by a whole square, so require two lines that
+            // are 1 mm apart instead of trusting the outermost lines.
+            let spanWork = largeSqOrig / invScale
+            if let x = centeredGridStart(lines: vLines, span: spanWork, dim: w) { originX = x * invScale }
+            if let y = centeredGridStart(lines: hLines, span: spanWork, dim: h) { originY = y * invScale }
+        } else if autoDetected, let firstV = vLines.first, let lastV = vLines.last,
            let firstH = hLines.first, let lastH = hLines.last {
             let spanV = Double(lastV - firstV) * invScale
             let spanH = Double(lastH - firstH) * invScale
@@ -233,6 +243,16 @@ public enum GridDetector {
         }
         let strength = lines.count >= 2 ? min(1.0, (contSum / Double(lines.count)) * 1.5) : 0.0
         return (lines, strength)
+    }
+
+    /// First line of the pair spanning `span` pixels (within a quarter of a 5×5 square) that is best centered.
+    private static func centeredGridStart(lines: [Int], span: Double, dim: Int) -> Double? {
+        let tolerance = span / 20.0
+        let starts = lines.filter { start in
+            lines.contains { abs(Double($0 - start) - span) <= tolerance }
+        }
+        let offCenter = { (start: Int) in abs(Double(start) + (span - Double(dim)) * 0.5) }
+        return starts.min { offCenter($0) < offCenter($1) }.map(Double.init)
     }
 
     private static func estimateSpacing(lines: [Int], dim: Int) -> Double? {

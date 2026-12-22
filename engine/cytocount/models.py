@@ -8,15 +8,28 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 class ChamberType(str, Enum):
-    NEUBAUER_IMPROVED = "neubauer_improved"  # 1x1 mm large square, 0.1 mm depth -> 1e4 factor
-    BURKER = "burker"                        # 1x1 mm large square, 0.1 mm depth -> 1e4 factor
-    FUCHS_ROSENTHAL = "fuchs_rosenthal"      # 1x1 mm large square, 0.2 mm depth -> 5e3 factor
+    """Supported counting chambers. Depths, labels and rulings live in ``CHAMBER_SPECS``."""
+
+    NEUBAUER_IMPROVED = "neubauer_improved"
+    BURKER = "burker"
+    FUCHS_ROSENTHAL = "fuchs_rosenthal"
+    BURKER_TURK = "burker_turk"
+    MALASSEZ = "malassez"
+    MAKLER = "makler"
+    KOVA = "kova"
+    COUNTESS_3 = "countess_3"
+
+    @property
+    def spec(self) -> "ChamberSpec":
+        return CHAMBER_SPECS[self]
+
+    @property
+    def label(self) -> str:
+        return self.spec.label
 
     @property
     def depth_mm(self) -> float:
-        if self == ChamberType.FUCHS_ROSENTHAL:
-            return 0.2
-        return 0.1
+        return self.spec.depth_mm
 
     @property
     def large_square_mm(self) -> float:
@@ -34,6 +47,62 @@ class GridMode(str, Enum):
     SINGLE_SQUARE_1MM = "single_square_1mm"  # Typical 10x eyepiece FOV: one 1x1 mm square
     FULL_GRID_3MM = "full_grid_3mm"          # 4x / wide FOV: 3x3 large squares (9 mm^2)
     FREE_FOV = "free_fov"                    # Arbitrary calibrated FOV area
+    CENTER_5X5_SUBSQUARES = "center_5x5_1mm"  # Central 1x1 mm square split into 25 squares of 0.2x0.2 mm
+
+    @property
+    def squares_per_side(self) -> int:
+        return {GridMode.FULL_GRID_3MM: 3, GridMode.CENTER_5X5_SUBSQUARES: 5}.get(self, 1)
+
+    @property
+    def square_um(self) -> float:
+        """Side length of one counted square."""
+        return 200.0 if self == GridMode.CENTER_5X5_SUBSQUARES else 1000.0
+
+    @property
+    def square_area_mm2(self) -> float:
+        return (self.square_um / 1000.0) ** 2
+
+    @property
+    def default_selected_squares(self) -> List[int]:
+        """Four corners, plus the center square in 5x5 mode (row-major indices)."""
+        return [0, 4, 12, 20, 24] if self == GridMode.CENTER_5X5_SUBSQUARES else [0, 2, 6, 8]
+
+    def resolve_selected_squares(self, requested: Optional[List[int]]) -> List[int]:
+        """Valid requested squares, or this mode's default if none are valid.
+
+        A list equal to another mode's default is a leftover from switching modes, not a choice.
+        The web and Swift engines apply the same rule.
+        """
+        default = self.default_selected_squares
+        chosen = sorted(set(requested or []))
+        if chosen != default and any(chosen == m.default_selected_squares for m in GridMode):
+            return default
+        return [s for s in chosen if 0 <= s < self.squares_per_side ** 2] or default
+
+
+@dataclass(frozen=True)
+class ChamberSpec:
+    """Physical description of a counting chamber."""
+
+    label: str
+    depth_mm: float
+    # Finest regular ruling (um) used for auto-calibration; two values if the axes differ
+    ruling_um: Tuple[float, ...] = (250.0,)
+    # Set for slides with no ruling, where the whole calibrated field is counted
+    default_px_per_micron: Optional[float] = None
+
+
+CHAMBER_SPECS: Dict[ChamberType, ChamberSpec] = {
+    ChamberType.NEUBAUER_IMPROVED: ChamberSpec("Neubauer Improved", 0.1),
+    ChamberType.BURKER: ChamberSpec("Bürker", 0.1),
+    ChamberType.FUCHS_ROSENTHAL: ChamberSpec("Fuchs-Rosenthal", 0.2),
+    ChamberType.BURKER_TURK: ChamberSpec("Bürker-Türk", 0.1),
+    ChamberType.MALASSEZ: ChamberSpec("Malassez", 0.2, ruling_um=(200.0, 250.0)),
+    ChamberType.MAKLER: ChamberSpec("Makler", 0.01, ruling_um=(100.0,)),
+    ChamberType.KOVA: ChamberSpec("KOVA Glasstic", 0.1, ruling_um=(1000.0 / 3.0,)),
+    # 2592 x 1944 px capture = 2.26 x 1.69 mm = 3.823 mm^2 = 0.3823 uL
+    ChamberType.COUNTESS_3: ChamberSpec("Countess 3 slide", 0.1, default_px_per_micron=1.1481),
+}
 
 
 @dataclass
@@ -66,7 +135,10 @@ class DetectionParams:
     enable_grid_suppression: bool = True
     auto_deskew: bool = True
     manual_px_per_micron: Optional[float] = None
-    selected_squares: List[int] = field(default_factory=lambda: [0, 2, 6, 8])
+    # None = the grid mode's standard squares (resolved in __post_init__)
+    selected_squares: Optional[List[int]] = None
+    # Measured or non-standard chamber depth; when positive it replaces the chamber's own depth
+    custom_depth_mm: Optional[float] = None
 
     # Processing resolution cap (long side px)
     max_processing_dim: int = 1280
@@ -74,6 +146,24 @@ class DetectionParams:
     # Quality control thresholds
     min_focus_score: float = 25.0
     max_glare_ratio: float = 0.12
+
+    def __post_init__(self) -> None:
+        spec = self.chamber_type.spec
+        if spec.default_px_per_micron is not None:
+            # No ruling on the slide: count the whole field and never look for grid lines
+            self.grid_mode = GridMode.FREE_FOV
+            self.enable_grid_suppression = False
+            self.auto_deskew = False
+            if self.manual_px_per_micron is None:
+                self.manual_px_per_micron = spec.default_px_per_micron
+        if self.selected_squares is None:
+            self.selected_squares = list(self.grid_mode.default_selected_squares)
+
+    @property
+    def effective_depth_mm(self) -> float:
+        if self.custom_depth_mm is not None and self.custom_depth_mm > 0:
+            return float(self.custom_depth_mm)
+        return self.chamber_type.depth_mm
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -89,7 +179,7 @@ class DetectionParams:
                 valid[k] = GridMode(v)
             elif k == "chamber_type" and isinstance(v, str):
                 valid[k] = ChamberType(v)
-            elif hasattr(cls, k):
+            elif k in cls.__dataclass_fields__:
                 valid[k] = v
         return cls(**valid)
 
@@ -101,7 +191,7 @@ class DetectedCell:
     id: int
     x: float
     y: float
-    radius_px: float
+    radius_px: float                     # bright core (live) or stained body (dead)
     diameter_um: float
     area_px: float
     circularity: float
@@ -120,6 +210,8 @@ class DetectedCell:
     square_index: Optional[int] = None
     is_included: bool = True
     is_manual: bool = False
+    # Live cells: radius where the dark rim recovers to background (0 = not measured)
+    outer_radius_px: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -189,7 +281,7 @@ class CountSummary:
     included_dead: int
     included_total: int
     viability_percent: float
-    mean_per_large_square: float
+    mean_per_large_square: float     # mean per counted square (0.2 x 0.2 mm in 5x5 mode, else 1 x 1 mm)
     concentration_per_ml: float
     poisson_cv_percent: float
     concentration_ci95_low: float
@@ -201,6 +293,8 @@ class CountSummary:
     per_square: List[SquareCount] = field(default_factory=list)
     density_status: str = "optimal"  # "low", "optimal", "high"
     warnings: List[str] = field(default_factory=list)
+    chamber_depth_mm: float = 0.1
+    viability_available: bool = True  # False for grayscale images: Trypan Blue cannot be seen
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

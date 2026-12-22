@@ -4,11 +4,47 @@
  * Zero external dependencies, deterministic, offline-first.
  */
 
-export const CHAMBER_FACTORS = {
-  neubauer_improved: { depthMm: 0.1, factorPerMl: 10000.0, label: "Neubauer (0.1 mm)" },
-  burker: { depthMm: 0.1, factorPerMl: 10000.0, label: "Bürker (0.1 mm)" },
-  fuchs_rosenthal: { depthMm: 0.2, factorPerMl: 5000.0, label: "Fuchs-Rosenthal (0.2 mm)" },
+/**
+ * Counting chambers. `depth_mm` sets the counted volume. The countess_3 `default_*` fields are
+ * suggestions for callers and are never applied here: 1.1481 px/µm holds for the full 2592 px frame,
+ * so a resized frame needs it scaled by the same ratio.
+ */
+export const CHAMBER_SPECS = {
+  neubauer_improved: { label: "Neubauer Improved (0.1 mm)", depth_mm: 0.1 },
+  burker: { label: "Bürker (0.1 mm)", depth_mm: 0.1 },
+  burker_turk: { label: "Bürker-Türk (0.1 mm)", depth_mm: 0.1 },
+  fuchs_rosenthal: { label: "Fuchs-Rosenthal (0.2 mm)", depth_mm: 0.2 },
+  malassez: { label: "Malassez (0.2 mm)", depth_mm: 0.2 },
+  makler: { label: "Makler (0.01 mm)", depth_mm: 0.01 },
+  kova: { label: "Kova (0.1 mm)", depth_mm: 0.1 },
+  countess_3: {
+    label: "Countess 3 (0.1 mm)", depth_mm: 0.1,
+    default_px_per_micron: 1.1481, default_grid_mode: "free_fov", default_dilution: 1,
+  },
 };
+
+/** Cells/mL per cell on 1 mm², by chamber. Kept for existing callers; derived from CHAMBER_SPECS. */
+export const CHAMBER_FACTORS = Object.fromEntries(
+  Object.entries(CHAMBER_SPECS).map(([key, c]) => [key, { depthMm: c.depth_mm, factorPerMl: 1000 / c.depth_mm, label: c.label }])
+);
+
+/** Counting squares per side and their size, by grid mode. free_fov counts the whole frame. */
+const GRID_LAYOUTS = {
+  single_square_1mm: { n: 1, squareUm: 1000, defaults: [0] },
+  full_grid_3mm: { n: 3, squareUm: 1000, defaults: [0, 2, 6, 8] },
+  center_5x5_1mm: { n: 5, squareUm: 200, defaults: [0, 4, 12, 20, 24] },
+};
+const gridLayout = (mode) => GRID_LAYOUTS[mode] || GRID_LAYOUTS.single_square_1mm;
+
+/** Squares to count. Another mode's default is a leftover from switching modes, not a choice. */
+function resolveSelectedSquares(selected, mode) {
+  const { n, defaults } = gridLayout(mode);
+  if (n === 1) return defaults;
+  const chosen = [...new Set(selected || [])].sort((a, b) => a - b);
+  const leftover = Object.values(GRID_LAYOUTS).some((g) => g.n > 1 && g.n !== n && g.defaults.join() === chosen.join());
+  const valid = leftover ? [] : chosen.filter((i) => Number.isInteger(i) && i >= 0 && i < n * n);
+  return valid.length ? valid : defaults;
+}
 
 export function defaultParams(overrides = {}) {
   return {
@@ -27,11 +63,12 @@ export function defaultParams(overrides = {}) {
     blue_excess_threshold: 0.035,
     grid_mode: "single_square_1mm",
     chamber_type: "neubauer_improved",
+    custom_depth_mm: null, // when > 0, replaces the chamber's own depth
     dilution_factor: 2.0,
     enable_grid_suppression: true,
     auto_deskew: true,
     manual_px_per_micron: null,
-    selected_squares: [0, 2, 6, 8],
+    selected_squares: overrides.grid_mode === "center_5x5_1mm" ? [0, 4, 12, 20, 24] : [0, 2, 6, 8],
     max_processing_dim: 1200,
     min_focus_score: 25.0,
     max_glare_ratio: 0.12,
@@ -276,6 +313,8 @@ function preprocessRGBA(rgba, origW, origH, maxDim) {
   for (let i = 0; i < count; i++) fovOn += fovMask[i];
   const fovCoverage = fovOn / Math.max(count, 1);
 
+  const isGrayscale = detectGrayscale(rgba, origW, origH, fovMask, w, h);
+
   // Downsampled normalized flat-field illumination correction
   const { illum, flatR, flatG, flatB, flatLuma, uniformity } = flatField(r, g, b, luma, fovMask, w, h);
 
@@ -291,8 +330,26 @@ function preprocessRGBA(rgba, origW, origH, maxDim) {
     w, h, origW, origH, scale,
     luma, flatR, flatG, flatB, flatLuma, illum,
     fovMask, vignetteDetected, fovCoverage,
-    focusScore, glareRatio, uniformity,
+    focusScore, glareRatio, uniformity, isGrayscale,
   };
+}
+
+/** True when the raw pixels inside the field of view carry no color (99th percentile spread <= 3/255). */
+function detectGrayscale(rgba, origW, origH, fovMask, w, h) {
+  const step = Math.max(1, Math.floor(Math.sqrt((origW * origH) / 250000)));
+  const hist = new Uint32Array(256);
+  let n = 0;
+  for (let y = 0; y < origH; y += step) {
+    const maskRow = Math.min(h - 1, Math.floor((y * h) / origH)) * w;
+    for (let x = 0; x < origW; x += step) {
+      if (!fovMask[maskRow + Math.min(w - 1, Math.floor((x * w) / origW))]) continue;
+      const p = (y * origW + x) * 4;
+      const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
+      hist[Math.max(r, g, b) - Math.min(r, g, b)]++;
+      n++;
+    }
+  }
+  return n > 0 && hist[0] + hist[1] + hist[2] + hist[3] >= 0.99 * n;
 }
 
 function detectEyepieceFOV(luma, w, h) {
@@ -477,8 +534,10 @@ function analyzeGrid(prep, params) {
     }
   }
 
-  const spH = estimateSpacing(hLines, h);
-  const spV = estimateSpacing(vLines, w);
+  // The center square is also ruled every 0.05 mm, which can be under 3.5% of the frame.
+  const minSpacing = params.grid_mode === "center_5x5_1mm" ? 0.022 : 0.035;
+  const spH = estimateSpacing(hLines, h, minSpacing);
+  const spV = estimateSpacing(vLines, w, minSpacing);
   const spacings = [spH, spV].filter((v) => v !== null);
   const subSpacingWork = spacings.length ? spacings.reduce((a, b) => a + b, 0) / spacings.length : null;
 
@@ -499,6 +558,16 @@ function analyzeGrid(prep, params) {
       else largeSqWork = subSpacingWork;
     } else if (params.grid_mode === "full_grid_3mm") {
       largeSqWork = (ratio >= 0.05 && ratio <= 0.14) ? subSpacingWork * 4 : subSpacingWork;
+    } else if (params.grid_mode === "center_5x5_1mm") {
+      // Normally the 0.2 mm squares. Tighter lines are the 0.05 mm rulings inside them, or every second
+      // one: take the largest 1 mm span that real lines confirm. Wider ones are the outer border alone.
+      if (ratio < 0.08) {
+        const perMm = [20, 10, 5].find((k) =>
+          findSpan(vLines, subSpacingWork * k, w) !== null && findSpan(hLines, subSpacingWork * k, h) !== null);
+        largeSqWork = subSpacingWork * (perMm || 20);
+      }
+      else if (ratio <= 0.5) largeSqWork = subSpacingWork * 5;
+      else largeSqWork = subSpacingWork;
     } else {
       largeSqWork = ratio < 0.3 ? subSpacingWork * 4 : subSpacingWork;
     }
@@ -520,7 +589,12 @@ function analyzeGrid(prep, params) {
 
   let originX = Math.max(0, (origW - gridWOrig) * 0.5);
   let originY = Math.max(0, (origH - gridHOrig) * 0.5);
-  if (autoDetected && vLines.length >= 2 && hLines.length >= 2) {
+  if (params.grid_mode === "center_5x5_1mm") {
+    // A missed or extra outer line would shift every small square by one, so the origin needs a pair
+    // of lines one full grid apart.
+    originX = (findSpan(vLines, gridWOrig / invScale, w) ?? originX / invScale) * invScale;
+    originY = (findSpan(hLines, gridHOrig / invScale, h) ?? originY / invScale) * invScale;
+  } else if (autoDetected && vLines.length >= 2 && hLines.length >= 2) {
     const spanV = (vLines[vLines.length - 1] - vLines[0]) * invScale;
     const spanH = (hLines[hLines.length - 1] - hLines[0]) * invScale;
     if (Math.abs(spanV - gridWOrig) <= gridWOrig * 0.35) originX = vLines[0] * invScale;
@@ -552,6 +626,19 @@ function analyzeGrid(prep, params) {
     gridMask,
     inpaintedLuma,
   };
+}
+
+/** First line of the most central pair spaced one full grid apart, or null. */
+function findSpan(lines, span, dim) {
+  let best = null, bestOff = Infinity;
+  for (const a of lines) {
+    for (const b of lines) {
+      if (Math.abs(b - a - span) > span * 0.03) continue;
+      const off = Math.abs((a + b - dim) / 2);
+      if (off < bestOff) { bestOff = off; best = a; }
+    }
+  }
+  return best;
 }
 
 function findAxisLines(darkDev, fovMask, w, h, horizontal) {
@@ -639,13 +726,13 @@ function findAxisLines(darkDev, fovMask, w, h, horizontal) {
   return { lines, strength };
 }
 
-function estimateSpacing(lines, dim) {
+function estimateSpacing(lines, dim, minFraction) {
   if (lines.length < 2) return null;
   const sorted = [...lines].sort((a, b) => a - b);
   const diffs = [];
   for (let i = 1; i < sorted.length; i++) {
     const d = sorted[i] - sorted[i - 1];
-    if (d >= dim * 0.035 && d <= dim * 0.92) diffs.push(d);
+    if (d >= dim * minFraction && d <= dim * 0.92) diffs.push(d);
   }
   if (!diffs.length) return null;
   if (diffs.length <= 2) return diffs.reduce((a, b) => a + b, 0) / diffs.length;
@@ -762,6 +849,7 @@ function detectCells(prep, grid, params, returnDebug) {
 
   // (A) Bright-core live peaks
   const liveCoreMin = bgMed + Math.max(0.036 * sensScale, noiseSigma * 1.7);
+  const liveCands = [];
   const validatedLive = [];
   const liveWorkCircles = [];
   const liveHaloExcl = new Uint8Array(count);
@@ -774,26 +862,44 @@ function detectCells(prep, grid, params, returnDebug) {
       if (val < liveThresh || luma[idx] < liveCoreMin) continue;
       if (!isLocalMax(liveMax, w, h, x, y, peakR)) continue;
       const rEst = liveBestS[idx] * Math.SQRT2;
-      if (rEst < minR * 0.85 || rEst > maxR * 1.25) continue;
+      // The smallest scale gives r = 0.65 * minR, so a tighter cut-off would discard all of it.
+      if (rEst < minR * 0.60 || rEst > maxR * 1.25) continue;
 
       const cell = validateCandidate(
         { x, y, r: rEst, score: val, isBright: true, wasSplit: false, preCirc: null },
         luma, prep, grid, params, sensScale, noiseSigma, liveThresh, invScale, []
       );
-      if (cell) {
-        validatedLive.push(cell);
-        liveWorkCircles.push({ x, y, r: rEst });
-        const exclR = Math.max(rEst * 1.9, minR * 1.6);
-        const rr = Math.ceil(exclR);
-        const rSq = exclR * exclR;
-        for (let ey = Math.max(0, y - rr); ey <= Math.min(h - 1, y + rr); ey++) {
-          const erow = ey * w;
-          const dy = ey - y;
-          for (let ex = Math.max(0, x - rr); ex <= Math.min(w - 1, x + rr); ex++) {
-            const dx = ex - x;
-            if (dx * dx + dy * dy <= rSq) liveHaloExcl[erow + ex] = 1;
-          }
-        }
+      if (cell) liveCands.push({ x, y, r: rEst, cell, ...outerProfile(luma, w, h, x, y, bgMed, maxR) });
+    }
+  }
+
+  // The gap between two dark halos looks like a small bright cell. Going from strongest to weakest, drop
+  // hits inside a stronger cell, and nearby hits with under 30% of its contrast. The distances and the
+  // ratio match the Python engine (GHOST_* in detector.py).
+  liveCands.sort((a, b) => b.strength - a.strength);
+  const minOuter = (0.85 * params.min_cell_diameter_um * pxPerUmWork) / (2 * OUTER_TO_CELL);
+  for (const { x, y, r, cell, outer } of liveCands) {
+    if (outer < minOuter) continue;
+    const contrast = cell.core_contrast;
+    const isGhost = liveWorkCircles.some((k) => {
+      const d = Math.hypot(k.x - x, k.y - y);
+      return d < 0.7 * k.outer || (d < 2 * k.outer && contrast < 0.3 * k.contrast);
+    });
+    if (isGhost) continue;
+    // radius_px stays the bright core, which signal measurement relies on.
+    cell.outer_radius_px = Math.round(outer * invScale * 100) / 100;
+    cell.diameter_um = Math.round(((2 * outer * OUTER_TO_CELL) / pxPerUmWork) * 100) / 100;
+    validatedLive.push(cell);
+    liveWorkCircles.push({ x, y, r, outer, contrast });
+    const exclR = Math.max(r * 1.9, minR * 1.6);
+    const rr = Math.ceil(exclR);
+    const rSq = exclR * exclR;
+    for (let ey = Math.max(0, y - rr); ey <= Math.min(h - 1, y + rr); ey++) {
+      const erow = ey * w;
+      const dy = ey - y;
+      for (let ex = Math.max(0, x - rr); ex <= Math.min(w - 1, x + rr); ex++) {
+        const dx = ex - x;
+        if (dx * dx + dy * dy <= rSq) liveHaloExcl[erow + ex] = 1;
       }
     }
   }
@@ -841,6 +947,44 @@ function detectCells(prep, grid, params, returnDebug) {
   }
 
   return { cells: kept, debugLayers };
+}
+
+/**
+ * Cell diameter as a fraction of the outer diameter, which includes the dark halo. Fitted against
+ * Countess 3 cell sizes (engine/benchmarks/countess_validation.py, development captures).
+ */
+const OUTER_TO_CELL = 0.683;
+const RAYS = Array.from({ length: 16 }, (_, k) => [Math.cos((k * Math.PI) / 8), Math.sin((k * Math.PI) / 8)]);
+
+/**
+ * Outer edge of a bright-core cell, in working pixels: where the angular-median profile has recovered
+ * to a quarter of the depth of its first dark ring, at most 1.8 times the ring radius.
+ */
+function outerProfile(luma, w, h, cx, cy, bg, maxR) {
+  const n = Math.max(12, Math.ceil(maxR * 3.2)) + 1; // half-pixel steps out to 1.6 * maxR
+  const profile = new Float32Array(n);
+  const ray = new Float32Array(RAYS.length);
+  for (let i = 0; i < n; i++) {
+    for (let k = 0; k < RAYS.length; k++) {
+      const x = Math.max(0, Math.min(w - 1.001, cx + 0.5 * i * RAYS[k][0]));
+      const y = Math.max(0, Math.min(h - 1.001, cy + 0.5 * i * RAYS[k][1]));
+      const x0 = Math.floor(x), y0 = Math.floor(y), u = x - x0, v = y - y0, p = y0 * w + x0;
+      ray[k] = (luma[p] * (1 - u) + luma[p + 1] * u) * (1 - v) + (luma[p + w] * (1 - u) + luma[p + w + 1] * u) * v;
+    }
+    profile[i] = medianFloat(ray) - bg;
+  }
+  const iMax = Math.min(n - 2, Math.ceil(maxR * 2.4));
+  let deepest = 2;
+  for (let i = 2; i <= iMax; i++) if (profile[i] < profile[deepest]) deepest = i;
+  let ring = deepest;
+  for (let i = 2; i < deepest; i++) {
+    if (profile[i] <= 0.6 * profile[deepest] && profile[i] <= profile[i - 1] && profile[i] <= profile[i + 1]) { ring = i; break; }
+  }
+  let edge = ring;
+  while (edge < n - 1 && profile[edge] < 0.25 * profile[ring]) edge++;
+  const core = (profile[0] + profile[1] + profile[2]) / 3;
+  // Inside a clump the profile can run on into the neighbors, which would then be taken for ghosts.
+  return { outer: 0.5 * Math.min(edge, 1.8 * ring), strength: Math.abs(core) - profile[ring] };
 }
 
 function isLocalMax(arr, w, h, x, y, r) {
@@ -1116,8 +1260,9 @@ function validateCandidate(cand, luma, prep, grid, params, sensScale, noiseSigma
   } else {
     if (-coreContrast < Math.max(0.09 * sensScale, noiseSigma * 3.2)) return null;
     if (!isDead) {
+      // Unstained dark hits this close to a live cell are pieces of its rim.
       for (const lc of liveWorkCircles) {
-        if (Math.hypot(cx - lc.x, cy - lc.y) < lc.r * 1.65 + rW) return null;
+        if (Math.hypot(cx - lc.x, cy - lc.y) < Math.max(lc.r * 1.65 + rW, lc.outer * 1.5)) return null;
       }
       if (coreMaxLuma > bgLuma + 0.04) return null;
       if (-coreContrast < Math.max(0.16 * sensScale, noiseSigma * 4.8)) return null;
@@ -1242,17 +1387,15 @@ function nmsCircles(cells, iouThresh) {
 
 // ---------- Stage 4: Hemocytometer Counting & Seeding Math ----------
 
+/** Square index for a point: top and left edges belong to the square, bottom and right do not. */
 export function mapToSquare(xPx, yPx, cal) {
   if (cal.grid_mode === "free_fov") return 0;
-  const ppm = Math.max(cal.px_per_micron, 1e-6);
-  const uUm = (xPx - cal.origin_x) / ppm;
-  const vUm = (yPx - cal.origin_y) / ppm;
-  const nSq = cal.grid_mode === "full_grid_3mm" ? 3 : 1;
-  const spanUm = 1000 * nSq;
-  if (uUm < 0 || vUm < 0 || uUm >= spanUm || vUm >= spanUm) return null;
-  const col = Math.min(nSq - 1, Math.floor(uUm / 1000));
-  const row = Math.min(nSq - 1, Math.floor(vUm / 1000));
-  return row * nSq + col;
+  const { n, squareUm } = gridLayout(cal.grid_mode);
+  const squarePx = Math.max(cal.px_per_micron, 1e-6) * squareUm;
+  // The epsilon keeps a point exactly on an edge from rounding into the square before it.
+  const col = Math.floor((xPx - cal.origin_x) / squarePx + 1e-9);
+  const row = Math.floor((yPx - cal.origin_y) / squarePx + 1e-9);
+  return col < 0 || row < 0 || col >= n || row >= n ? null : row * n + col;
 }
 
 function robustInliers(values, threshold = 2.8) {
@@ -1265,15 +1408,10 @@ function robustInliers(values, threshold = 2.8) {
 }
 
 export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
-  const nGrid = cal.grid_mode === "full_grid_3mm" ? 3 : 1;
+  const { n: nGrid, squareUm } = gridLayout(cal.grid_mode);
+  const isCenter5x5 = cal.grid_mode === "center_5x5_1mm";
   const totalSquares = nGrid * nGrid;
-  let selectedSet;
-  if (cal.grid_mode === "full_grid_3mm") {
-    selectedSet = new Set((params.selected_squares || [0, 2, 6, 8]).filter((s) => s >= 0 && s < 9));
-    if (!selectedSet.size) selectedSet = new Set([0, 2, 6, 8]);
-  } else {
-    selectedSet = new Set([0]);
-  }
+  const selectedSet = new Set(resolveSelectedSquares(params.selected_squares, cal.grid_mode));
 
   const liveBySq = new Array(totalSquares).fill(0);
   const deadBySq = new Array(totalSquares).fill(0);
@@ -1320,14 +1458,20 @@ export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
     meanPerSq = includedTotal / Math.max(areaMm2, 1e-4);
     squaresCounted = 1;
   } else {
-    const keptCounts = selectedIndices.filter((i) => !outlierSet.has(i)).map((i) => liveBySq[i] + deadBySq[i]);
+    // Small squares hold few cells, so an uneven or empty one is flagged but still counted.
+    const keptCounts = selectedIndices.filter((i) => isCenter5x5 || !outlierSet.has(i)).map((i) => liveBySq[i] + deadBySq[i]);
     const used = keptCounts.length >= 2 ? keptCounts : selectedTotals;
     meanPerSq = used.reduce((a, b) => a + b, 0) / Math.max(used.length, 1);
     squaresCounted = used.length;
   }
 
-  const chamber = CHAMBER_FACTORS[params.chamber_type] || CHAMBER_FACTORS.neubauer_improved;
-  const conc = meanPerSq * chamber.factorPerMl * params.dilution_factor;
+  const chamber = CHAMBER_SPECS[params.chamber_type] || CHAMBER_SPECS.neubauer_improved;
+  const customDepth = Number(params.custom_depth_mm);
+  const hasCustomDepth = Number.isFinite(customDepth) && customDepth > 0;
+  const depthMm = hasCustomDepth ? customDepth : chamber.depth_mm;
+  // 1 mm² x depth in mm = µL; 1000 µL = 1 mL. free_fov is already expressed per mm².
+  const squaresPerMm2 = (1000 / squareUm) ** 2;
+  const conc = (meanPerSq * squaresPerMm2 * 1000 / depthMm) * params.dilution_factor;
   const vLive = includedTotal > 0 ? includedLive : totalLive;
   const vDead = includedTotal > 0 ? includedDead : totalDead;
   const vTot = vLive + vDead;
@@ -1344,11 +1488,13 @@ export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
 
   const warnings = [];
   let densityStatus = "optimal";
+  // The 5x5 squares suit small, dense cells: a standard 1:200 red cell count gives about 100 in each.
+  const [lowMean, highMean, ideal] = isCenter5x5 ? [5, 150, "10–120"] : [20, 200, "25–150"];
   if (meanPerSq === 0) densityStatus = "low";
-  else if (meanPerSq < 20) {
+  else if (meanPerSq < lowMean) {
     densityStatus = "low";
-    warnings.push(`Low density (${meanPerSq.toFixed(1)}/sq; ideal 25–150).`);
-  } else if (meanPerSq > 200) {
+    warnings.push(`Low density (${meanPerSq.toFixed(1)}/sq; ideal ${ideal}).`);
+  } else if (meanPerSq > highMean) {
     densityStatus = "high";
     warnings.push(`High density (${meanPerSq.toFixed(1)}/sq; consider diluting).`);
   }
@@ -1362,6 +1508,10 @@ export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
     included_dead: includedDead,
     included_total: includedTotal,
     viability_percent: Math.round(viability * 100) / 100,
+    // Live and dead cannot be told apart without color. The flag lives on the calibration so that
+    // recounting after an edit keeps it.
+    viability_available: !cal.is_grayscale,
+    // Mean per counted square: 1 mm², or 0.04 mm² in center_5x5_1mm mode.
     mean_per_large_square: Math.round(meanPerSq * 100) / 100,
     concentration_per_ml: Math.round(conc * 10) / 10,
     poisson_cv_percent: Math.round(cvPct * 100) / 100,
@@ -1370,10 +1520,77 @@ export function summarizeCounts(cells, cal, params, imageWidth, imageHeight) {
     squares_counted: squaresCounted,
     dilution_factor: params.dilution_factor,
     chamber_type: params.chamber_type,
+    chamber_depth_mm: depthMm,
+    custom_depth_mm: hasCustomDepth ? customDepth : null,
     grid_mode: cal.grid_mode,
     per_square,
     density_status: densityStatus,
     warnings,
+  };
+}
+
+/**
+ * Combine replicate photos of one sample, given as [{ name, summary }].
+ * Every photo has equal weight in the mean concentration. Outliers are flagged, never dropped.
+ * SD and CV describe the spread between photos and are null for a single one. The 95% interval covers
+ * counting (Poisson) error only, as for a single count. Viability pools only photos that can tell live
+ * from dead.
+ */
+export function poolReplicateSummaries(entries) {
+  const perEntry = (entries || []).map(({ name, summary: s }, index) => {
+    const live = s.included_live ?? s.live_count ?? 0;
+    const dead = s.included_dead ?? s.dead_count ?? 0;
+    return {
+      index,
+      name: name || `Photo ${index + 1}`,
+      live, dead, total: live + dead,
+      viability_available: s.viability_available !== false,
+      viability_percent: s.viability_percent ?? 0,
+      concentration_per_ml: Number.isFinite(s.concentration_per_ml) ? s.concentration_per_ml : 0,
+      is_outlier: false,
+    };
+  });
+  const n = perEntry.length;
+  const sum = (list, key) => list.reduce((acc, e) => acc + e[key], 0);
+  const totalLive = sum(perEntry, "live"), totalDead = sum(perEntry, "dead");
+  const total = totalLive + totalDead;
+
+  const conc = perEntry.map((e) => e.concentration_per_ml);
+  const mean = n ? sum(perEntry, "concentration_per_ml") / n : 0;
+  const sd = n >= 2 ? Math.sqrt(conc.reduce((acc, c) => acc + (c - mean) ** 2, 0) / (n - 1)) : null;
+
+  if (n >= 3) {
+    // The counting-noise floor stops near-identical photos from flagging a trivial difference, and
+    // keeps the test working when the median deviation is zero.
+    const mid = medianNumber(conc);
+    const mad = 1.4826 * medianNumber(conc.map((c) => Math.abs(c - mid)));
+    const spread = Math.max(mad, mid / Math.sqrt(Math.max(1, medianNumber(perEntry.map((e) => e.total)))));
+    if (spread > 0) for (const e of perEntry) e.is_outlier = Math.abs(e.concentration_per_ml - mid) > 2.8 * spread;
+  }
+
+  const poissonRel = total > 0 ? 1 / Math.sqrt(total) : 0;
+  // Var(c) = c² / cells for each photo, which also holds when photos differ in volume or dilution.
+  const half = n ? (1.96 * Math.sqrt(perEntry.reduce((acc, e) => acc + (e.total ? e.concentration_per_ml ** 2 / e.total : 0), 0))) / n : 0;
+
+  const stained = perEntry.filter((e) => e.viability_available);
+  const stainedTotal = sum(stained, "total");
+  const r1 = (v) => Math.round(v * 10) / 10, r2 = (v) => Math.round(v * 100) / 100;
+  return {
+    count: n,
+    total_cells: total,
+    total_live: totalLive,
+    total_dead: totalDead,
+    viability_percent: stainedTotal > 0 ? r2((100 * sum(stained, "live")) / stainedTotal) : 0,
+    viability_available: stained.length > 0,
+    mean_concentration_per_ml: r1(mean),
+    sd_concentration_per_ml: sd === null ? null : r1(sd),
+    cv_percent: sd === null || mean <= 0 ? null : r2((100 * sd) / mean),
+    poisson_cv_percent: r2(100 * poissonRel),
+    ci95_low: r1(Math.max(0, mean - half)),
+    ci95_high: r1(mean + half),
+    mean_per_photo: n ? r2(total / n) : 0,
+    outlier_indices: perEntry.filter((e) => e.is_outlier).map((e) => e.index),
+    per_entry: perEntry,
   };
 }
 
@@ -1439,6 +1656,8 @@ export function analyzeRGBA(rgba, width, height, userParams = {}, returnDebug = 
   const t2 = performance.now();
   const { cells, debugLayers } = detectCells(prep, grid, params, returnDebug);
   const tDet = performance.now() - t2;
+  // A few blue cells on a neutral background barely move the percentile, but they do prove color.
+  grid.calibration.is_grayscale = prep.isGrayscale && cells.every((c) => c.is_live);
 
   const t3 = performance.now();
   const summary = summarizeCounts(cells, grid.calibration, params, width, height);
@@ -1538,7 +1757,7 @@ export function generateSyntheticSlide(preset) {
 
   // Ruling lines
   const nMajor = is3x3 ? 3 : 1;
-  const subPerMajor = 4;
+  const subPerMajor = preset.grid_mode === "center_5x5_1mm" ? 5 : 4;
   const subPx = largeSq / subPerMajor;
   for (let k = 0; k <= nMajor * subPerMajor; k++) {
     const isMajor = k % subPerMajor === 0;

@@ -1,22 +1,24 @@
 import Foundation
 
 public enum CountingEngine {
-    /// Map a cell centroid to its large square index with top/left inclusion and bottom/right exclusion.
+    /// Map a cell centroid to its counting square index with top/left inclusion and bottom/right exclusion.
     public static func mapToSquare(xPx: Double, yPx: Double, calibration: GridCalibration) -> Int? {
         if calibration.gridMode == .freeFOV { return 0 }
 
         let ppm = max(calibration.pxPerMicron, 1e-6)
-        let uUm = (xPx - calibration.originX) / ppm
-        let vUm = (yPx - calibration.originY) / ppm
+        // Rounding to 1e-6 µm keeps float noise from moving a cell across an exact border.
+        let uUm = ((xPx - calibration.originX) / ppm * 1e6).rounded() / 1e6
+        let vUm = ((yPx - calibration.originY) / ppm * 1e6).rounded() / 1e6
 
-        let nSquares = calibration.gridMode == .fullGrid3mm ? 3 : 1
-        let spanUm = 1000.0 * Double(nSquares)
+        let nSquares = calibration.gridMode.squaresPerSide
+        let sideUm = calibration.gridMode.squareSideUm
+        let spanUm = calibration.gridMode.gridSpanUm
 
         guard uUm >= 0.0, vUm >= 0.0, uUm < spanUm, vUm < spanUm else {
             return nil
         }
-        let col = min(nSquares - 1, Int(floor(uUm / 1000.0)))
-        let row = min(nSquares - 1, Int(floor(vUm / 1000.0)))
+        let col = min(nSquares - 1, Int(floor(uUm / sideUm)))
+        let row = min(nSquares - 1, Int(floor(vUm / sideUm)))
         return row * nSquares + col
     }
 
@@ -30,22 +32,30 @@ public enum CountingEngine {
         return values.map { abs(0.6745 * ($0 - med) / mad) <= threshold }
     }
 
+    /// Squares that will be counted for a requested selection.
+    ///
+    /// Callers that predate the 5×5 mode always pass the 3×3 corners `[0, 2, 6, 8]`. Those are valid but
+    /// meaningless 5×5 indices, so in 5×5 mode that exact set is read as "use the default".
+    static func resolveSelection(_ requested: [Int], gridMode: GridMode) -> Set<Int> {
+        guard gridMode.squaresPerSide > 1 else { return [0] }
+        let total = gridMode.squaresPerSide * gridMode.squaresPerSide
+        let valid = Set(requested.filter { $0 >= 0 && $0 < total })
+        let isLegacyDefault = gridMode == .center5x5Subsquares
+            && valid == Set(GridMode.fullGrid3mm.defaultSelectedSquares)
+        return valid.isEmpty || isLegacyDefault ? Set(gridMode.defaultSelectedSquares) : valid
+    }
+
     public static func summarize(
         cells: inout [DetectedCell],
         calibration: GridCalibration,
         params: DetectionParams,
-        imageSize: (width: Int, height: Int)
+        imageSize: (width: Int, height: Int),
+        viabilityAvailable: Bool = true
     ) -> CountSummary {
-        let nGrid = calibration.gridMode == .fullGrid3mm ? 3 : 1
+        let nGrid = calibration.gridMode.squaresPerSide
         let totalSquares = nGrid * nGrid
 
-        var selectedSet: Set<Int>
-        if calibration.gridMode == .fullGrid3mm {
-            selectedSet = Set(params.selectedSquares.filter { $0 >= 0 && $0 < 9 })
-            if selectedSet.isEmpty { selectedSet = [0, 2, 6, 8] }
-        } else {
-            selectedSet = [0]
-        }
+        let selectedSet = resolveSelection(params.selectedSquares, gridMode: calibration.gridMode)
 
         var liveBySq = [Int](repeating: 0, count: totalSquares)
         var deadBySq = [Int](repeating: 0, count: totalSquares)
@@ -100,6 +110,12 @@ public enum CountingEngine {
             let areaMM2 = (Double(imageSize.width) / (ppm * 1000.0)) * (Double(imageSize.height) / (ppm * 1000.0))
             meanPerSq = Double(includedTotal) / max(areaMM2, 1e-4)
             squaresCounted = 1
+        } else if calibration.gridMode == .center5x5Subsquares {
+            // Flag outliers for user warning, but keep all selected 0.2 mm squares in the mean
+            // (matches Python and Web engines so sum * 5e4 * dilution stays exact without Poisson bias).
+            let allSelected = selectedIndices.map { liveBySq[$0] + deadBySq[$0] }
+            meanPerSq = Double(allSelected.reduce(0, +)) / Double(max(allSelected.count, 1))
+            squaresCounted = allSelected.count
         } else {
             let inliers = selectedIndices.filter { !outlierSet.contains($0) }.map { liveBySq[$0] + deadBySq[$0] }
             let used = inliers.count >= 2 ? inliers : selectedIndices.map { liveBySq[$0] + deadBySq[$0] }
@@ -107,7 +123,9 @@ public enum CountingEngine {
             squaresCounted = used.count
         }
 
-        let conc = meanPerSq * params.chamberType.volumeFactorPerML * params.dilutionFactor
+        let squareArea = calibration.gridMode.squareAreaMm2
+        let depthFactor = ChamberType.volumeFactorPerML(depthMm: params.effectiveDepthMm)
+        let conc = meanPerSq / squareArea * depthFactor * params.dilutionFactor
         let vLive = includedTotal > 0 ? includedLive : totalLive
         let vDead = includedTotal > 0 ? includedDead : totalDead
         let vTot = vLive + vDead
@@ -126,16 +144,20 @@ public enum CountingEngine {
             cvPct = 0; ciLow = 0; ciHigh = 0
         }
 
+        // 5×5 mode is for small, dense cells, so its working range is set per 0.2 mm square.
+        let (low, high, ideal) = calibration.gridMode == .center5x5Subsquares
+            ? (5.0, 100.0, "10–80")
+            : (20.0, 200.0, "25–150")
         var warnings: [String] = []
         let densityStatus: String
         if meanPerSq == 0 {
             densityStatus = "low"
-        } else if meanPerSq < 20 {
+        } else if meanPerSq < low {
             densityStatus = "low"
-            warnings.append(String(format: "Low cell density (%.1f/sq; ideal 25–150).", meanPerSq))
-        } else if meanPerSq > 200 {
+            warnings.append(String(format: "Low cell density (%.1f/sq; ideal %@).", meanPerSq, ideal))
+        } else if meanPerSq > high {
             densityStatus = "high"
-            warnings.append(String(format: "High cell density (%.1f/sq; ideal 25–150). Consider higher dilution.", meanPerSq))
+            warnings.append(String(format: "High cell density (%.1f/sq; ideal %@). Consider higher dilution.", meanPerSq, ideal))
         } else {
             densityStatus = "optimal"
         }
@@ -162,7 +184,46 @@ public enum CountingEngine {
             gridMode: calibration.gridMode,
             perSquare: perSquare,
             densityStatus: densityStatus,
-            warnings: warnings
+            warnings: warnings,
+            viabilityAvailable: viabilityAvailable
+        )
+    }
+
+    /// Pool several photos of one sample. See `PooledReplicateSummary` for how each field is defined.
+    public static func poolReplicates(_ replicates: [CountSummary]) -> PooledReplicateSummary {
+        let n = replicates.count
+        let concs = replicates.map(\.concentrationPerML)
+        let mean = n > 0 ? concs.reduce(0, +) / Double(n) : 0
+        let sd: Double? = n > 1
+            ? sqrt(concs.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(n - 1))
+            : nil
+        let cv = sd.flatMap { mean > 0 ? 100.0 * $0 / mean : nil }
+
+        // Var(cᵢ) = cᵢ²/Nᵢ for a Poisson count Nᵢ, so photos may differ in dilution, depth or area.
+        let variance = replicates.reduce(0.0) { acc, r in
+            r.includedTotal > 0 ? acc + r.concentrationPerML * r.concentrationPerML / Double(r.includedTotal) : acc
+        }
+        let halfWidth = n > 0 ? 1.96 * sqrt(variance) / Double(n) : 0
+
+        let scored = replicates.filter(\.viabilityAvailable)
+        let scoredLive = scored.reduce(0) { $0 + $1.includedLive }
+        let scoredTotal = scored.reduce(0) { $0 + $1.includedTotal }
+        let viability: Double? = scoredTotal > 0 ? 100.0 * Double(scoredLive) / Double(scoredTotal) : nil
+        let inliers = robustInliers(concs)
+
+        return PooledReplicateSummary(
+            replicateCount: n,
+            meanConcentrationPerML: (mean * 10).rounded() / 10,
+            sdConcentrationPerML: sd.map { ($0 * 10).rounded() / 10 },
+            cvPercent: cv.map { ($0 * 100).rounded() / 100 },
+            concentrationCI95Low: (max(0, mean - halfWidth) * 10).rounded() / 10,
+            concentrationCI95High: ((mean + halfWidth) * 10).rounded() / 10,
+            pooledLive: replicates.reduce(0) { $0 + $1.includedLive },
+            pooledDead: replicates.reduce(0) { $0 + $1.includedDead },
+            pooledTotal: replicates.reduce(0) { $0 + $1.includedTotal },
+            viabilityPercent: viability.map { ($0 * 100).rounded() / 100 },
+            viabilityAvailable: !scored.isEmpty,
+            outlierIndices: inliers.indices.filter { !inliers[$0] }
         )
     }
 

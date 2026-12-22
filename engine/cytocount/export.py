@@ -5,7 +5,8 @@ from __future__ import annotations
 import csv
 import io
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from enum import Enum
+from typing import Any, Dict, List, Optional, Sequence
 
 from PIL import Image, ImageDraw
 from reportlab.lib import colors
@@ -63,7 +64,7 @@ def export_summary_csv(
         s["included_live"],
         s["included_dead"],
         s["included_total"],
-        s["viability_percent"],
+        s["viability_percent"] if s.get("viability_available", True) else "",
         s["mean_per_large_square"],
         f"{s['concentration_per_ml']:.4e}",
         f"{s['concentration_ci95_low']:.4e}",
@@ -74,6 +75,60 @@ def export_summary_csv(
         q["glare_ratio"],
         q["qc_status"],
     ])
+    return buf.getvalue()
+
+
+BULK_COLUMNS: Dict[str, Sequence[str]] = {
+    # column -> accepted record keys, most specific first
+    "sample_name": ("sample_name", "name"),
+    "created_at": ("created_at",),
+    "project": ("project",),
+    "operator": ("operator",),
+    "chamber_type": ("chamber_type",),
+    "grid_mode": ("grid_mode",),
+    "dilution_factor": ("dilution_factor",),
+    "total": ("total", "included_total", "total_count"),
+    "live": ("live", "included_live", "live_count"),
+    "dead": ("dead", "included_dead", "dead_count"),
+    "viability_percent": ("viability_percent",),
+    "concentration_per_ml": ("concentration_per_ml",),
+    "ci95_low": ("ci95_low", "concentration_ci95_low"),
+    "ci95_high": ("ci95_high", "concentration_ci95_high"),
+    "cv_percent": ("cv_percent", "poisson_cv_percent"),
+    "notes": ("notes",),
+}
+
+
+def export_bulk_summary_csv(records: Sequence[Dict[str, Any]]) -> str:
+    """Export one RFC-4180 row per sample.
+
+    Accepts flat records, ``SampleStore`` rows, ``pool_replicate_summaries`` results, and records that
+    nest the numbers under ``summary`` or ``analysis.summary``. Unknown values stay blank. ``cv_percent``
+    is the between-photo CV for pooled records and the Poisson CV otherwise.
+
+    Pass ``SampleStore.get_sample`` rows, not ``list_samples`` rows: the latter lack the confidence interval
+    and ``viability_available``, so a grayscale sample would show a false viability.
+    """
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(BULK_COLUMNS)
+    for record in records:
+        analysis = record.get("analysis") or {}
+        layers = [record, record.get("summary") or {}, analysis.get("summary") or {}]
+
+        def find(keys: Sequence[str]) -> Any:
+            for key in keys:
+                for layer in layers:
+                    if key in layer:
+                        return layer[key]
+            return None
+
+        row = {column: find(keys) for column, keys in BULK_COLUMNS.items()}
+        if find(["viability_available"]) is False:
+            row["viability_percent"] = None
+        writer.writerow([
+            "" if v is None else v.value if isinstance(v, Enum) else v for v in row.values()
+        ])
     return buf.getvalue()
 
 
@@ -219,7 +274,7 @@ def export_pdf_report(
         ["Concentration", "Viability", "Live / Dead (Counted)", "Mean / Square", "Poisson CV"],
         [
             conc_str,
-            f"{s['viability_percent']:.1f}%",
+            f"{s['viability_percent']:.1f}%" if s.get("viability_available", True) else "N/A",
             f"{s['included_live']} / {s['included_dead']} (n={s['included_total']})",
             f"{s['mean_per_large_square']:.1f}",
             f"±{s['poisson_cv_percent']:.1f}%",
@@ -269,7 +324,7 @@ def export_pdf_report(
     qc_lines = [
         f"Focus sharpness (Laplacian variance): {q['focus_score']:.1f}  •  Glare ratio: {q['glare_ratio'] * 100:.2f}%  •  "
         f"Illumination uniformity: {q['illumination_uniformity'] * 100:.0f}%",
-        "Formula: Concentration (cells/mL) = Mean cells per 1×1 mm square × chamber volume factor × dilution factor. "
+        "Formula: Concentration (cells/mL) = Mean cells per counted square ÷ volume above that square (mL) × dilution factor. "
         "Inclusion rule: top and left borders included; bottom and right borders excluded.",
     ]
     if q.get("warnings"):

@@ -8,6 +8,144 @@ function csvEscape(v) {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+/** Viability in percent, or null when the image cannot tell live from dead (grayscale). */
+export const viabilityOf = (s) =>
+  s.viability_available === false || !Number.isFinite(s.viability_percent) ? null : s.viability_percent;
+
+export const CHAMBERS = {
+  neubauer_improved: { name: "Neubauer", depth: 0.1 },
+  burker: { name: "Bürker", depth: 0.1 },
+  burker_turk: { name: "Bürker-Türk", depth: 0.1 },
+  fuchs_rosenthal: { name: "Fuchs-Rosenthal", depth: 0.2 },
+  malassez: { name: "Malassez", depth: 0.2 },
+  makler: { name: "Makler", depth: 0.01 },
+  kova: { name: "Kova", depth: 0.1 },
+  countess_3: { name: "Countess 3", depth: 0.1 },
+};
+
+export const chamberDepth = (type, customDepth) => (customDepth > 0 ? customDepth : CHAMBERS[type]?.depth ?? null);
+
+// ---------- Replicate pooling ----------
+
+const median = (v) => {
+  const s = [...v].sort((a, b) => a - b), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+const sum = (v) => v.reduce((a, b) => a + b, 0);
+const summaryOf = (r) => r.summary || r.analysis?.summary || r;
+const paramsOf = (r) => r.params || r.analysis?.params || {};
+
+/** Why a record cannot go into a pool, or "" when it can. */
+export function poolBlocker(record) {
+  const s = summaryOf(record);
+  if (record.is_pooled || s.is_pooled) return "Already pooled";
+  if (s.fluorescence) return "Fluorescence counts can't be pooled";
+  if (!Number.isFinite(s.concentration_per_ml)) return "No concentration";
+  return "";
+}
+
+// Two-sided 95% Student t for 1..30 degrees of freedom.
+const T95 = [
+  12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+  2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+  2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+];
+
+/**
+ * Combine replicate photos of one sample. Takes History records, pool entries, or bare summaries.
+ * Every photo counts once toward the mean. Outliers are flagged, never dropped.
+ * The 95% interval follows the spread between photos and is never narrower than counting noise.
+ * `summary` has the shape of a single-count summary, so it can be saved and exported like one.
+ */
+export function poolReplicateRecords(records) {
+  const usable = (records || []).filter((r) => !poolBlocker(r));
+  if (!usable.length) return null;
+  const reps = usable.map((r, i) => {
+    const s = summaryOf(r);
+    return {
+      name: r.name || `#${i + 1}`,
+      live: s.included_live, dead: s.included_dead, total: s.included_total,
+      concentration_per_ml: s.concentration_per_ml,
+      viability_percent: viabilityOf(s),
+      dilution_factor: s.dilution_factor, chamber_type: s.chamber_type, grid_mode: s.grid_mode,
+      custom_depth_mm: s.custom_depth_mm ?? paramsOf(r).custom_depth_mm ?? null,
+      squares_counted: s.squares_counted || 1,
+      mean_per_large_square: s.mean_per_large_square,
+      is_outlier: false,
+    };
+  });
+  const n = reps.length;
+  const conc = reps.map((r) => r.concentration_per_ml);
+  const mean = sum(conc) / n;
+  const sd = n > 1 ? Math.sqrt(sum(conc.map((c) => (c - mean) ** 2)) / (n - 1)) : null;
+  const cv = sd !== null && mean > 0 ? (100 * sd) / mean : null;
+
+  // A photo stands out when it is further from the median than both the spread of the others
+  // and plain counting noise would explain.
+  if (n >= 3) {
+    const mid = median(conc);
+    const mad = 1.4826 * median(conc.map((c) => Math.abs(c - mid)));
+    const midCount = Math.max(1, median(reps.map((r) => r.total)));
+    const scale = Math.max(mad, mid / Math.sqrt(midCount));
+    if (scale > 0) reps.forEach((r) => (r.is_outlier = Math.abs(r.concentration_per_ml - mid) > 2.8 * scale));
+  }
+
+  const same = (key) => (reps.every((r) => r[key] === reps[0][key]) ? reps[0][key] : "mixed");
+  // Live, dead, and viability use only photos where live and dead can be told apart. The total uses all.
+  const stained = reps.filter((r) => r.viability_percent !== null);
+  const live = sum(stained.map((r) => r.live)), dead = sum(stained.map((r) => r.dead));
+  const total = sum(reps.map((r) => r.total));
+  const viability = live + dead ? (100 * live) / (live + dead) : 0;
+  const rel = total > 0 ? 1 / Math.sqrt(total) : 0;
+  const half = Math.max(1.96 * mean * rel, n > 1 ? ((T95[n - 2] ?? 1.96) * sd) / Math.sqrt(n) : 0);
+
+  const warnings = [];
+  const mixed = [["dilution_factor", "dilutions"], ["chamber_type", "chambers"], ["custom_depth_mm", "depths"], ["grid_mode", "grid modes"]]
+    .filter(([key]) => same(key) === "mixed").map(([, label]) => label);
+  if (mixed.length) warnings.push(`Mixed ${mixed.join(", ")}.`);
+  const out = reps.map((r, i) => (r.is_outlier ? `#${i + 1}` : "")).filter(Boolean);
+  if (out.length) warnings.push(`${out.join(", ")} ${out.length > 1 ? "differ" : "differs"} from the rest.`);
+  if (stained.length && stained.length < n) warnings.push(`Viability from ${stained.length} of ${n} photos.`);
+
+  const r1 = (v) => Math.round(v * 10) / 10, r2 = (v) => Math.round(v * 100) / 100;
+  const summary = {
+    is_pooled: true,
+    replicate_count: n,
+    live_count: live, dead_count: dead, total_count: total,
+    included_live: live, included_dead: dead, included_total: total,
+    viability_available: stained.length > 0,
+    viability_percent: r2(viability),
+    concentration_per_ml: r1(mean),
+    between_photo_sd: sd === null ? null : r1(sd),
+    between_photo_cv_percent: cv === null ? null : r2(cv),
+    poisson_cv_percent: r2(100 * rel),
+    concentration_ci95_low: r1(Math.max(0, mean - half)),
+    concentration_ci95_high: r1(mean + half),
+    mean_per_large_square: r2(sum(reps.map((r) => r.mean_per_large_square || 0)) / n),
+    squares_counted: sum(reps.map((r) => r.squares_counted)),
+    dilution_factor: same("dilution_factor"), chamber_type: same("chamber_type"),
+    custom_depth_mm: same("custom_depth_mm"), grid_mode: same("grid_mode"),
+    per_square: [],
+    warnings,
+  };
+  return { summary, replicates: reps, warnings };
+}
+
+/** "HEK_01" to "HEK_04" become "HEK_01-04"; anything less regular becomes "<first name>_pooled". */
+export function pooledName(records) {
+  const parts = records.map((r) => (r.name || "").match(/^(.+)_(\d+)$/));
+  if (records.length > 1 && parts.every((p) => p && p[1] === parts[0][1])) {
+    const nums = parts.map((p) => p[2]).sort((a, b) => a - b);
+    if (nums.every((v, i) => !i || +v === +nums[i - 1] + 1)) return `${parts[0][1]}_${nums[0]}-${nums[nums.length - 1]}`;
+  }
+  return `${records[0]?.name || "Sample"}_pooled`;
+}
+
+/** One line per photo, for the notes of a pooled record. */
+export const replicateNotes = (reps) =>
+  `Pooled ${reps.length} photos: ` +
+  reps.map((r) => `${r.name} ${r.total}${r.viability_percent === null ? "" : ` (${r.live}L/${r.dead}D)`}${r.is_outlier ? " outlier" : ""}`).join("; ");
+
 // ---------- Fluorescence ----------
 
 const CHANNEL_COLORS = { GFP: "#30d158", RFP: "#ff453a", CFP: "#32ade6" };
@@ -127,11 +265,70 @@ export function buildSummaryCSV(analysis, { sampleName = "Sample", project = "",
   const row = [
     new Date().toISOString(), sampleName, project, operator, s.chamber_type, s.grid_mode,
     s.dilution_factor, s.squares_counted, s.included_live, s.included_dead, s.included_total,
-    s.viability_percent, s.mean_per_large_square, s.concentration_per_ml.toExponential(4),
+    viabilityOf(s) ?? "", s.mean_per_large_square, s.concentration_per_ml.toExponential(4),
     s.concentration_ci95_low.toExponential(4), s.concentration_ci95_high.toExponential(4),
     s.poisson_cv_percent, c.px_per_micron, q.focus_score, q.glare_ratio, q.qc_status,
   ];
   return headers.join(",") + "\n" + row.map(csvEscape).join(",") + "\n";
+}
+
+const FL_KEYS = ["GFP", "RFP", "CFP"];
+
+/** One RFC 4180 row per record. Takes History records in the order they should appear. */
+export function buildBulkHistoryCSV(records) {
+  const fluor = records.map((r) => r.analysis.summary.fluorescence).filter(Boolean);
+  const channels = FL_KEYS.filter((k) => fluor.some((f) => f.channels.includes(k)));
+  const combos = [...new Set(fluor.flatMap((f) => (f.coexpression || []).map((c) => c.keys.join("_"))))];
+  const num = (v) => (Number.isFinite(v) ? v : "");
+
+  const rows = records.map((r) => {
+    const s = r.analysis.summary;
+    const f = s.fluorescence;
+    const noStain = !!f || viabilityOf(s) === null;
+    const hasConc = !f || f.scale_known;
+    const conc = (v) => (hasConc && Number.isFinite(v) ? Math.round(v) : "");
+    const customDepth = s.custom_depth_mm ?? r.analysis.params?.custom_depth_mm;
+    const depth = s.chamber_type === "mixed" || customDepth === "mixed" ? "mixed" : chamberDepth(s.chamber_type, customDepth);
+    const row = {
+      timestamp_utc: r.created_at,
+      sample_name: r.name,
+      project: r.project,
+      operator: r.operator,
+      mode: f ? "fluorescence" : "brightfield",
+      chamber_type: s.chamber_type,
+      chamber_depth_mm: depth,
+      grid_mode: s.grid_mode,
+      dilution_factor: s.dilution_factor,
+      squares_counted: s.squares_counted,
+      live: noStain ? "" : s.included_live,
+      dead: noStain ? "" : s.included_dead,
+      total: f ? f.total : s.included_total,
+      viability_percent: noStain ? "" : s.viability_percent,
+      concentration_cells_per_ml: conc(s.concentration_per_ml),
+      ci95_low_cells_per_ml: conc(s.concentration_ci95_low),
+      ci95_high_cells_per_ml: conc(s.concentration_ci95_high),
+      poisson_cv_percent: num(s.poisson_cv_percent),
+      pooled_photos: s.is_pooled ? s.replicate_count : "",
+      between_photo_sd_cells_per_ml: s.is_pooled ? conc(s.between_photo_sd ?? NaN) : "",
+      between_photo_cv_percent: s.is_pooled ? num(s.between_photo_cv_percent) : "",
+    };
+    for (const k of channels) {
+      const ch = f?.by_channel[k], id = k.toLowerCase();
+      row[`${id}_positive_cells`] = ch?.positive;
+      row[`${id}_positive_percent`] = ch?.percent;
+      row[`${id}_positive_cells_per_ml`] = ch ? conc(ch.concentration_per_ml) : "";
+    }
+    for (const key of combos) {
+      const c = f?.coexpression?.find((x) => x.keys.join("_") === key), id = key.toLowerCase();
+      row[`${id}_positive_cells`] = c?.positive;
+      row[`${id}_positive_percent`] = c?.percent;
+    }
+    row.notes = r.notes;
+    return row;
+  });
+  if (!rows.length) return "";
+  const headers = Object.keys(rows[0]);
+  return [headers, ...rows.map((row) => headers.map((h) => row[h]))].map((v) => v.map(csvEscape).join(",")).join("\r\n") + "\r\n";
 }
 
 export function buildDetectionsCSV(analysis) {
@@ -142,14 +339,29 @@ export function buildDetectionsCSV(analysis) {
     "is_included", "was_clump_split", "is_manual", "lab_b",
   ];
   const lines = [headers.join(",")];
+  const stained = viabilityOf(analysis.summary) !== null;
   for (const c of analysis.cells || []) {
     lines.push([
       c.id, c.x, c.y, c.radius_px, c.diameter_um, c.area_px,
-      c.circularity, c.solidity, c.is_live ? "live" : "dead", c.confidence,
+      c.circularity, c.solidity, stained ? (c.is_live ? "live" : "dead") : "", c.confidence,
       c.square_index ?? "", c.is_included, c.was_clump_split, c.is_manual, c.lab_b,
     ].join(","));
   }
   return lines.join("\n") + "\n";
+}
+
+/** Mark the counted small squares of the 5×5 center grid. */
+export function drawSelectedSquares(ctx, cal, summary, { lineWidth = 1.2, stroke = "#0071e3", fill = "rgba(0, 113, 227, 0.07)" } = {}) {
+  const w = cal.grid_width_px / 5, h = cal.grid_height_px / 5;
+  ctx.lineWidth = lineWidth;
+  ctx.strokeStyle = stroke;
+  ctx.fillStyle = fill;
+  for (const sq of summary.per_square || []) {
+    if (!sq.selected) continue;
+    const x = cal.origin_x + (sq.index % 5) * w, y = cal.origin_y + Math.floor(sq.index / 5) * h;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeRect(x, y, w, h);
+  }
 }
 
 export function renderAnnotatedCanvas(baseImage, analysis) {
@@ -175,6 +387,7 @@ export function renderAnnotatedCanvas(baseImage, analysis) {
     ctx.moveTo(ox + gw, oy); ctx.lineTo(ox + gw, oy + gh); ctx.lineTo(ox, oy + gh);
     ctx.stroke();
     ctx.setLineDash([]);
+    if (cal.grid_mode === "center_5x5_1mm") drawSelectedSquares(ctx, cal, analysis.summary, { lineWidth: lw * 0.7 });
   }
 
   if (analysis.summary.fluorescence) {
@@ -234,8 +447,10 @@ export async function buildPDFBlob(baseImage, analysis, { sampleName = "Sample",
   } else {
     lines.push("/F2 12 Tf 0 -30 Td (" + esc(`Concentration: ${s.concentration_per_ml.toExponential(2)} cells/mL`) + ") Tj");
     lines.push("/F1 10 Tf 0 -16 Td (" + esc(`95% Poisson CI: [${s.concentration_ci95_low.toExponential(2)} - ${s.concentration_ci95_high.toExponential(2)}] cells/mL   (CV: +/-${s.poisson_cv_percent.toFixed(1)}%)`) + ") Tj");
-    lines.push("/F2 12 Tf 0 -22 Td (" + esc(`Viability: ${s.viability_percent.toFixed(1)}%   (Live: ${s.included_live}   |   Dead: ${s.included_dead}   |   Total: ${s.included_total})`) + ") Tj");
-    lines.push("/F1 10 Tf 0 -16 Td (" + esc(`Mean per 1x1 mm square: ${s.mean_per_large_square.toFixed(1)}   |   Dilution: ${s.dilution_factor}x   |   Chamber: ${s.chamber_type}`) + ") Tj");
+    lines.push("/F2 12 Tf 0 -22 Td (" + esc(viabilityOf(s) === null
+      ? `Viability: N/A (grayscale image)   (Total: ${s.included_total})`
+      : `Viability: ${s.viability_percent.toFixed(1)}%   (Live: ${s.included_live}   |   Dead: ${s.included_dead}   |   Total: ${s.included_total})`) + ") Tj");
+    lines.push("/F1 10 Tf 0 -16 Td (" + esc(`Mean per ${s.grid_mode === "center_5x5_1mm" ? "0.2x0.2" : "1x1"} mm square: ${s.mean_per_large_square.toFixed(1)}   |   Dilution: ${s.dilution_factor}x   |   Chamber: ${s.chamber_type}${analysis.params?.custom_depth_mm > 0 ? ` (${analysis.params.custom_depth_mm} mm)` : ""}`) + ") Tj");
     lines.push("/F1 9.5 Tf 0 -16 Td (" + esc(`Calibration: ${cal.px_per_micron.toFixed(4)} px/um   |   Focus: ${q.focus_score.toFixed(0)}   |   Glare: ${(q.glare_ratio * 100).toFixed(1)}%   |   Uniformity: ${Math.round(q.illumination_uniformity * 100)}%`) + ") Tj");
     if (notes) {
       lines.push("/F1 9.5 Tf 0 -16 Td (" + esc(`Notes: ${notes.slice(0, 110)}`) + ") Tj");
@@ -256,6 +471,8 @@ export async function buildPDFBlob(baseImage, analysis, { sampleName = "Sample",
     lines.push(`q ${dw.toFixed(1)} 0 0 ${dh.toFixed(1)} ${ix.toFixed(1)} ${iy.toFixed(1)} cm /Im0 Do Q`);
     const caption = fluor
       ? `Rings: ${fluor.channels.map((k) => `${{ GFP: "green", RFP: "red", CFP: "blue" }[k]} = ${k}+`).join(", ")}, split = positive for both, gray = unlabeled.`
+      : viabilityOf(s) === null
+      ? "Annotated micrograph: counted cells ringed. Top/left borders included; bottom/right excluded."
       : "Annotated micrograph: green = live, red = dead. Top/left borders included; bottom/right excluded.";
     lines.push("BT /F1 8.5 Tf 44 " + (iy - 16).toFixed(1) + " Td (" + esc(caption) + ") Tj ET");
   }

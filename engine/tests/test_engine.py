@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
+from PIL import Image
 from fastapi.testclient import TestClient
 
 from cytocount import (
@@ -18,7 +21,15 @@ from cytocount import (
     GridCalibration,
     GridMode,
 )
-from cytocount.export import export_detections_csv, export_pdf_report, export_summary_csv
+from cytocount.counting import pool_replicate_summaries
+from cytocount.export import (
+    export_bulk_summary_csv,
+    export_detections_csv,
+    export_pdf_report,
+    export_summary_csv,
+)
+from cytocount.grid import GridDetector
+from cytocount.models import CHAMBER_SPECS
 from cytocount.preprocessing import perspective_warp_rgb
 from cytocount.storage import SampleStore
 from cytocount.synthetic import build_benchmark_suite, generate_hemocytometer_image
@@ -111,7 +122,310 @@ def test_seeding_plan_math_and_feasibility():
     assert infeasible.feasible is False
 
 
+def make_cell(x: float, y: float, is_live: bool = True, **kw) -> DetectedCell:
+    return DetectedCell(
+        id=0, x=x, y=y, radius_px=4.0, diameter_um=8.0, area_px=50.0,
+        circularity=0.9, solidity=0.9, is_live=is_live, confidence=0.9, **kw,
+    )
+
+
+def make_calibration(mode: GridMode, ppm: float = 1.0, origin: float = 0.0) -> GridCalibration:
+    span = mode.squares_per_side * mode.square_um * ppm
+    return GridCalibration(
+        px_per_micron=ppm, grid_mode=mode, origin_x=origin, origin_y=origin, grid_width_px=span, grid_height_px=span,
+    )
+
+
+def summarize_5x5(counts, dilution=1.0, **params):
+    """One cell list from {small square index: count}, counted in 5x5 mode."""
+    cells = [
+        make_cell((idx % 5) * 200.0 + 100.0, (idx // 5) * 200.0 + 100.0)
+        for idx, n in counts.items() for _ in range(n)
+    ]
+    p = DetectionParams(grid_mode=GridMode.CENTER_5X5_SUBSQUARES, dilution_factor=dilution, **params)
+    return CountingEngine.summarize(cells, make_calibration(p.grid_mode), p, (1000, 1000), viability_available=True)
+
+
+@pytest.mark.parametrize("name,depth_mm,factor", [
+    ("neubauer_improved", 0.1, 1e4),
+    ("burker", 0.1, 1e4),
+    ("fuchs_rosenthal", 0.2, 5e3),
+    ("burker_turk", 0.1, 1e4),
+    ("malassez", 0.2, 5e3),
+    ("makler", 0.01, 1e5),
+    ("kova", 0.1, 1e4),
+    ("countess_3", 0.1, 1e4),
+])
+def test_chamber_depth_sets_concentration(name, depth_mm, factor):
+    chamber = ChamberType(name)
+    assert chamber.depth_mm == depth_mm and chamber.label
+    assert chamber.volume_factor_per_ml == pytest.approx(factor)
+    # 30 cells on 1 mm^2 at 2x dilution
+    summary = CountingEngine.summarize(
+        [make_cell(500.0, 500.0)] * 30,
+        make_calibration(GridMode.SINGLE_SQUARE_1MM),
+        DetectionParams(chamber_type=chamber, dilution_factor=2.0),
+        (1000, 1000),
+    )
+    assert summary.concentration_per_ml == pytest.approx(30 * factor * 2.0)
+
+
+def test_every_chamber_has_a_spec():
+    assert set(CHAMBER_SPECS) == set(ChamberType)
+
+
+def test_custom_depth_overrides_chamber_only_when_positive():
+    cells, cal = [make_cell(500.0, 500.0)] * 30, make_calibration(GridMode.SINGLE_SQUARE_1MM)
+
+    def conc(depth):
+        p = DetectionParams(chamber_type=ChamberType.MALASSEZ, custom_depth_mm=depth, dilution_factor=1.0)
+        s = CountingEngine.summarize(cells, cal, p, (1000, 1000))
+        return s.concentration_per_ml, s.chamber_depth_mm
+
+    assert conc(0.05) == (pytest.approx(30 * 2e4), 0.05)
+    for ignored in (None, 0.0, -0.1):
+        assert conc(ignored) == (pytest.approx(30 * 5e3), 0.2)
+
+
+def test_countess_3_preset_matches_instrument_volume():
+    p = DetectionParams(chamber_type=ChamberType.COUNTESS_3, dilution_factor=1.0)
+    assert (p.grid_mode, p.manual_px_per_micron) == (GridMode.FREE_FOV, 1.1481)
+    assert not p.enable_grid_suppression and not p.auto_deskew
+    assert DetectionParams(chamber_type=ChamberType.COUNTESS_3, manual_px_per_micron=0.9).manual_px_per_micron == 0.9
+    summary = CountingEngine.summarize(
+        [make_cell(10.0, 10.0)] * 100, make_calibration(GridMode.FREE_FOV, ppm=1.1481), p, (2592, 1944)
+    )
+    # The instrument itself reports 2,615.9 cells/mL per counted cell (0.3823 uL)
+    assert summary.concentration_per_ml == pytest.approx(100 * 2615.9, rel=1e-3)
+
+
+def test_params_round_trip_keeps_custom_squares_and_depth():
+    p = DetectionParams(
+        grid_mode=GridMode.CENTER_5X5_SUBSQUARES, selected_squares=[1, 2, 3], custom_depth_mm=0.02,
+    )
+    assert DetectionParams.from_dict(p.to_dict()) == p
+
+
+# ---- Center 5x5 mode ----
+
+
+def test_5x5_default_squares():
+    five = [0, 4, 12, 20, 24]
+    assert DetectionParams(grid_mode=GridMode.CENTER_5X5_SUBSQUARES).selected_squares == five
+    assert DetectionParams.from_dict({"grid_mode": "center_5x5_1mm"}).selected_squares == five
+    assert DetectionParams().selected_squares == [0, 2, 6, 8]
+    # A 3x3 selection left over from switching modes is not a choice of small squares, and vice versa
+    assert GridMode.CENTER_5X5_SUBSQUARES.resolve_selected_squares([0, 2, 6, 8]) == five
+    assert GridMode.FULL_GRID_3MM.resolve_selected_squares(five) == [0, 2, 6, 8]
+    assert GridMode.CENTER_5X5_SUBSQUARES.resolve_selected_squares([7, 99]) == [7]
+
+
+def test_5x5_concentration_math():
+    counts = {0: 20, 4: 24, 12: 22, 20: 18, 24: 21, 7: 50}  # square 7 is not selected
+    s = summarize_5x5(counts, dilution=200.0)
+    assert (s.included_total, s.total_count, s.squares_counted) == (105, 155, 5)
+    assert s.mean_per_large_square == pytest.approx(21.0)
+    assert s.concentration_per_ml == pytest.approx(21.0 / 4e-6 * 200.0)
+    assert s.concentration_per_ml == pytest.approx(105 * 5e4 * 200.0)
+    assert [q.index for q in s.per_square if q.selected] == [0, 4, 12, 20, 24]
+    # Half the depth, half the volume, twice the concentration
+    assert summarize_5x5(counts, 200.0, custom_depth_mm=0.05).concentration_per_ml == pytest.approx(105 * 1e5 * 200.0)
+    assert summarize_5x5(counts, selected_squares=[7]).concentration_per_ml == pytest.approx(50 * 2.5e5)
+
+
+def test_5x5_keeps_empty_squares_and_flags_outliers():
+    s = summarize_5x5({0: 30, 4: 30})
+    assert s.squares_counted == 5
+    assert s.mean_per_large_square == pytest.approx(12.0)
+
+    s = summarize_5x5({0: 20, 4: 24, 12: 22, 20: 18, 24: 200})
+    assert [q.index for q in s.per_square if q.is_outlier] == [24]
+    assert any("MAD outlier" in w for w in s.warnings)
+    assert s.squares_counted == 5  # flagged, still counted
+    assert s.concentration_per_ml == pytest.approx(284 * 5e4)
+
+
+def test_3x3_mode_still_excludes_outlier_squares():
+    cells = [
+        make_cell((idx % 3) * 1000.0 + 500.0, (idx // 3) * 1000.0 + 500.0)
+        for idx, n in {0: 20, 2: 24, 6: 22, 8: 200}.items() for _ in range(n)
+    ]
+    p = DetectionParams(grid_mode=GridMode.FULL_GRID_3MM, dilution_factor=1.0)
+    s = CountingEngine.summarize(cells, make_calibration(p.grid_mode), p, (3000, 3000))
+    assert s.squares_counted == 3 and s.concentration_per_ml == pytest.approx(22.0 * 1e4)
+
+
+def test_5x5_border_rule():
+    cal = make_calibration(GridMode.CENTER_5X5_SUBSQUARES, ppm=0.7, origin=50.0)
+    square = lambda u, v: CountingEngine.map_to_square(50.0 + 0.7 * u, 50.0 + 0.7 * v, cal)
+    for i in range(5):  # top/left edges belong to the square, for every small square
+        for j in range(5):
+            assert square(200.0 * j, 200.0 * i) == 5 * i + j
+    assert square(199.9, 0.0) == 0
+    assert square(-0.1, 0.0) is None and square(0.0, -0.1) is None
+    assert square(1000.0, 500.0) is None and square(500.0, 1000.0) is None
+
+
+def draw_rulings(x_um, y_um, px_per_um, origin, size=900):
+    """Flat-fielded luma with dark lines at the given positions."""
+    luma = 1.0 + np.random.default_rng(0).normal(0.0, 0.008, (size, size))
+    for v in x_um:
+        c = int(round(origin[0] + v * px_per_um))
+        luma[:, c - 1:c + 2] -= 0.22
+    for v in y_um:
+        r = int(round(origin[1] + v * px_per_um))
+        luma[r - 1:r + 2, :] -= 0.22
+    return luma.astype(np.float32)
+
+
+def calibrate(luma, mode, chamber=ChamberType.NEUBAUER_IMPROVED):
+    return GridDetector.analyze(luma, np.ones(luma.shape, bool), mode, chamber_type=chamber).calibration
+
+
+@pytest.mark.parametrize("lines_um", [
+    [0, 200, 400, 600, 800, 1000],
+    [0, 200, 400, 600, 800],            # right/bottom border not detected
+    [200, 400, 600, 800, 1000],         # left/top border not detected
+    [0, 200, 400, 600, 800, 1000, 1200],  # a line outside the center square
+    list(range(0, 1001, 50)),           # finest 0.05 mm rulings visible
+    [0, 1000],                          # only the outer frame visible
+])
+def test_5x5_grid_calibration(lines_um):
+    cal = calibrate(draw_rulings(lines_um, lines_um, 0.66, (120, 124)), GridMode.CENTER_5X5_SUBSQUARES)
+    assert cal.auto_detected
+    assert cal.px_per_micron == pytest.approx(0.66, rel=0.01)
+    assert cal.grid_width_px == pytest.approx(660.0, rel=0.01)
+    assert (cal.origin_x, cal.origin_y) == (pytest.approx(120.0, abs=4.0), pytest.approx(124.0, abs=4.0))
+
+
+@pytest.mark.parametrize("chamber,x_step,y_step", [
+    (ChamberType.NEUBAUER_IMPROVED, 250.0, 250.0),
+    (ChamberType.MAKLER, 100.0, 100.0),
+    (ChamberType.KOVA, 1000.0 / 3.0, 1000.0 / 3.0),
+    (ChamberType.MALASSEZ, 250.0, 200.0),
+    (ChamberType.MALASSEZ, 200.0, 250.0),
+])
+def test_chamber_specific_rulings_give_the_right_scale(chamber, x_step, y_step):
+    x_um, y_um = np.arange(0, 1000.1, x_step), np.arange(0, 1000.1, y_step)
+    cal = calibrate(draw_rulings(x_um, y_um, 0.7, (100, 100)), GridMode.SINGLE_SQUARE_1MM, chamber)
+    assert cal.auto_detected
+    assert cal.px_per_micron == pytest.approx(0.7, rel=0.015)
+
+
+# ---- Replicate pooling ----
+
+
+def photo_summary(live, dead=0, viability_available=True, dilution=2.0):
+    cells = [make_cell(500.0, 500.0, i < live) for i in range(live + dead)]
+    return CountingEngine.summarize(
+        cells, make_calibration(GridMode.SINGLE_SQUARE_1MM), DetectionParams(dilution_factor=dilution),
+        (1000, 1000), viability_available=viability_available,
+    )
+
+
+def test_pool_replicates_math():
+    pooled = pool_replicate_summaries([photo_summary(40, 10), photo_summary(50, 10), photo_summary(60, 10)], "HeLa")
+    assert (pooled["sample_name"], pooled["photo_count"]) == ("HeLa", 3)
+    assert (pooled["live"], pooled["dead"], pooled["total"]) == (150, 30, 180)
+    assert pooled["viability_percent"] == pytest.approx(100 * 150 / 180, abs=0.01)
+    # Photos hold 50, 60, 70 cells: mean 60, sample SD 10, each cell worth 2e4 cells/mL
+    assert pooled["concentration_per_ml"] == pytest.approx(1.2e6)
+    assert pooled["sd_per_ml"] == pytest.approx(2e5)
+    assert pooled["cv_percent"] == pytest.approx(100 / 6, abs=0.01)
+    # Equal photos: the CI is that of 180 pooled counts
+    half = 1.96 * 1.2e6 / math.sqrt(180)
+    assert (pooled["ci95_low"], pooled["ci95_high"]) == (pytest.approx(1.2e6 - half), pytest.approx(1.2e6 + half))
+    assert [p["total"] for p in pooled["per_photo"]] == [50, 60, 70]
+
+
+def test_pool_replicates_outliers_blanks_and_gray_photos():
+    pooled = pool_replicate_summaries([photo_summary(n) for n in (50, 54, 52, 48, 200)])
+    assert pooled["outlier_photos"] == [4]
+    assert [p["is_outlier"] for p in pooled["per_photo"]] == [False] * 4 + [True]
+    assert pooled["concentration_per_ml"] == pytest.approx(80.8 * 2e4)  # flagged, not dropped
+    assert pooled["concentration_per_ml_without_outliers"] == pytest.approx(51 * 2e4)
+
+    assert pool_replicate_summaries([photo_summary(0), photo_summary(40)])["concentration_per_ml"] == pytest.approx(4e5)
+
+    single = pool_replicate_summaries([photo_summary(40)])
+    assert single["sd_per_ml"] is None and single["cv_percent"] is None
+
+    mixed = pool_replicate_summaries([photo_summary(30, 10), photo_summary(40, viability_available=False)])
+    assert mixed["viability_available"] and mixed["viability_percent"] == pytest.approx(75.0)
+    gray = pool_replicate_summaries([photo_summary(40, viability_available=False)] * 2)
+    assert not gray["viability_available"] and gray["viability_percent"] is None
+
+    with pytest.raises(ValueError):
+        pool_replicate_summaries([])
+
+
 # ---- CV Engine End-to-End Tests ----
+
+
+def test_grayscale_image_has_no_viability():
+    sc = generate_hemocytometer_image(width=512, height=512, num_live=20, num_dead=6, clump_pairs=0, seed=3)
+    params = DetectionParams(grid_mode=sc.grid_mode)
+    color = CellDetector.analyze_image(sc.image, params)
+    assert color.summary.viability_available and color.summary.dead_count > 0
+
+    gray = CellDetector.analyze_image(sc.image.convert("L"), params)
+    assert gray.summary.total_count > 0
+    assert gray.summary.viability_available is False
+    assert any("Viability unavailable" in w for w in gray.summary.warnings)
+    # Recounting from the saved cells, as /api/recompute does, keeps the flag
+    for res in (color, gray):
+        again = CountingEngine.summarize(res.cells, res.calibration, params, sc.image.size)
+        assert again.viability_available is res.summary.viability_available
+
+    row = next(csv.DictReader(io.StringIO(export_summary_csv(gray.to_api_dict()))))
+    assert row["viability_percent"] == ""
+    assert export_pdf_report(gray.to_api_dict()).startswith(b"%PDF-")
+
+
+def test_one_colored_cell_makes_viability_available():
+    rgb = np.full((300, 300, 3), 200, np.uint8)
+    yy, xx = np.mgrid[:300, :300]
+    rgb[np.hypot(xx - 150, yy - 150) < 8] = (60, 80, 150)
+    params = DetectionParams(grid_mode=GridMode.FREE_FOV, manual_px_per_micron=1.0)
+    assert CellDetector.analyze_image(Image.fromarray(rgb), params).summary.viability_available
+
+
+@pytest.mark.parametrize("size_um,seed", [((7.0, 9.0), 1), ((12.0, 19.0), 2)])
+def test_live_diameter_matches_truth(size_um, seed):
+    sc = generate_hemocytometer_image(cell_diameter_um_range=size_um, num_live=60, num_dead=0, clump_pairs=5, seed=seed)
+    res = CellDetector.analyze_image(sc.image, DetectionParams(grid_mode=sc.grid_mode))
+    ratios = []
+    for g in sc.ground_truth:
+        c = min(res.cells, key=lambda c: math.hypot(c.x - g.x, c.y - g.y))
+        if math.hypot(c.x - g.x, c.y - g.y) < 0.5 * g.radius_px:
+            ratios.append(c.diameter_um / (2 * g.radius_px / sc.px_per_micron))
+    assert len(ratios) >= 0.75 * len(sc.ground_truth)  # small cells are not gated away
+    assert np.median(ratios) == pytest.approx(1.0, abs=0.12)
+
+
+def halo_cells(centers, size=400, radius=13.0):
+    """Gray cells with a small bright core and a wide dark rim, as in Countess captures."""
+    yy, xx = np.mgrid[:size, :size]
+    img = np.full((size, size), 150.0)
+    for x, y in centers:
+        d = np.hypot(xx - x, yy - y) / radius
+        img += 70.0 * np.exp(-((d / 0.45) ** 2)) - 65.0 * np.exp(-(((d - 0.9) / 0.22) ** 2))
+    img += np.random.default_rng(0).normal(0.0, 1.5, img.shape)
+    return Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
+
+
+@pytest.mark.parametrize("gap,max_ghosts", [(25.0, 0), (28.0, 4), (31.0, 1)])
+def test_ghosts_beside_halo_cells_are_bounded(gap, max_ghosts):
+    """Known limit: a few ghosts remain in some gaps. Before outer-radius suppression: 7, 11 and 8."""
+    centers = [(80.0, 80.0), (80.0 + gap, 80.0)]                                         # doublet
+    centers += [(230.0, 80.0), (230.0 + gap, 80.0), (230.0 + gap / 2, 80.0 + 0.866 * gap)]  # triplet
+    centers += [(80.0 + 0.8 * gap * i, 200.0 + 0.6 * gap * i) for i in range(4)]         # chain
+    centers += [(300.0, 300.0)]                                                          # single
+    params = DetectionParams(chamber_type=ChamberType.COUNTESS_3)
+    res = CellDetector.analyze_image(halo_cells(centers), params)
+    assert len(centers) <= len(res.cells) <= len(centers) + max_ghosts
+    for x, y in centers:
+        assert min(math.hypot(c.x - x, c.y - y) for c in res.cells) < 4.0
 
 
 def test_blank_control_zero_false_positives():
@@ -154,6 +468,30 @@ def test_perspective_warp_preserves_dimensions():
     assert warped.size == (300, 300)
 
 
+def test_ghost_rules(monkeypatch):
+    """Cells listed as (x, core contrast, outer radius in px) at 1 px/um."""
+    def survivors(*cells):
+        objs = [make_cell(x, 0.0, core_contrast=c) for x, c, _ in cells]
+        monkeypatch.setattr(CellDetector, "_outer_radii", staticmethod(lambda *a: np.array([o for *_, o in cells])))
+        kept = CellDetector._refine_live_cells(objs, np.ones((4, 4)), 1.0, 1.0, 1.0, DetectionParams())
+        return sorted(c.x for c in kept)
+
+    assert survivors((0, 0.5, 10), (6, 0.4, 10)) == [0]          # second hit inside the same cell
+    assert survivors((0, 0.5, 10), (15, 0.1, 10)) == [0]         # faint hit beside a strong cell
+    assert survivors((0, 0.5, 10), (15, 0.3, 10)) == [0, 15]     # real touching neighbor
+    assert survivors((0, 0.5, 10), (40, 0.05, 10)) == [0, 40]    # faint but isolated
+    assert survivors((0, 0.5, 10), (13, 0.4, 4.0)) == [0, 13]    # small real cell (6.7 um) beside a big one
+    assert survivors((0, 0.5, 10), (40, 0.4, 3.0)) == [0]        # 5 um: below min_cell_diameter_um
+
+
+def test_rim_fragments_never_remove_stained_cells():
+    live = [make_cell(0.0, 0.0, outer_radius_px=10.0)]
+    unstained_near, unstained_far = make_cell(14.0, 0.0), make_cell(16.0, 0.0)
+    stained_near = make_cell(12.0, 0.0, is_live=False)
+    kept = CellDetector._drop_rim_fragments([unstained_near, unstained_far, stained_near], live)
+    assert kept == [unstained_far, stained_near]
+
+
 # ---- Storage & Export Tests ----
 
 
@@ -187,6 +525,39 @@ def test_csv_and_pdf_exports():
     pdf_bytes = export_pdf_report(api_dict, image=sc.image, sample_name="Test1")
     assert pdf_bytes.startswith(b"%PDF-")
     assert len(pdf_bytes) > 2000
+
+
+def test_bulk_csv_accepts_every_record_shape(tmp_path: Path):
+    header = [
+        "sample_name", "created_at", "project", "operator", "chamber_type", "grid_mode", "dilution_factor",
+        "total", "live", "dead", "viability_percent", "concentration_per_ml", "ci95_low", "ci95_high",
+        "cv_percent", "notes",
+    ]
+    summary = photo_summary(40, 10)
+    gray = photo_summary(40, viability_available=False).to_dict()
+    db = SampleStore(tmp_path / "bulk.db")
+    analysis = {"summary": summary.to_dict(), "quality": {"qc_status": "pass"}, "image_width": 1, "image_height": 1}
+    stored = db.get_sample(db.save_sample(analysis, name="Stored", project="P")["id"])
+    tricky = 'say "hi", bye\nline 2'
+    text = export_bulk_summary_csv([
+        {"sample_name": tricky, "summary": summary.to_dict(), "notes": "=ok, µL"},
+        pool_replicate_summaries([summary, summary], "Pooled"),
+        stored,
+        {"sample_name": "Gray", "chamber_type": ChamberType.MAKLER, "summary": gray},
+        {},
+    ])
+    assert text.count("\r\n") == 6  # RFC 4180 line endings; the embedded newline stays as it was
+    rows = list(csv.reader(io.StringIO(text, newline="")))
+    assert rows[0] == header and all(len(r) == len(header) for r in rows)
+    nested, pooled, saved, gray_row, empty = (dict(zip(header, r)) for r in rows[1:])
+    assert nested["sample_name"] == tricky and nested["notes"] == "=ok, µL"
+    for row, total in ((nested, "50"), (pooled, "100"), (saved, "50")):
+        assert (row["total"], row["viability_percent"], float(row["concentration_per_ml"])) == (total, "80.0", 1e6)
+        assert float(row["ci95_low"]) < 1e6 < float(row["ci95_high"])
+    assert (saved["sample_name"], saved["project"], saved["cv_percent"]) == ("Stored", "P", "14.14")
+    assert (gray_row["viability_percent"], gray_row["chamber_type"]) == ("", "makler")
+    assert set(empty.values()) == {""}
+    assert export_bulk_summary_csv([]).strip() == ",".join(header)
 
 
 # ---- FastAPI Integration Tests ----
