@@ -8,7 +8,7 @@
 
 <br />
 
-![CytoCount commercial preview](docs/assets/cytocount-demo.gif)
+![CytoCount commercial preview](docs/assets/cytocount-demo.webp)
 
 </div>
 
