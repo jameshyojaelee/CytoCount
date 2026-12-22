@@ -57,12 +57,12 @@ public struct ThemePalette {
 public final class ThemeManager: ObservableObject {
     public static let shared = ThemeManager()
 
-    @AppStorage("cytocount.appearance") private var storedTheme: String = AppTheme.system.rawValue {
+    @AppStorage("cytocount.appearance") private var storedTheme: String = AppTheme.dark.rawValue {
         didSet { objectWillChange.send() }
     }
 
     public var current: AppTheme {
-        get { AppTheme(rawValue: storedTheme) ?? .system }
+        get { AppTheme(rawValue: storedTheme) ?? .dark }
         set { storedTheme = newValue.rawValue }
     }
 

@@ -132,7 +132,7 @@ function init() {
 
 function initTheme() {
   const saved = localStorage.getItem("cytocount-theme");
-  applyTheme(saved === "dark" ? "dark" : "light");
+  applyTheme(saved === "light" ? "light" : "dark");
 }
 
 function applyTheme(theme) {
