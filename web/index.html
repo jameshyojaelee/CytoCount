@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-mode="brightfield">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
@@ -25,14 +25,19 @@
       </div>
 
       <div class="topbar-center">
+        <div class="segmented" role="radiogroup" aria-label="Mode">
+          <button class="seg-btn active" data-mode-set="brightfield" role="radio" aria-checked="true">Brightfield</button>
+          <button class="seg-btn" data-mode-set="fluorescence" role="radio" aria-checked="false">Fluorescence</button>
+        </div>
         <label class="btn btn-primary" for="fileInput">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span>Open</span>
         </label>
-        <input id="fileInput" type="file" accept="image/*" hidden />
+        <input id="fileInput" type="file" accept="image/*,.tif,.tiff" multiple hidden />
+        <input id="channelFileInput" type="file" accept="image/*,.tif,.tiff" hidden />
         <input id="nativeCameraInput" type="file" accept="image/*" capture="environment" hidden />
 
-        <button id="cameraBtn" class="btn btn-secondary" title="Take photo">
+        <button id="cameraBtn" class="btn btn-secondary bf-only" title="Take photo">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
           <span>Camera</span>
         </button>
@@ -75,7 +80,18 @@
     <main class="workbench">
       <section class="stage-pane" id="dropZone">
         <div class="empty-stage" id="emptyStage">
-          <div class="empty-card">
+          <div class="empty-card fl-only">
+            <svg class="empty-icon" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+              <circle cx="9" cy="10" r="5.5"/><circle cx="15" cy="10" r="5.5"/><circle cx="12" cy="15" r="5.5"/>
+            </svg>
+            <h1>Open fluorescence images</h1>
+            <p>Drop brightfield and GFP, RFP, or CFP images together. Countess TIFFs, PNG, and JPEG all work.</p>
+            <div class="empty-actions">
+              <label class="btn btn-primary btn-lg" for="fileInput">Open Images</label>
+              <button class="btn btn-secondary btn-lg" id="loadFluorDemoBtn">Sample (GFP + RFP)</button>
+            </div>
+          </div>
+          <div class="empty-card bf-only">
             <svg class="empty-icon" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
               <rect x="3" y="3" width="18" height="18" rx="2.5"/>
               <path d="M9 3v18M15 3v18M3 9h18M3 15h18" stroke-opacity="0.45"/>
@@ -115,11 +131,12 @@
               <div class="dropdown-menu dropdown-menu-right layer-menu" id="layerMenu">
                 <div class="menu-section-title">Overlay</div>
                 <label class="toggle-row"><input type="checkbox" id="layerDetections" checked /><span>Cells</span></label>
+                <label class="toggle-row fl-only"><input type="checkbox" id="layerNegative" checked /><span>Unlabeled cells</span></label>
                 <label class="toggle-row"><input type="checkbox" id="layerGrid" checked /><span>Grid lines</span></label>
-                <label class="toggle-row"><input type="checkbox" id="layerClumps" /><span>Split clumps</span></label>
+                <label class="toggle-row bf-only"><input type="checkbox" id="layerClumps" /><span>Split clumps</span></label>
                 <label class="toggle-row"><input type="checkbox" id="layerExcluded" checked /><span>Outside-grid cells</span></label>
-                <div class="menu-section-title">Channel</div>
-                <div class="radio-stack">
+                <div class="menu-section-title bf-only">Channel</div>
+                <div class="radio-stack bf-only">
                   <label class="toggle-row"><input type="radio" name="underlay" value="original" checked /><span>Original</span></label>
                   <label class="toggle-row"><input type="radio" name="underlay" value="flat_luma" /><span>Flat-fielded</span></label>
                   <label class="toggle-row"><input type="radio" name="underlay" value="blue_map" /><span>Trypan blue</span></label>
@@ -134,15 +151,15 @@
           <div class="cursor-pill mono" id="cursorPill">0, 0 px</div>
 
           <div class="tool-dock" role="toolbar" aria-label="Tools">
-            <button class="tool-btn active" data-tool="toggle" title="Click cell to switch live/dead (1)">Toggle</button>
+            <button class="tool-btn active" data-tool="toggle" title="Click cell to switch live/dead (1)"><span class="bf-only">Toggle</span><span class="fl-only">Select</span></button>
             <button class="tool-btn" data-tool="add_live" title="Add live cell (2)">
-              <span class="tool-dot live"></span>Add Live
+              <span class="tool-dot live bf-only"></span><span class="bf-only">Add Live</span><span class="fl-only">Add</span>
             </button>
-            <button class="tool-btn" data-tool="add_dead" title="Add dead cell (3)">
+            <button class="tool-btn bf-only" data-tool="add_dead" title="Add dead cell (3)">
               <span class="tool-dot dead"></span>Add Dead
             </button>
             <button class="tool-btn" data-tool="lasso" title="Click or draw loop to remove (4)">Erase</button>
-            <button class="tool-btn" data-tool="calibrate" title="Adjust counting box (5)">Grid</button>
+            <button class="tool-btn bf-only" data-tool="calibrate" title="Adjust counting box (5)">Grid</button>
             <div class="dock-sep"></div>
             <button class="tool-btn icon-only" id="undoBtn" disabled title="Undo (Cmd+Z)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
@@ -152,10 +169,11 @@
             </button>
           </div>
 
-          <div class="analyzing-overlay hidden" id="analyzingOverlay">
-            <div class="spinner"></div>
-            <span>Counting…</span>
-          </div>
+        </div>
+
+        <div class="analyzing-overlay hidden" id="analyzingOverlay">
+          <div class="spinner"></div>
+          <span>Counting…</span>
         </div>
       </section>
 
@@ -177,17 +195,23 @@
                 </div>
                 <div class="ci-row mono" id="concCI">95% CI —</div>
               </div>
-              <div class="viab-block">
+              <div class="viab-block fl-only">
+                <div class="field-caption" id="flTotalCaption">Cells</div>
+                <div class="viab-value mono" id="flTotal">—</div>
+              </div>
+              <div class="viab-block bf-only">
                 <div class="field-caption">Viability</div>
                 <div class="viab-value mono" id="viabValue">—%</div>
               </div>
             </div>
 
-            <div class="viab-bar-track" aria-hidden="true">
+            <div class="viab-bar-track bf-only" aria-hidden="true">
               <div class="viab-bar-fill" id="viabBarFill" style="width: 0%;"></div>
             </div>
 
-            <div class="counts-strip">
+            <div class="counts-strip fl-strip fl-only" id="flStrip"></div>
+            <div class="kv-list fl-only" id="flCombos"></div>
+            <div class="counts-strip bf-only">
               <div class="stat-item">
                 <span class="stat-label"><span class="dot live"></span>Live</span>
                 <span class="stat-num mono" id="liveCount">0</span>
@@ -207,6 +231,33 @@
             </div>
           </div>
 
+          <div class="section-block fl-only">
+            <div class="section-title">Images</div>
+            <div class="channel-list" id="channelList"></div>
+            <div class="slider-field" id="bfOpacityField">
+              <div class="slider-head"><span>Brightfield opacity</span><span class="mono" id="bfOpacityVal">45%</span></div>
+              <input id="bfOpacitySlider" type="range" min="0" max="1" step="0.01" value="0.45" aria-label="Brightfield opacity" />
+            </div>
+          </div>
+
+          <div class="section-block fl-only hidden" id="thresholdBlock">
+            <div class="section-title">Thresholds</div>
+            <div id="thresholdList"></div>
+            <div class="warnings-list" id="flWarnings"></div>
+          </div>
+
+          <div class="section-block fl-only">
+            <div class="section-head">
+              <span class="section-title">Scale</span>
+              <span class="muted" id="scaleSource">Not set</span>
+            </div>
+            <div class="scale-row">
+              <input id="scaleInput" type="number" min="0.02" max="50" step="0.001" placeholder="—" class="chip-num-input mono" aria-label="Image scale in pixels per micron" />
+              <span class="muted">px/µm at full image size</span>
+            </div>
+            <p class="hint-text" id="scaleHint">Cell size limits and concentration need the image scale.</p>
+          </div>
+
           <div class="section-block">
             <div class="section-head">
               <span class="section-title">Dilution</span>
@@ -221,7 +272,7 @@
             </div>
           </div>
 
-          <div class="section-block" id="squareCard">
+          <div class="section-block bf-only" id="squareCard">
             <div class="section-head">
               <span class="section-title">Grid</span>
               <span class="muted" id="gridModeBadge">1×1 mm</span>
@@ -230,7 +281,7 @@
             <p class="hint-text">Top and left borders included; bottom and right excluded.</p>
           </div>
 
-          <div class="section-block">
+          <div class="section-block bf-only">
             <div class="section-head">
               <span class="section-title">Image check</span>
               <span class="status-text" id="qcBadge">Ready</span>
@@ -256,7 +307,7 @@
         </div>
 
         <div class="tab-panel" id="tab-params">
-          <div class="section-block">
+          <div class="section-block bf-only">
             <div class="section-title">Presets</div>
             <div class="preset-grid">
               <button class="preset-btn active" data-preset="standard_10x">
@@ -314,13 +365,13 @@
               </div>
             </div>
 
-            <div class="slider-field">
+            <div class="slider-field bf-only">
               <div class="slider-head"><span>Trypan blue cutoff (b*)</span><span class="mono" id="blueLabVal">-4.5</span></div>
               <input id="blueLabSlider" type="range" min="-18" max="-1" step="0.5" value="-4.5" />
             </div>
 
             <label class="toggle-row"><input id="splitClumpsToggle" type="checkbox" checked /><span>Split touching cells</span></label>
-            <label class="toggle-row"><input id="gridSuppressToggle" type="checkbox" checked /><span>Suppress grid lines</span></label>
+            <label class="toggle-row bf-only"><input id="gridSuppressToggle" type="checkbox" checked /><span>Suppress grid lines</span></label>
 
             <button id="reanalyzeBtn" class="btn btn-primary btn-full" disabled>Recount</button>
           </div>
@@ -355,7 +406,7 @@
                 <label class="field-label">Extra (%)</label>
                 <input id="seedOverageInput" class="text-input mono" type="number" value="10" min="0" max="50" step="5" />
               </div>
-              <div style="display:flex;align-items:flex-end;padding-bottom:6px;">
+              <div class="bf-only" style="display:flex;align-items:flex-end;padding-bottom:6px;">
                 <label class="toggle-row"><input id="seedLiveOnly" type="checkbox" checked /><span>Live cells only</span></label>
               </div>
             </div>

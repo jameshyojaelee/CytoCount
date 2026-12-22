@@ -18,14 +18,30 @@ jobs:
         run: .venv/bin/pytest -v
       - name: Run 8-scenario CV benchmark
         run: PYTHONPATH=engine .venv/bin/python engine/benchmarks/run_benchmark.py
+      - name: Verify Web PWA JS engine & fluorescence modules
+        run: |
+          node --check web/engine/cv-core.js
+          node --check web/engine/fluorescence.js
+          node --check web/engine/tiff-decoder.js
+          node --check web/engine/worker.js
+          node --check web/app.js
+          node --check web/export.js
+          node --check web/db.js
+          node --check web/sw.js
+          make test-js
+          node --input-type=module -e "import { runFluorescenceTask } from './web/engine/fluorescence.js'; const { data } = runFluorescenceTask('fluorescence_demo', { params: {} }); if (data.result.summary.fluorescence.total !== data.result.demo_meta.gt_count) process.exit(1); console.log('FL JS OK:', data.result.summary.fluorescence.total, 'cells');"
 
   swift-core-and-ios:
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Verify Swift CytoCountCore (release)
         run: cd Packages/CytoCountCore && swift run -c release CytoCountSelfTest
       - name: Generate and build iOS CytoCount app
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew install xcodegen || true
           xcodegen generate

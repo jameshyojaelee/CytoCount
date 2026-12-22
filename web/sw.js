@@ -1,4 +1,4 @@
-const CACHE_NAME = "cytocount-v2.0.1";
+const CACHE_NAME = "cytocount-v2.1.0";
 const ASSETS = [
   "./",
   "./index.html",
@@ -10,6 +10,8 @@ const ASSETS = [
   "./icon.svg",
   "./engine/cv-core.js",
   "./engine/worker.js",
+  "./engine/tiff-decoder.js",
+  "./engine/fluorescence.js",
 ];
 
 self.addEventListener("install", (event) => {

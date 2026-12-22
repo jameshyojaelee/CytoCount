@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 from scipy import ndimage
+from scipy.spatial import cKDTree
 from skimage.segmentation import watershed
 
 from .counting import CountingEngine
@@ -692,17 +693,25 @@ class CellDetector:
             return cells
         # Prioritize higher confidence, with slight preference for watershed-refined / higher contrast detections
         ordered = sorted(cells, key=lambda c: (c.confidence, abs(c.core_contrast)), reverse=True)
+        coords = np.array([(c.x, c.y) for c in ordered], dtype=np.float64)
+        radii = np.array([c.radius_px for c in ordered], dtype=np.float64)
+        max_r = float(np.max(radii))
+        tree = cKDTree(coords)
+        suppressed = np.zeros(len(ordered), dtype=bool)
         kept: List[DetectedCell] = []
-        for cand in ordered:
-            suppress = False
-            for k in kept:
-                d = float(np.hypot(cand.x - k.x, cand.y - k.y))
-                min_r = min(cand.radius_px, k.radius_px)
-                if d < min_r * 0.72 or CellDetector._circle_iou(cand, k) >= iou_threshold:
-                    suppress = True
-                    break
-            if not suppress:
-                kept.append(cand)
+        for idx, cand in enumerate(ordered):
+            if suppressed[idx]:
+                continue
+            kept.append(cand)
+            search_r = cand.radius_px + max_r
+            for nbr in tree.query_ball_point(coords[idx], search_r):
+                if nbr <= idx or suppressed[nbr]:
+                    continue
+                other = ordered[nbr]
+                d = float(np.hypot(cand.x - other.x, cand.y - other.y))
+                min_r = min(cand.radius_px, other.radius_px)
+                if d < min_r * 0.72 or CellDetector._circle_iou(cand, other) >= iou_threshold:
+                    suppressed[nbr] = True
         return kept
 
     @staticmethod

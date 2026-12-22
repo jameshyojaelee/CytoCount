@@ -2,6 +2,7 @@
  * CytoCount Web Worker — Runs CV analysis off the main UI thread.
  */
 import { analyzeRGBA, generateSyntheticSlide, DEMO_PRESETS } from "./cv-core.js";
+import { FLUORESCENCE_TASKS, runFluorescenceTask } from "./fluorescence.js";
 
 self.onmessage = (e) => {
   const { id, type, payload } = e.data;
@@ -29,6 +30,9 @@ self.onmessage = (e) => {
         { id, ok: true, result: res, imageBuffer: slide.rgba.buffer, width: slide.width, height: slide.height },
         transfer
       );
+    } else if (FLUORESCENCE_TASKS.has(type)) {
+      const { data, transfer } = runFluorescenceTask(type, payload);
+      self.postMessage({ id, ok: true, data }, transfer);
     }
   } catch (err) {
     self.postMessage({ id, ok: false, error: err?.message || String(err) });

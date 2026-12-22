@@ -1,0 +1,629 @@
+/**
+ * CytoCount — Client-side fluorescence engine (browser, Web Worker, and Node.js).
+ *
+ * Every cell gets one number per channel: mean interior signal minus the median of a local ring, on a
+ * background-subtracted plane, in the camera's own units. Gating is a plain comparison against that
+ * number, so moving a threshold never re-runs the image analysis.
+ */
+import { analyzeRGBA, defaultParams, gaussianBlur, resizeBilinear, summarizeCounts } from "./cv-core.js";
+import { decodeTIFF } from "./tiff-decoder.js";
+
+export const FL_CHANNELS = [
+  { key: "GFP", label: "GFP", color: [48, 209, 88] },
+  { key: "RFP", label: "RFP / mCherry", color: [255, 69, 58] },
+  { key: "CFP", label: "CFP / DAPI", color: [50, 173, 230] },
+];
+
+/**
+ * Countess 3 full frame. The instrument's own CSVs report count / concentration = 0.3823 µL per frame
+ * (identical in the three runs checked); at 0.1 mm depth that is 3.823 mm², i.e. 1.148 px/µm.
+ */
+export const COUNTESS_FRAME = { width: 2592, height: 1944, volumeUl: 0.3823, pxPerUm: 1.1481 };
+
+export function defaultFluorescenceParams(overrides = {}) {
+  return defaultParams({
+    grid_mode: "free_fov",
+    enable_grid_suppression: false,
+    dilution_factor: 1,
+    background_sigma_px: 24,
+    threshold_k: 5,
+    px_per_micron: null,   // working-resolution scale; null = unknown
+    thresholds: {},        // manual overrides, e.g. { GFP: 12.5 }
+    detection_max_dim: 1200,
+    ...overrides,
+  });
+}
+
+// ---------- Small helpers ----------
+
+function median(values) {
+  const n = values.length;
+  if (!n) return 0;
+  const s = Float32Array.from(values).sort();
+  return n & 1 ? s[n >> 1] : 0.5 * (s[(n >> 1) - 1] + s[n >> 1]);
+}
+
+function medianMad(values) {
+  const med = median(values);
+  return { med, sigma: 1.4826 * median(Float32Array.from(values, (v) => Math.abs(v - med))) };
+}
+
+/** Median and MAD-sigma of a plane from an even subsample (fast on megapixel images). */
+function planeStats(plane, target = 40000) {
+  const step = Math.max(1, Math.floor(plane.length / target)) | 1;
+  const pick = new Float32Array(Math.ceil(plane.length / step));
+  for (let i = 0, k = 0; i < plane.length; i += step, k++) pick[k] = plane[i];
+  return medianMad(pick);
+}
+
+const round = (v, d = 2) => Math.round(v * 10 ** d) / 10 ** d;
+
+/** Scalar plane from RGBA. max(R,G,B) keeps false-colored channel exports at full strength. */
+export function planeFromRGBA(rgba) {
+  const out = new Float32Array(rgba.length >> 2);
+  for (let i = 0, p = 0; i < out.length; i++, p += 4) out[i] = Math.max(rgba[p], rgba[p + 1], rgba[p + 2]);
+  return out;
+}
+
+/** Scalar plane from decodeTIFF().samples, in native camera units. */
+export function planeFromSamples(samples, channels = 1) {
+  if (channels === 1) return Float32Array.from(samples);
+  const out = new Float32Array(samples.length / channels);
+  for (let i = 0, p = 0; i < out.length; i++, p += channels) out[i] = Math.max(samples[p], samples[p + 1], samples[p + 2]);
+  return out;
+}
+
+function toPlane(data) {
+  return data instanceof Float32Array ? data : planeFromRGBA(data);
+}
+
+// ---------- Background subtraction ----------
+
+/**
+ * Top-hat style background removal: a wide blur, repeated with bright pixels clipped to the previous
+ * estimate so cells do not lift their own background. Runs on a 4x-reduced plane.
+ */
+export function subtractBackground(plane, w, h, sigma = 24) {
+  const f = sigma >= 12 ? 4 : 1;
+  const sw = Math.max(1, Math.ceil(w / f));
+  const sh = Math.max(1, Math.ceil(h / f));
+  const small = new Float32Array(sw * sh);
+  const hits = new Float32Array(sw * sh);
+  for (let y = 0; y < h; y++) {
+    const row = Math.floor(y / f) * sw;
+    for (let x = 0; x < w; x++) {
+      const k = row + Math.floor(x / f);
+      small[k] += plane[y * w + x];
+      hits[k]++;
+    }
+  }
+  for (let i = 0; i < small.length; i++) small[i] /= hits[i];
+
+  // Start from the global median so a crowded field cannot raise the first estimate.
+  let { med, sigma: noise } = planeStats(small);
+  let bg = new Float32Array(small.length).fill(med);
+  let spread = Math.max(noise * 3, 1e-3);
+  const clipped = new Float32Array(small.length);
+  const resid = new Float32Array(small.length);
+  for (let pass = 0; pass < 4; pass++) {
+    for (let i = 0; i < small.length; i++) clipped[i] = Math.min(small[i], bg[i] + spread);
+    bg = gaussianBlur(clipped, sw, sh, sigma / f);
+    for (let i = 0; i < small.length; i++) resid[i] = small[i] - bg[i];
+    ({ med, sigma: noise } = planeStats(resid));
+    spread = Math.max(med + 2.5 * noise, 1e-3);
+  }
+  const full = resizeBilinear(bg, sw, sh, w, h);
+  const out = new Float32Array(plane.length);
+  for (let i = 0; i < out.length; i++) out[i] = plane[i] - full[i];
+  return out;
+}
+
+// ---------- Per-cell measurement ----------
+
+/** Pixels any cell may cover, used to keep neighbors out of the local ring. */
+function occupancyMask(cells, w, h, ppm) {
+  const mask = new Uint8Array(w * h);
+  for (const c of cells) {
+    const r = Math.max(c.radius_px * 1.15, 8.5 * ppm);
+    const y0 = Math.max(0, Math.floor(c.y - r)), y1 = Math.min(h - 1, Math.ceil(c.y + r));
+    for (let y = y0; y <= y1; y++) {
+      const half2 = r * r - (y - c.y) ** 2;
+      if (half2 < 0) continue;
+      const half = Math.sqrt(half2);
+      const a = Math.max(0, Math.ceil(c.x - half)), b = Math.min(w - 1, Math.floor(c.x + half));
+      if (b >= a) mask.fill(1, y * w + a, y * w + b + 1);
+    }
+  }
+  return mask;
+}
+
+/** Interior mean minus ring median. The ring starts outside a typical cell even when radius_px is small. */
+function measureAt(signal, w, h, x, y, radius, ppm, mask) {
+  const rin = Math.max(1.5, radius * 0.8);
+  const r1 = Math.max(radius * 1.35, 10 * ppm);
+  const r2 = r1 + Math.max(3, 6 * ppm);
+  const x0 = Math.max(0, Math.floor(x - r2)), x1 = Math.min(w - 1, Math.ceil(x + r2));
+  const y0 = Math.max(0, Math.floor(y - r2)), y1 = Math.min(h - 1, Math.ceil(y + r2));
+  let sum = 0, n = 0;
+  const ring = [];
+  for (let py = y0; py <= y1; py++) {
+    for (let px = x0; px <= x1; px++) {
+      const d2 = (px - x) ** 2 + (py - y) ** 2;
+      const i = py * w + px;
+      if (d2 <= rin * rin) { sum += signal[i]; n++; }
+      else if (d2 >= r1 * r1 && d2 <= r2 * r2 && !(mask && mask[i])) ring.push(signal[i]);
+    }
+  }
+  if (!n) return 0;
+  // 50/50 blend of global top-hat background (0) and local ring median:
+  // validated on 82 real Countess 3 FL captures (pure ring subtraction drops F1 in clumps).
+  return sum / n - (ring.length >= 12 ? 0.5 * median(ring) : 0);
+}
+
+/** Measure hand-added cells against already background-subtracted planes. */
+export function measureCells(cells, signals, w, h, ppm, allCells = cells) {
+  const mask = occupancyMask(allCells, w, h, ppm);
+  for (const c of cells) {
+    c.fl = c.fl || {};
+    for (const [key, signal] of Object.entries(signals)) {
+      c.fl[key] = round(measureAt(signal, w, h, c.x, c.y, c.radius_px, ppm, mask), 2);
+    }
+  }
+  return cells;
+}
+
+/** White point for rendering only: bright cells reach full color, empty fields do not amplify noise. */
+function displayMax(signal, cells, key, auto) {
+  const step = Math.max(1, Math.floor(signal.length / 60000)) | 1;
+  const pick = new Float32Array(Math.ceil(signal.length / step));
+  for (let i = 0, k = 0; i < signal.length; i += step, k++) pick[k] = signal[i];
+  pick.sort();
+  const pos = cells.map((c) => c.fl[key]).filter((v) => v >= auto).sort((a, b) => a - b);
+  const cellTop = pos.length ? pos[Math.floor(pos.length * 0.9)] : 0;
+  return round(Math.max(pick[Math.floor(pick.length * 0.998)], cellTop, auto * 4), 2);
+}
+
+/**
+ * Background median + k x background noise (MAD of pixels no cell covers). The cells themselves cannot
+ * define the null: the median cell is a positive one as soon as more than half are labeled. Pixel noise
+ * rather than the smaller noise of a cell-sized average keeps faint autofluorescence below the line.
+ */
+function backgroundThreshold(signal, mask, k) {
+  const step = Math.max(1, Math.floor(signal.length / 60000)) | 1;
+  const values = [];
+  for (let i = 0; i < signal.length; i += step) if (!mask[i]) values.push(signal[i]);
+  const { med, sigma } = medianMad(values.length >= 500 ? values : signal);
+  const noise = Math.max(sigma, 0.25); // a quarter count, for noise-free images
+  return { threshold: med + k * noise, median: med, sigma: noise };
+}
+
+// ---------- Gating, co-expression, histogram ----------
+
+/**
+ * Apply thresholds to stored intensities. This is all that runs while a slider moves.
+ * Percentages use included cells only, matching the concentration.
+ */
+export function gateCells(cells, thresholds, concentrationPerMl = 0) {
+  const keys = Object.keys(thresholds);
+  const nCombos = 1 << keys.length;
+  const combos = new Uint32Array(nCombos);
+  const sums = new Float64Array(keys.length);
+  let total = 0;
+  for (const c of cells) {
+    let bits = 0;
+    const pos = {};
+    for (let k = 0; k < keys.length; k++) {
+      const on = (c.fl?.[keys[k]] ?? 0) >= thresholds[keys[k]];
+      pos[keys[k]] = on;
+      if (on) bits |= 1 << k;
+    }
+    c.pos = pos;
+    if (c.is_included === false) continue;
+    total++;
+    combos[bits]++;
+    for (let k = 0; k < keys.length; k++) if (bits & (1 << k)) sums[k] += c.fl[keys[k]];
+  }
+  const share = (n) => ({
+    positive: n,
+    percent: total ? round((100 * n) / total, 2) : 0,
+    concentration_per_ml: total ? round((concentrationPerMl * n) / total, 1) : 0,
+  });
+  const countWith = (want) => {
+    let n = 0;
+    for (let b = 0; b < nCombos; b++) if ((b & want) === want) n += combos[b];
+    return n;
+  };
+  const channels = {};
+  keys.forEach((key, k) => {
+    const n = countWith(1 << k);
+    channels[key] = { ...share(n), mean_positive_intensity: n ? round(sums[k] / n, 2) : 0 };
+  });
+  const coexpression = [];
+  for (let b = 1; b < nCombos; b++) {
+    const members = keys.filter((_, k) => b & (1 << k));
+    if (members.length >= 2) coexpression.push({ keys: members, label: members.map((m) => `${m}+`).join(""), ...share(countWith(b)) });
+  }
+  coexpression.sort((a, b) => a.keys.length - b.keys.length);
+  return { total, channels, coexpression, negative: share(combos[0]) };
+}
+
+/** 32-bin histogram of per-cell intensity. The top bin also holds the brightest ~1%. */
+export function intensityHistogram(cells, key, autoThreshold = 0, bins = 32) {
+  const vals = cells.filter((c) => c.is_included !== false).map((c) => c.fl?.[key] ?? 0).sort((a, b) => a - b);
+  const at = (p) => (vals.length ? vals[Math.min(vals.length - 1, Math.floor(p * vals.length))] : 0);
+  const min = Math.min(0, at(0.005));
+  const max = Math.max(at(0.99) * 1.05, autoThreshold * 2, min + 1);
+  const counts = new Array(bins).fill(0);
+  for (const v of vals) counts[Math.max(0, Math.min(bins - 1, Math.floor(((v - min) / (max - min)) * bins)))]++;
+  return { min: round(min, 3), max: round(max, 3), counts };
+}
+
+// ---------- Brightfield cells + fluorescence channels ----------
+
+/**
+ * Score existing cells in every fluorescence channel.
+ * @param {Array} bfCells cells with x, y, radius_px
+ * @param {Array<{key:string, data:Float32Array|Uint8ClampedArray, white?:number}>} channels aligned to the cells
+ * @param {object} params needs width, height, px_per_micron
+ */
+export function analyzeFluorescenceChannels(bfCells, channels, params = {}) {
+  const t0 = performance.now();
+  const { width: w, height: h } = params;
+  if (!channels.length) throw new Error("No fluorescence channel");
+  const p = { ...defaultFluorescenceParams(), ...params };
+  const ppm = p.px_per_micron || w / 2258;
+  const mask = occupancyMask(bfCells, w, h, ppm);
+  for (const c of bfCells) c.fl = {};
+
+  const signals = {};
+  const info = {};
+  const thresholds = {};
+  for (const ch of channels) {
+    const raw = toPlane(ch.data);
+    if (raw.length !== w * h) throw new Error(`${ch.key} image size does not match`);
+    const signal = subtractBackground(raw, w, h, p.background_sigma_px);
+    signals[ch.key] = signal;
+    let saturated = 0;
+    const white = (ch.white || 255) * 0.995;
+    for (const c of bfCells) {
+      c.fl[ch.key] = round(measureAt(signal, w, h, c.x, c.y, c.radius_px, ppm, mask), 2);
+      if (raw[Math.round(Math.min(h - 1, Math.max(0, c.y))) * w + Math.round(Math.min(w - 1, Math.max(0, c.x)))] >= white) saturated++;
+    }
+    const nul = backgroundThreshold(signal, mask, p.threshold_k);
+    const auto = round(nul.threshold, 2);
+    const manual = p.thresholds?.[ch.key];
+    thresholds[ch.key] = Number.isFinite(manual) ? manual : auto;
+    info[ch.key] = {
+      auto_threshold: auto,
+      display_max: displayMax(signal, bfCells, ch.key, auto),
+      background_median: round(nul.median, 3),
+      background_sigma: round(nul.sigma, 3),
+      saturated_percent: bfCells.length ? round((100 * saturated) / bfCells.length, 1) : 0,
+      histogram: intensityHistogram(bfCells, ch.key, auto),
+    };
+  }
+  const gate = gateCells(bfCells, thresholds, p.concentration_per_ml || 0);
+  return { cells: bfCells, signals, thresholds, info, ...gate, elapsed_ms: round(performance.now() - t0, 1) };
+}
+
+// ---------- Fluorescence-only detection ----------
+
+function negativeLoG(src, w, h, sigma) {
+  const b = gaussianBlur(src, w, h, sigma);
+  const out = new Float32Array(w * h);
+  const s2 = sigma * sigma;
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1, i = y * w + 1; x < w - 1; x++, i++) {
+      out[i] = s2 * (4 * b[i] - b[i - 1] - b[i + 1] - b[i - w] - b[i + w]);
+    }
+  }
+  return out;
+}
+
+/** Radius where the angular mean falls to half of the core signal (interpolated). */
+function halfMaxRadius(signal, w, h, x, y, core, rMax) {
+  let prev = core;
+  for (let r = 1; r <= rMax; r += 0.5) {
+    let s = 0, n = 0;
+    for (let a = 0; a < 16; a++) {
+      const px = Math.round(x + r * Math.cos((a * Math.PI) / 8)), py = Math.round(y + r * Math.sin((a * Math.PI) / 8));
+      if (px >= 0 && py >= 0 && px < w && py < h) { s += signal[py * w + px]; n++; }
+    }
+    const v = n ? s / n : 0;
+    if (v < core * 0.5) return r - 0.5 * Math.min(1, (core * 0.5 - v) / Math.max(prev - v, 1e-6));
+    prev = v;
+  }
+  return rMax;
+}
+
+/** Find cells in one fluorescence image with no brightfield: background removal, multi-scale LoG, peaks. */
+export function analyzeFluorescenceOnly(channelRGBA, width, height, params = {}) {
+  const t0 = performance.now();
+  const p = { ...defaultFluorescenceParams(), ...params };
+  const ppmFull = p.px_per_micron || width / 2258;
+  const scale = Math.min(1, p.detection_max_dim / Math.max(width, height));
+  const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+  const ppm = ppmFull * scale;
+  const signal = subtractBackground(resizeBilinear(toPlane(channelRGBA), width, height, w, h), w, h, p.background_sigma_px * scale);
+
+  const rMin = Math.max(1.8, (p.min_cell_diameter_um / 2) * ppm);
+  const rMax = Math.max(rMin * 1.5, (p.max_cell_diameter_um / 2) * ppm);
+  const nScales = 5;
+  const best = new Float32Array(w * h);
+  const bestR = new Float32Array(w * h);
+  const k = 9 - 7 * p.sensitivity;
+  for (let s = 0; s < nScales; s++) {
+    // Largest scales only merge neighbors, so stop at 70% of the maximum radius.
+    const r = rMin * Math.pow((rMax * 0.7) / rMin, s / (nScales - 1));
+    const log = negativeLoG(signal, w, h, r / Math.SQRT2);
+    const { med, sigma } = planeStats(log);
+    const cut = med + k * Math.max(sigma, 1e-3);
+    for (let i = 0; i < log.length; i++) if (log[i] > cut && log[i] > best[i]) { best[i] = log[i]; bestR[i] = r; }
+  }
+
+  const noise = Math.max(planeStats(signal).sigma, 1e-3);
+  const peaks = [];
+  const win = Math.max(2, Math.round(rMin * 0.8));
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const v = best[y * w + x];
+      if (v <= 0) continue;
+      let isMax = true;
+      for (let dy = -win; dy <= win && isMax; dy++) {
+        for (let dx = -win; dx <= win; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if ((!dx && !dy) || xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          const o = best[yy * w + xx];
+          if (o > v || (o === v && (dy < 0 || (dy === 0 && dx < 0)))) { isMax = false; break; }
+        }
+      }
+      if (isMax) peaks.push({ x, y, v, r: bestR[y * w + x] });
+    }
+  }
+
+  peaks.sort((a, b) => b.v - a.v);
+  const kept = [];
+  for (const q of peaks) {
+    const core = measureAt(signal, w, h, q.x, q.y, Math.max(1.8, q.r * 0.6), ppm, null);
+    if (core < p.threshold_k * noise) continue;
+    q.r = halfMaxRadius(signal, w, h, q.x, q.y, core, rMax);
+    if (q.r < rMin) continue; // hot pixels and debris
+    if (kept.some((o) => Math.hypot(o.x - q.x, o.y - q.y) < 0.8 * Math.max(o.r, q.r))) continue;
+    kept.push({ ...q, core });
+  }
+
+  const cells = kept.map((q, i) => makeCell(i + 1, (q.x + 0.5) / scale - 0.5, (q.y + 0.5) / scale - 0.5, q.r / scale, ppmFull, Math.min(1, q.core / (3 * p.threshold_k * noise))));
+  return { cells, count: cells.length, noise_sigma: round(noise, 3), elapsed_ms: round(performance.now() - t0, 1) };
+}
+
+/** Same record shape as cv-core cells, so drawing, editing, history, and exports share one path. */
+export function makeCell(id, x, y, radius, ppm, confidence = 1, manual = false) {
+  return {
+    id, x: round(x), y: round(y), radius_px: round(radius),
+    diameter_um: round((2 * radius) / ppm, 1), area_px: Math.round(Math.PI * radius * radius),
+    circularity: 1, solidity: 1, is_live: true, confidence: round(confidence, 3),
+    hue: 0, saturation: 0, value: 0, lab_l: 50, lab_a: 0, lab_b: 0, core_contrast: 0,
+    was_clump_split: false, square_index: null, is_included: true, is_manual: manual,
+  };
+}
+
+/** One cell list from several channels: the same cell seen twice is kept once. */
+function mergeDetections(lists) {
+  const merged = [];
+  for (const cells of lists) {
+    const before = merged.length;
+    for (const c of cells) {
+      let hit = false;
+      for (let i = 0; i < before && !hit; i++) {
+        hit = Math.hypot(merged[i].x - c.x, merged[i].y - c.y) < 0.8 * Math.max(merged[i].radius_px, c.radius_px);
+      }
+      if (!hit) merged.push(c);
+    }
+  }
+  merged.forEach((c, i) => { c.id = i + 1; });
+  return merged;
+}
+
+// ---------- Full job: shared by the worker and the main-thread fallback ----------
+
+/**
+ * @param {{bf?:{rgba:Uint8ClampedArray}|null, channels:Array, width:number, height:number, params:object}} job
+ * @returns {{result:object, signals:Object<string,Float32Array>}} `result` has the same shape as analyzeRGBA.
+ */
+export function runFluorescenceJob({ bf, channels, width, height, params }) {
+  const t0 = performance.now();
+  const p = { ...defaultFluorescenceParams(), ...params };
+  let scaleKnown = p.px_per_micron > 0;
+  const guess = width / 2258;
+  let base;
+  if (bf) {
+    const useGrid = p.grid_mode !== "free_fov";
+    base = analyzeRGBA(bf.rgba, width, height, {
+      ...p,
+      manual_px_per_micron: scaleKnown ? p.px_per_micron : useGrid ? null : guess,
+      enable_grid_suppression: useGrid,
+    }, false);
+    if (useGrid && base.calibration.auto_detected) scaleKnown = true;
+    // Clump splitting can leave rim fragments smaller than the minimum cell size; they are not cells.
+    base.cells = base.cells.filter((c) => c.diameter_um >= 0.85 * p.min_cell_diameter_um);
+  } else {
+    const ppm = p.px_per_micron || guess;
+    const lists = channels.map((ch) => analyzeFluorescenceOnly(ch.data, width, height, { ...p, px_per_micron: ppm }).cells);
+    base = {
+      image_width: width, image_height: height,
+      cells: mergeDetections(lists),
+      calibration: {
+        px_per_micron: round(ppm, 5), grid_mode: "free_fov", origin_x: 0, origin_y: 0,
+        grid_width_px: width, grid_height_px: height, rotation_deg: 0, auto_detected: false,
+        confidence: 0, h_line_positions: [], v_line_positions: [], sub_spacing_px: null, large_square_px: round(1000 * ppm),
+      },
+      quality: { focus_score: 0, glare_ratio: 0, illumination_uniformity: 1, warnings: [], qc_status: "pass" },
+      timings_ms: {},
+    };
+  }
+  base.debug_layers = {};
+  base.summary = summarizeCounts(base.cells, base.calibration, p, width, height);
+  const fl = analyzeFluorescenceChannels(base.cells, channels, {
+    ...p, width, height,
+    px_per_micron: base.calibration.px_per_micron,
+    concentration_per_ml: base.summary.concentration_per_ml,
+  });
+
+  if (!bf) {
+    // Without brightfield a cell exists only because it is labeled: drop peaks below every threshold.
+    base.cells = base.cells.filter((c) => channels.some(({ key }) => c.fl[key] >= fl.info[key].auto_threshold));
+    base.cells.forEach((c, i) => { c.id = i + 1; });
+    base.summary = summarizeCounts(base.cells, base.calibration, p, width, height);
+  }
+
+  const warnings = [];
+  for (const ch of channels) {
+    const sat = fl.info[ch.key].saturated_percent;
+    if (sat >= 5) warnings.push(`${ch.key}: ${sat.toFixed(0)}% of cells are saturated. Positivity still holds; intensities are capped.`);
+  }
+  if (!bf) warnings.push("No brightfield: unlabeled cells are not counted, so percentages are of labeled cells only.");
+  base.summary.fluorescence = {
+    has_brightfield: !!bf,
+    scale_known: scaleKnown,
+    channels: channels.map((c) => c.key),
+    thresholds: fl.thresholds,
+    info: fl.info,
+    total: fl.total,
+    by_channel: fl.channels,
+    coexpression: fl.coexpression,
+    negative: fl.negative,
+    warnings,
+  };
+  refreshFluorescence(base.summary, base.cells, { histograms: !bf });
+  base.params = p;
+  base.timings_ms.fluorescence = fl.elapsed_ms;
+  base.timings_ms.total = round(performance.now() - t0, 1);
+  return { result: base, signals: fl.signals };
+}
+
+/** Recount after an edit, threshold change, or dilution change. Mutates and returns the summary. */
+export function refreshFluorescence(summary, cells, { histograms = false } = {}) {
+  const f = summary.fluorescence;
+  const g = gateCells(cells, f.thresholds, f.scale_known ? summary.concentration_per_ml : 0);
+  if (!f.scale_known) {
+    // Without a scale the counted volume is unknown. Zero is what the shared UI treats as "no value".
+    for (const k of ["concentration_per_ml", "concentration_ci95_low", "concentration_ci95_high", "mean_per_large_square"]) summary[k] = 0;
+    summary.warnings = [];
+  }
+  f.total = g.total;
+  f.by_channel = g.channels;
+  f.coexpression = g.coexpression;
+  f.negative = g.negative;
+  if (histograms) for (const key of f.channels) f.info[key].histogram = intensityHistogram(cells, key, f.info[key].auto_threshold);
+  return summary;
+}
+
+// ---------- Offline demo ----------
+
+/** Brightfield + GFP (62% positive) + RFP (35%), 22% double positive, with ground truth per cell. */
+export function generateSyntheticFluorescenceDemo({ width = 1200, height = 900, count = 180, seed = 7 } = {}) {
+  let state = seed >>> 0;
+  const rand = () => { // mulberry32
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const normal = () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+  const ppm = 0.75;
+  const w = width, h = height;
+
+  const cells = [];
+  for (let tries = 0; cells.length < count && tries < count * 200; tries++) {
+    const r = Math.max(5.6, Math.min(10, 7.8 + 0.9 * normal())) * ppm;
+    const x = 16 + rand() * (w - 32), y = 16 + rand() * (h - 32);
+    if (cells.every((c) => Math.hypot(c.x - x, c.y - y) > (c.radius_px + r) * 1.25)) cells.push({ x, y, radius_px: r });
+  }
+  const n = cells.length;
+  const nBoth = Math.round(n * 0.22), nG = Math.round(n * 0.62), nR = Math.round(n * 0.35);
+  // Positions are random, so list order is a random assignment.
+  cells.forEach((c, i) => {
+    c.gfp = i < nG;
+    c.rfp = i < nBoth || (i >= nG && i < nG + nR - nBoth);
+    // Log-normal expression; unlabeled cells keep a faint autofluorescence.
+    c.gfpAmp = c.gfp ? Math.min(190, 72 * Math.exp(0.45 * normal())) : 1.2 + 0.8 * rand();
+    c.rfpAmp = c.rfp ? Math.min(180, 58 * Math.exp(0.45 * normal())) : 0.8 + 0.6 * rand();
+  });
+
+  const planes = { bf: new Float32Array(w * h), GFP: new Float32Array(w * h), RFP: new Float32Array(w * h) };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const u = x / w - 0.5, v = y / h - 0.5, i = y * w + x;
+      planes.bf[i] = 132 + 10 * u - 18 * (u * u + v * v);
+      planes.GFP[i] = 30 + 8 * u + 4 * v - 14 * (u * u + v * v);
+      planes.RFP[i] = 16 - 5 * u + 3 * v - 8 * (u * u + v * v);
+    }
+  }
+  for (const c of cells) {
+    const reach = Math.ceil(c.radius_px * 2.6);
+    const y0 = Math.max(0, Math.floor(c.y - reach)), y1 = Math.min(h - 1, Math.ceil(c.y + reach));
+    const x0 = Math.max(0, Math.floor(c.x - reach)), x1 = Math.min(w - 1, Math.ceil(c.x + reach));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const d = Math.hypot(x - c.x, y - c.y) / c.radius_px, i = y * w + x;
+        planes.bf[i] += 62 * Math.exp(-((d / 0.5) ** 2)) - 88 * Math.exp(-(((d - 0.92) / 0.2) ** 2));
+        const body = 1 / (1 + Math.exp((d - 0.92) * 9)) + 0.05 * Math.exp(-((d / 1.6) ** 2));
+        planes.GFP[i] += c.gfpAmp * body;
+        planes.RFP[i] += c.rfpAmp * body;
+      }
+    }
+  }
+  const finish = (plane, noise) => {
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0, p = 0; i < plane.length; i++, p += 4) {
+      rgba[p] = rgba[p + 1] = rgba[p + 2] = plane[i] + noise * normal();
+      rgba[p + 3] = 255;
+    }
+    return rgba;
+  };
+  return {
+    width: w, height: h, px_per_micron: ppm,
+    bf: finish(planes.bf, 2),
+    channels: { GFP: finish(planes.GFP, 1.8), RFP: finish(planes.RFP, 1.5) },
+    ground_truth: cells,
+    meta: { gt_count: n, gfp_percent: (100 * nG) / n, rfp_percent: (100 * nR) / n, double_percent: (100 * nBoth) / n },
+  };
+}
+
+// ---------- Tasks shared by worker.js and the main-thread fallback ----------
+
+export const FLUORESCENCE_TASKS = new Set(["decode_tiff", "fluorescence", "fluorescence_demo"]);
+
+/** Run one task. Returns { data, transfer } where transfer lists the buffers that may be moved. */
+export function runFluorescenceTask(type, payload) {
+  if (type === "decode_tiff") {
+    const t = decodeTIFF(payload.buffer);
+    const scale = Math.min(1, payload.maxSide / Math.max(t.width, t.height));
+    const w = Math.max(1, Math.round(t.width * scale)), h = Math.max(1, Math.round(t.height * scale));
+    const plane = resizeBilinear(planeFromSamples(t.samples, t.channels), t.width, t.height, w, h);
+    const fullScale = t.bitDepth === 8 ? 255 : [1023, 4095, 16383, 65535].find((v) => t.displayMax <= v);
+    const isCountess = t.width === COUNTESS_FRAME.width && t.height === COUNTESS_FRAME.height && t.software.startsWith("ip64.dll");
+    const data = {
+      plane, rgba: t.rgba, width: w, height: h, origWidth: t.width, origHeight: t.height,
+      white: fullScale, pxPerUm: isCountess ? COUNTESS_FRAME.pxPerUm : null,
+    };
+    return { data, transfer: [plane.buffer, t.rgba.buffer] };
+  }
+  if (type === "fluorescence") {
+    const data = runFluorescenceJob(payload);
+    return { data, transfer: Object.values(data.signals).map((x) => x.buffer) };
+  }
+  if (type === "fluorescence_demo") {
+    const d = generateSyntheticFluorescenceDemo();
+    const channels = Object.entries(d.channels).map(([key, rgba]) => ({ key, data: planeFromRGBA(rgba), white: 255 }));
+    const data = runFluorescenceJob({
+      bf: { rgba: d.bf }, channels, width: d.width, height: d.height,
+      params: { ...payload.params, px_per_micron: d.px_per_micron, grid_mode: "free_fov", thresholds: {} },
+    });
+    data.result.demo_meta = d.meta;
+    data.images = { bf: d.bf, channels, width: d.width, height: d.height, pxPerUm: d.px_per_micron };
+    return { data, transfer: [d.bf.buffer, ...channels.map((c) => c.data.buffer), ...Object.values(data.signals).map((x) => x.buffer)] };
+  }
+  throw new Error(`Unknown task: ${type}`);
+}

@@ -39,5 +39,7 @@ __pycache__/
 data/samples.db
 data/samples/
 engine/benchmarks/results/
+engine/benchmarks/countess_results/
+engine/benchmarks/.cache/
 
 

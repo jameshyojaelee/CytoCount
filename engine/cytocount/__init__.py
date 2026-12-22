@@ -2,6 +2,20 @@
 
 from .counting import CountingEngine
 from .detector import CellDetector
+from .fluorescence import (
+    CHANNEL_PRESETS,
+    ChannelMeasurement,
+    ChannelSummary,
+    CoexpressionClass,
+    FluorescenceAnalysisResult,
+    FluorescenceCellResult,
+    FluorescenceChannelSpec,
+    FluorescenceSummary,
+    analyze_brightfield_fluorescence,
+    analyze_fluorescence_only,
+    channel_preset,
+    generate_synthetic_fluorescence,
+)
 from .grid import GridDetector
 from .models import (
     AnalysisResult,
@@ -19,12 +33,20 @@ from .preprocessing import ImagePreprocessor
 
 __all__ = [
     "AnalysisResult",
+    "CHANNEL_PRESETS",
     "CellDetector",
     "ChamberType",
+    "ChannelMeasurement",
+    "ChannelSummary",
+    "CoexpressionClass",
     "CountSummary",
     "CountingEngine",
     "DetectionParams",
     "DetectedCell",
+    "FluorescenceAnalysisResult",
+    "FluorescenceCellResult",
+    "FluorescenceChannelSpec",
+    "FluorescenceSummary",
     "GridCalibration",
     "GridDetector",
     "GridMode",
@@ -32,4 +54,8 @@ __all__ = [
     "QualityMetrics",
     "SeedingPlan",
     "SquareCount",
+    "analyze_brightfield_fluorescence",
+    "analyze_fluorescence_only",
+    "channel_preset",
+    "generate_synthetic_fluorescence",
 ]
