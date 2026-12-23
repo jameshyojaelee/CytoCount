@@ -1,5 +1,6 @@
 import CytoCountCore
 import SwiftUI
+import UIKit
 
 struct ResultsView: View {
     @EnvironmentObject private var appState: AppState
@@ -11,6 +12,9 @@ struct ResultsView: View {
     @State private var operatorName: String = ""
     @State private var notes: String = ""
     @State private var savedToast = false
+    @State private var isSaving = false
+    @State private var isExporting = false
+    @State private var actionError: String?
 
     // Seeding calculator inputs
     @State private var targetCellsPerWell: Double = 200_000
@@ -19,7 +23,7 @@ struct ResultsView: View {
     @State private var overagePercent: Double = 10.0
     @State private var viableOnly: Bool = true
 
-    @State private var exportURL: URL?
+    @State private var exportedFile: ExportedFile?
 
     var body: some View {
         let p = theme.palette
@@ -45,9 +49,9 @@ struct ResultsView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundColor(p.accent)
                                 Text(
-                                    s.includedTotal > 0
-                                        ? "95% CI: \(ScientificFormatter.concentration(s.concentrationCI95Low))–\(ScientificFormatter.concentration(s.concentrationCI95High))"
-                                        : "95% CI: —"
+                                    s.concentrationCI95High > 0
+                                        ? "95% CI: \(ScientificFormatter.concentration(s.concentrationCI95Low)) to \(ScientificFormatter.concentration(s.concentrationCI95High))"
+                                        : "95% CI: n/a"
                                 )
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundColor(p.textSecondary)
@@ -56,16 +60,20 @@ struct ResultsView: View {
                         }
 
                         LabCard(padding: 12) {
-                            ViabilityRingGauge(percent: s.viabilityPercent, size: 96)
+                            ViabilityRingGauge(percent: s.viabilityAvailable ? s.viabilityPercent : nil, size: 96)
                         }
                     }
 
                     // Live / Dead / Mean / Poisson CV Strip
                     HStack(spacing: 8) {
-                        StatChip(title: "Live", value: "\(s.includedLive)", tint: p.live)
-                        StatChip(title: "Dead", value: "\(s.includedDead)", tint: p.dead)
+                        if s.viabilityAvailable {
+                            StatChip(title: "Live", value: "\(s.includedLive)", tint: p.live)
+                            StatChip(title: "Dead", value: "\(s.includedDead)", tint: p.dead)
+                        } else {
+                            StatChip(title: "Cells", value: "\(s.includedTotal)", tint: p.textPrimary)
+                        }
                         StatChip(title: "Mean/Sq", value: String(format: "%.1f", s.meanPerLargeSquare), tint: p.accent)
-                        StatChip(title: "CV", value: s.includedTotal > 0 ? String(format: "±%.1f%%", s.poissonCVPercent) : "—", tint: p.textSecondary)
+                        StatChip(title: "CV", value: s.includedTotal > 0 ? String(format: "±%.1f%%", s.poissonCVPercent) : "n/a", tint: p.textSecondary)
                     }
 
                     // Dilution Quick Selector
@@ -75,7 +83,7 @@ struct ResultsView: View {
                                 Text("Dilution Factor")
                                     .font(.subheadline.weight(.semibold))
                                 Spacer()
-                                Text(s.chamberType.displayName)
+                                Text(analysis.chamberText)
                                     .font(.caption)
                                     .foregroundColor(p.textSecondary)
                             }
@@ -142,9 +150,9 @@ struct ResultsView: View {
                             QCMetricRow(label: "Focus Sharpness", value: String(format: "%.0f LapVar", q.focusScore))
                             QCMetricRow(label: "Glare / Clipping", value: String(format: "%.1f%%", q.glareRatio * 100))
                             QCMetricRow(label: "Illumination Uniformity", value: String(format: "%.0f%%", q.illuminationUniformity * 100))
-                            QCMetricRow(label: "Calibration", value: String(format: "%.3f px/µm (%@)", analysis.calibration.pxPerMicron, analysis.calibration.autoDetected ? "auto" : "manual"))
+                            QCMetricRow(label: "Calibration", value: String(format: "%.3f px/µm (%@)", analysis.calibration.pxPerMicron, analysis.scaleSourceText))
 
-                            ForEach(q.warnings, id: \.self) { warning in
+                            ForEach(appState.currentWarnings, id: \.self) { warning in
                                 Text(warning)
                                     .font(.caption)
                                     .padding(8)
@@ -162,7 +170,7 @@ struct ResultsView: View {
                         numWells: numWells,
                         volumePerWellML: volumePerWellML,
                         overagePercent: overagePercent,
-                        useLiveOnly: viableOnly,
+                        useLiveOnly: viableOnly && s.viabilityAvailable,
                         viabilityPercent: s.viabilityPercent
                     )
                     LabCard {
@@ -186,8 +194,14 @@ struct ResultsView: View {
                                 }
                             }
 
-                            Toggle("Count viable cells only", isOn: $viableOnly)
-                                .font(.caption)
+                            if s.viabilityAvailable {
+                                Toggle("Count viable cells only", isOn: $viableOnly)
+                                    .font(.caption)
+                            } else {
+                                Text("Viability: N/A. The plan uses all cells, live and dead.")
+                                    .font(.caption)
+                                    .foregroundColor(p.warn)
+                            }
 
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -233,18 +247,7 @@ struct ResultsView: View {
                             TextField("Notes (passage, media…)", text: $notes).textFieldStyle(.roundedBorder)
 
                             Button {
-                                Task {
-                                    _ = try? await StorageService.shared.save(
-                                        analysis: analysis,
-                                        image: appState.workingImage,
-                                        name: appState.sampleName,
-                                        project: project,
-                                        operatorName: operatorName,
-                                        notes: notes
-                                    )
-                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
-                                    savedToast = true
-                                }
+                                Task { await save(analysis) }
                             } label: {
                                 Label(savedToast ? "Saved to Notebook" : "Save to Lab Notebook", systemImage: savedToast ? "checkmark.circle.fill" : "square.and.arrow.down")
                                     .font(.subheadline.weight(.bold))
@@ -254,59 +257,32 @@ struct ResultsView: View {
                                     .foregroundColor(p.accentContrast)
                                     .clipShape(RoundedRectangle(cornerRadius: 12))
                             }
+                            .disabled(isSaving)
 
                             HStack(spacing: 10) {
-                                if let pdfURL = try? PDFReportExporter.export(
-                                    analysis: analysis,
-                                    image: appState.workingImage,
-                                    sampleName: appState.sampleName,
-                                    project: project,
-                                    operatorName: operatorName,
-                                    notes: notes
-                                ) {
-                                    ShareLink(item: pdfURL) {
-                                        Label("PDF Report", systemImage: "doc.richtext")
-                                            .font(.caption.weight(.semibold))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 10)
-                                            .background(p.elevated)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                    }
-                                }
-
-                                if let csvURL = writeTempCSV(
-                                    ExportFormatter.summaryCSV(result: analysis, sampleName: appState.sampleName, project: project, operatorName: operatorName),
-                                    filename: "\(appState.sampleName)_summary.csv"
-                                ) {
-                                    ShareLink(item: csvURL) {
-                                        Label("Summary CSV", systemImage: "tablecells")
-                                            .font(.caption.weight(.semibold))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 10)
-                                            .background(p.elevated)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                    }
-                                }
-
-                                if let detURL = writeTempCSV(
-                                    ExportFormatter.detectionsCSV(cells: analysis.cells),
-                                    filename: "\(appState.sampleName)_detections.csv"
-                                ) {
-                                    ShareLink(item: detURL) {
-                                        Label("Cells CSV", systemImage: "list.bullet.rectangle")
-                                            .font(.caption.weight(.semibold))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 10)
-                                            .background(p.elevated)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                    }
-                                }
+                                exportButton("PDF Report", icon: "doc.richtext", .pdf, analysis)
+                                exportButton("Summary CSV", icon: "tablecells", .summaryCSV, analysis)
+                                exportButton("Cells CSV", icon: "list.bullet.rectangle", .cellsCSV, analysis)
                             }
+                            .disabled(isExporting)
                         }
                     }
                 }
                 .padding()
+                // Edits after saving are not in the notebook yet.
+                .onChange(of: s) { _ in savedToast = false }
             }
+        }
+        .sheet(item: $exportedFile) { file in
+            ShareSheet(url: file.url)
+        }
+        .alert(
+            "Something Went Wrong",
+            isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(actionError ?? "")
         }
         .background(p.background.ignoresSafeArea())
         .navigationTitle("Results & Seeding")
@@ -322,12 +298,96 @@ struct ResultsView: View {
         }
     }
 
-    private func writeTempCSV(_ content: String, filename: String) -> URL? {
-        let safe = filename.replacingOccurrences(of: " ", with: "_")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(safe)
-        try? content.data(using: .utf8)?.write(to: url)
-        return url
+    private enum ExportKind {
+        case pdf, summaryCSV, cellsCSV
     }
+
+    private func exportButton(_ title: String, icon: String, _ kind: ExportKind, _ analysis: AnalysisResult) -> some View {
+        Button {
+            Task { await export(kind, analysis) }
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(theme.palette.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func save(_ analysis: AnalysisResult) async {
+        guard !isSaving else { return }
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            _ = try await StorageService.shared.save(
+                analysis: analysis,
+                image: appState.workingImage,
+                name: appState.sampleName,
+                project: project,
+                operatorName: operatorName,
+                notes: notes
+            )
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            // The count may have been edited while saving.
+            savedToast = appState.analysis?.summary == analysis.summary
+        } catch {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            savedToast = false
+            actionError = "The sample was not saved. \(error.localizedDescription)"
+        }
+    }
+
+    /// Builds the file off the main thread, then opens the share sheet.
+    private func export(_ kind: ExportKind, _ analysis: AnalysisResult) async {
+        guard !isExporting else { return }
+        isExporting = true
+        defer { isExporting = false }
+        let image = appState.workingImage
+        let warnings = appState.currentWarnings
+        let sampleName = appState.sampleName
+        let (project, operatorName, notes) = (project, operatorName, notes)
+        do {
+            let url = try await Task.detached(priority: .userInitiated) {
+                switch kind {
+                case .pdf:
+                    return try PDFReportExporter.export(
+                        analysis: analysis, image: image, warnings: warnings,
+                        sampleName: sampleName, project: project, operatorName: operatorName, notes: notes
+                    )
+                case .summaryCSV:
+                    let csv = ExportFormatter.summaryCSV(
+                        result: analysis, sampleName: sampleName, project: project, operatorName: operatorName
+                    )
+                    return try ExportFiles.writeCSV(csv, sampleName: sampleName, suffix: "_summary.csv")
+                case .cellsCSV:
+                    let csv = ExportFormatter.detectionsCSV(
+                        cells: analysis.cells,
+                        viabilityAvailable: analysis.viabilityAvailable
+                    )
+                    return try ExportFiles.writeCSV(csv, sampleName: sampleName, suffix: "_detections.csv")
+                }
+            }.value
+            exportedFile = ExportedFile(url: url)
+        } catch {
+            actionError = "The file could not be exported. \(error.localizedDescription)"
+        }
+    }
+}
+
+private struct ExportedFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_: UIActivityViewController, context: Context) {}
 }
 
 private struct StatChip: View {

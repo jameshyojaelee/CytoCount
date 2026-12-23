@@ -7,6 +7,7 @@ import {
   DEMO_PRESETS,
   defaultParams,
   summarizeCounts,
+  imageToGrid,
   computeSeedingPlan,
   analyzeRGBA,
   generateSyntheticSlide,
@@ -15,6 +16,7 @@ import {
   FL_CHANNELS,
   FLUORESCENCE_TASKS,
   defaultFluorescenceParams,
+  interpolationGain,
   makeCell,
   measureCells,
   planeFromRGBA,
@@ -23,26 +25,23 @@ import {
 } from "./engine/fluorescence.js";
 import { isTIFF } from "./engine/tiff-decoder.js";
 import {
-  computeFrameSharpness,
-  computeFrameMotion,
   createAutoSnapMonitor,
-  pickSharpestFrame,
   fuseFocusStack,
 } from "./engine/focus-stack.js";
 import {
   calibrateFromControl,
   buildSpilloverMatrix,
-  estimateSpilloverFromSingleStain,
   applySpilloverCompensation,
   restoreRawIntensities,
 } from "./engine/fl-compensation.js";
 import {
-  CHROMIUM_PRESETS,
   computeResuspensionPlan,
   computeSingleCellLoading,
   computeGrowthAnalytics,
   renderGrowthSparklineSVG,
 } from "./engine/lab-math.js";
+// Namespace import: the fingerprint helpers are optional, and a missing named import would stop the app.
+import * as benchAssist from "./engine/bench-assist.js";
 import {
   formatSpokenSummary,
   createSpeechAnnouncer,
@@ -59,6 +58,7 @@ import {
   getSampleRecord,
   listSampleRecords,
   newId,
+  requestPersistentStorage,
   saveSampleRecord,
 } from "./db.js";
 import {
@@ -82,11 +82,14 @@ import {
 const WORK_SIDE = 1600; // longest image side used for analysis and display
 
 const COUNTESS_PX_PER_UM = 1.148; // at full image size
+const COUNTESS_WIDTH = 2592;      // full image width in px
+const COUNTESS_ASPECT = 2592 / 1944;
 
 // Which squares are counted, kept per grid because the numbering differs.
 const SQUARE_DEFAULTS = { full_grid_3mm: [0, 2, 6, 8], center_5x5_1mm: [0, 4, 12, 20, 24] };
 
 const newFluorescence = () => ({
+  // Also set by some sources: isDemo, savedView, countess, gatesBefore (gates to restore after the demo).
   bf: null,             // { canvas, name, stem, width, height, origWidth, origHeight }
   channels: {},         // key -> { plane, white, name, stem, width, height, origWidth, origHeight }
   signals: {},          // key -> background-subtracted Float32Array from the last run
@@ -110,13 +113,16 @@ const state = {
   saved: null,            // { id, created_at } once auto-saved, so later edits replace that record
   dirty: false,           // edited since it was auto-saved
   countess: null,         // settings to restore after leaving the Countess 3 preset
+  recordStash: null,      // the session's own settings while a History record is open
   squares: { ...SQUARE_DEFAULTS },
   partialSquares: null,   // squares chosen on the open photo's cropped grid; null = all complete ones
 
   zoom: 1,
   panX: 0,
   panY: 0,
+  autoFit: true,          // refit on resize until the user zooms or pans
   isPanning: false,
+  activePointer: null,    // pointer that owns the current pan, lasso, or grid drag
   spaceHeld: false,
   panStart: { x: 0, y: 0 },
 
@@ -126,6 +132,7 @@ const state = {
   dragHandle: null,
   dragStartImg: null,
   dragOrigCal: null,
+  dragSnapshot: null,     // undo step for the grid drag in progress
   hoverCellId: null,
 
   undoStack: [],
@@ -153,18 +160,46 @@ const state = {
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+/** "localStorage" or "sessionStorage", or a memory stand-in where the browser blocks it (sandboxed iframes). */
+function safeStorage(kind) {
+  try {
+    const store = window[kind];
+    store.getItem("cytocount-probe");
+    return store;
+  } catch {
+    const kept = (safeStorage.memory ??= { localStorage: new Map(), sessionStorage: new Map() })[kind];
+    return {
+      getItem: (key) => kept.get(key) ?? null,
+      setItem: (key, value) => { kept.set(key, String(value)); },
+      removeItem: (key) => { kept.delete(key); },
+    };
+  }
+}
+
+/** Store a plain string. Full or blocked storage only costs the setting its memory. */
+function storeText(kind, key, value) {
+  try {
+    safeStorage(kind).setItem(key, value);
+  } catch {}
+}
+
 const canvas = $("#mainCanvas");
 const ctx = canvas.getContext("2d");
 
 // Web Worker with graceful main-thread fallback
 let worker = null;
 let workerJobId = 0;
+let workerAnswered = false;
+let workerRestarts = 0;
 const workerPending = new Map();
 
 function initWorker() {
   try {
-    worker = new Worker(new URL("./engine/worker.js", import.meta.url), { type: "module" });
-    worker.onmessage = (e) => {
+    const w = new Worker(new URL("./engine/worker.js", import.meta.url), { type: "module" });
+    worker = w;
+    workerAnswered = false;
+    w.onmessage = (e) => {
+      workerAnswered = true;
       const { id, ok, data, result, imageBuffer, width, height, error } = e.data;
       const job = workerPending.get(id);
       if (!job) return;
@@ -172,42 +207,65 @@ function initWorker() {
       if (ok) job.resolve(data || { result, imageBuffer, width, height });
       else job.reject(new Error(error || "Worker error"));
     };
-    worker.onerror = () => {
-      // Fall back cleanly if browser blocks module workers (e.g. file://)
-      worker = null;
+    w.onerror = w.onmessageerror = (e) => {
+      e.preventDefault?.();
+      if (worker === w) dropWorker();
     };
   } catch {
     worker = null;
   }
 }
 
-function runWorkerJob(type, payload, transfer = []) {
-  if (!worker) {
-    if (FLUORESCENCE_TASKS.has(type)) {
-      return new Promise((resolve) => setTimeout(resolve, 20)).then(() => runFluorescenceTask(type, payload).data);
-    }
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        if (type === "demo") {
-          const preset = DEMO_PRESETS.find((d) => d.name === payload.name) || DEMO_PRESETS[0];
-          const slide = generateSyntheticSlide(preset);
-          const mergedParams = { ...payload.params, grid_mode: preset.grid_mode };
-          const result = analyzeRGBA(slide.rgba, slide.width, slide.height, mergedParams, true);
-          result.demo_meta = slide.meta;
-          resolve({ result, imageBuffer: slide.rgba.buffer, width: slide.width, height: slide.height });
-        } else {
-          const rgba = new Uint8ClampedArray(payload.buffer);
-          const result = analyzeRGBA(rgba, payload.width, payload.height, payload.params, true);
-          resolve({ result });
-        }
-      }, 20);
-    });
+/** The worker crashed or never loaded (e.g. file://). Its jobs would wait forever, so end them all. */
+function dropWorker() {
+  const answered = workerAnswered;
+  worker?.terminate();
+  worker = null;
+  const jobs = [...workerPending.values()];
+  workerPending.clear();
+  for (const job of jobs) job.reject(Object.assign(new Error("Analysis stopped unexpectedly"), { workerLost: true }));
+  // One that worked before may work again. One that never answered is blocked by the browser.
+  if (answered && workerRestarts < 2) {
+    workerRestarts++;
+    initWorker();
   }
-  return new Promise((resolve, reject) => {
-    const id = ++workerJobId;
-    workerPending.set(id, { resolve, reject });
-    worker.postMessage({ id, type, payload }, transfer);
-  });
+}
+
+/** The same jobs on the main thread. Errors reject the promise, as they do with a worker. */
+async function runOnMainThread(type, payload) {
+  await new Promise((resolve) => setTimeout(resolve, 20)); // lets the "Counting…" overlay paint
+  if (FLUORESCENCE_TASKS.has(type)) return runFluorescenceTask(type, payload).data;
+  if (type === "demo") {
+    const preset = DEMO_PRESETS.find((d) => d.name === payload.name) || DEMO_PRESETS[0];
+    const slide = generateSyntheticSlide(preset);
+    const result = analyzeRGBA(slide.rgba, slide.width, slide.height, { ...payload.params, grid_mode: preset.grid_mode }, true);
+    result.demo_meta = slide.meta;
+    return { result, imageBuffer: slide.rgba.buffer, width: slide.width, height: slide.height };
+  }
+  return { result: analyzeRGBA(new Uint8ClampedArray(payload.buffer), payload.width, payload.height, payload.params, true) };
+}
+
+/**
+ * Run one job. Transferred buffers are gone if the worker is lost, so a caller that transfers
+ * passes `reload` to build the payload again for the main thread.
+ */
+async function runWorkerJob(type, payload, { transfer = [], reload = null } = {}) {
+  if (!worker) return runOnMainThread(type, payload);
+  try {
+    return await new Promise((resolve, reject) => {
+      const id = ++workerJobId;
+      workerPending.set(id, { resolve, reject });
+      try {
+        worker.postMessage({ id, type, payload }, transfer);
+      } catch (err) {
+        workerPending.delete(id);
+        reject(err);
+      }
+    });
+  } catch (err) {
+    if (!err?.workerLost || (transfer.length && !reload)) throw err;
+    return runOnMainThread(type, reload ? await reload() : payload);
+  }
 }
 
 /* ---------- Init & Service Worker ---------- */
@@ -226,6 +284,7 @@ function init() {
   renderBatch();
   renderPool();
   refreshHistoryCount();
+  requestPersistentStorage();
   resizeCanvas();
   window.addEventListener("resize", resizeCanvas);
   if ("serviceWorker" in navigator && !window.__OSI_HOST__) {
@@ -234,28 +293,55 @@ function init() {
 }
 
 function initTheme() {
-  const saved = localStorage.getItem("cytocount-theme");
+  const saved = safeStorage("localStorage").getItem("cytocount-theme");
   applyTheme(saved === "light" ? "light" : "dark");
 }
 
 function applyTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("cytocount-theme", theme);
+  storeText("localStorage", "cytocount-theme", theme);
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) metaTheme.setAttribute("content", theme === "dark" ? "#141416" : "#ffffff");
-  $$("[data-theme-set]").forEach((btn) => btn.classList.toggle("active", btn.dataset.themeSet === theme));
+  $$("[data-theme-set]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.themeSet === theme);
+    btn.setAttribute("aria-checked", String(btn.dataset.themeSet === theme));
+  });
   redrawHistograms();
   if (!$("#historyDrawer").classList.contains("hidden")) renderHistoryGrowth(visibleHistory());
   draw();
 }
 
-function toast(msg) {
+/** Short message. With `action`, it carries a button and returns a function that removes the toast. */
+function toast(msg, { ms = 2600, action = "", onAction = null } = {}) {
   const el = document.createElement("div");
   el.className = "toast";
   el.textContent = msg;
+  if (action) {
+    el.append(" · ");
+    const btn = document.createElement("button");
+    btn.className = "link-btn";
+    btn.textContent = action;
+    btn.style.pointerEvents = "auto"; // the stack itself lets clicks through
+    btn.addEventListener("click", () => { el.remove(); onAction?.(); });
+    el.append(btn);
+  }
   $("#toastStack").appendChild(el);
-  setTimeout(() => el.remove(), 2600);
+  setTimeout(() => el.remove(), ms);
+  return () => el.remove();
 }
+
+/** "a.heic, b.pdf and 3 more" */
+function nameList(names, max = 3) {
+  const more = names.length - max;
+  return more > 0 ? `${names.slice(0, max).join(", ")} and ${more} more` : names.join(", ");
+}
+
+function setDropdown(el, open) {
+  el.classList.toggle("open", open);
+  el.querySelector("button")?.setAttribute("aria-expanded", String(open));
+}
+
+const closeDropdowns = () => $$(".dropdown").forEach((d) => setDropdown(d, false));
 
 const GRID_LABELS = { single_square_1mm: "1×1 mm", full_grid_3mm: "3×3 mm", center_5x5_1mm: "5×5 center", free_fov: "Free FOV" };
 
@@ -267,7 +353,7 @@ function populateDemoMenu() {
     btn.className = "dropdown-item";
     btn.innerHTML = `<span>${d.title}</span><small>${GRID_LABELS[d.grid_mode] || ""}</small>`;
     btn.addEventListener("click", () => {
-      $$(".dropdown").forEach((x) => x.classList.remove("open"));
+      closeDropdowns();
       loadDemo(d.name);
     });
     menu.appendChild(btn);
@@ -276,7 +362,7 @@ function populateDemoMenu() {
   fl.className = "dropdown-item";
   fl.innerHTML = "<span>Fluorescence (GFP + RFP)</span><small>Brightfield + 2 channels</small>";
   fl.addEventListener("click", () => {
-    $$(".dropdown").forEach((x) => x.classList.remove("open"));
+    closeDropdowns();
     loadFluorescenceDemo();
   });
   menu.appendChild(fl);
@@ -289,9 +375,11 @@ function bindEvents() {
 
   $$(".tab-btn").forEach((btn) =>
     btn.addEventListener("click", () => {
-      $$(".tab-btn").forEach((b) => b.classList.remove("active"));
+      $$(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+        b.setAttribute("aria-selected", String(b === btn));
+      });
       $$(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
       $(`#tab-${btn.dataset.tab}`).classList.add("active");
       if (btn.dataset.tab === "seeding") updateSeeding();
     })
@@ -302,12 +390,14 @@ function bindEvents() {
     el.querySelector("button").addEventListener("click", (e) => {
       e.stopPropagation();
       const wasOpen = el.classList.contains("open");
-      $$(".dropdown").forEach((d) => d.classList.remove("open"));
-      if (!wasOpen) el.classList.add("open");
+      closeDropdowns();
+      if (!wasOpen) setDropdown(el, true);
     });
   });
+  // Closing the page ends the time to undo a delete.
+  window.addEventListener("pagehide", () => pendingDeletes.forEach((commit) => commit()));
   document.addEventListener("click", (e) => {
-    if (!e.target.closest(".dropdown")) $$(".dropdown").forEach((d) => d.classList.remove("open"));
+    if (!e.target.closest(".dropdown")) closeDropdowns();
   });
 
   const onPicked = (open) => (e) => {
@@ -316,6 +406,13 @@ function bindEvents() {
     if (files.length) open(files);
   };
   $("#fileInput").addEventListener("change", onPicked(openFiles));
+  // These are labels, which the keyboard cannot press by itself.
+  $$("[data-open-files]").forEach((el) => el.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    e.stopPropagation();
+    $("#fileInput").click();
+  }));
   // Phones name every photo "image.jpg", so these get a time stamp instead.
   $("#nativeCameraInput").addEventListener("change", onPicked((files) =>
     runPhotos(files.map((f) => async () => ({ ...(await readPhoto(f)), name: captureName() })), { from: "phone" })
@@ -325,7 +422,7 @@ function bindEvents() {
   ["dragenter", "dragover"].forEach((ev) => dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.add("drag-over"); }));
   ["dragleave", "drop"].forEach((ev) => dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.remove("drag-over"); }));
   dropZone.addEventListener("drop", (e) => {
-    const files = Array.from(e.dataTransfer?.files || []).filter((f) => f.type.startsWith("image/") || /\.tiff?$/i.test(f.name));
+    const files = Array.from(e.dataTransfer?.files || []);
     if (files.length) openFiles(files);
   });
 
@@ -375,7 +472,7 @@ function bindEvents() {
   $("#gridModeSelect").addEventListener("change", (e) => {
     state.params.grid_mode = e.target.value;
     if (e.target.value === "free_fov") return;
-    state.frameScale = null;
+    state.frameScale = null; // counted as a grid from now on, not as a Countess frame
     if (state.countess) {
       leaveCountess();
       syncParamsUI();
@@ -417,14 +514,14 @@ function bindEvents() {
 
   $$("[data-export]").forEach((btn) =>
     btn.addEventListener("click", () => {
-      $$(".dropdown").forEach((d) => d.classList.remove("open"));
+      closeDropdowns();
       triggerExport(btn.dataset.export);
     })
   );
 
   $("#cameraBtn").addEventListener("click", openCamera);
-  $("#closeCameraBtn").addEventListener("click", closeCamera);
-  $("#cancelCameraBtn").addEventListener("click", closeCamera);
+  $("#closeCameraBtn").addEventListener("click", dismissCamera);
+  $("#cancelCameraBtn").addEventListener("click", dismissCamera);
   $("#snapCameraBtn").addEventListener("click", snapCamera);
   $("#zSweepBtn").addEventListener("click", runZSweep);
   $("#autoSnapToggle").addEventListener("change", (e) => {
@@ -446,15 +543,17 @@ function bindEvents() {
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointermove", onPointerMove);
   window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerCancel);
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.calibratingDeadCell) {
-      setCalibratingDeadCell(false);
-      toast("Calibration cancelled");
+    if (e.key === "Escape") {
+      handleEscape();
       return;
     }
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
-    if (e.code === "Space" && document.activeElement?.tagName === "SUMMARY") return;
+    // Behind an open dialog, the shortcuts would change a photo nobody can see.
+    if (isOpen("#cameraModal") || isOpen("#historyDrawer")) return;
+    if (e.code === "Space" && spacePresses(document.activeElement)) return;
     if (e.code === "Space") { state.spaceHeld = true; canvas.style.cursor = "grab"; e.preventDefault(); }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
       e.preventDefault();
@@ -470,9 +569,28 @@ function bindEvents() {
     if (e.key === "0") fitImageToCanvas();
   });
   window.addEventListener("keyup", (e) => {
-    if (e.code === "Space" && document.activeElement?.tagName === "SUMMARY") return;
-    if (e.code === "Space") { state.spaceHeld = false; updateCursor(); }
+    if (e.code === "Space" && state.spaceHeld) { state.spaceHeld = false; updateCursor(); }
   });
+}
+
+const isOpen = (sel) => !$(sel).classList.contains("hidden");
+
+/** Does Space belong to this control? A button clicked with the mouse keeps focus, but Space still pans. */
+const spacePresses = (el) =>
+  el?.tagName === "SUMMARY" || !!el?.matches?.("button:focus-visible, a:focus-visible, [role='button']:focus-visible");
+
+/** Close the topmost thing that is open and put the focus back where it came from. */
+function handleEscape() {
+  if (isOpen("#cameraModal")) dismissCamera();
+  else if (isOpen("#historyDrawer")) closeHistory();
+  else if ($(".dropdown.open")) {
+    const menu = $(".dropdown.open");
+    closeDropdowns();
+    menu.querySelector("button")?.focus();
+  } else if (state.calibratingDeadCell) {
+    setCalibratingDeadCell(false);
+    toast("Calibration cancelled");
+  }
 }
 
 function setTool(tool) {
@@ -491,8 +609,16 @@ function updateCursor() {
   else canvas.style.cursor = "crosshair";
 }
 
+/** Shown next to the concentration, so an unexpected 1× or 2× is seen at once. */
+function renderDilutionBadge(val) {
+  const badge = $("#dilutionHeroBadge");
+  if (badge) badge.textContent = Number.isFinite(val) ? `${val}×` : "--";
+}
+
 function setDilution(val) {
   state.params.dilution_factor = val;
+  if (state.countess) delete state.countess.dilution_factor; // chosen by hand, so leaving the preset keeps it
+  renderDilutionBadge(val);
   $("#dilutionInput").value = val;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === val));
   recomputeCounts();
@@ -527,7 +653,7 @@ const chamberSettings = () => {
   return { chamber_type, dilution_factor, custom_depth_mm };
 };
 
-/** Put back the chamber, depth, and dilution used before the Countess 3 preset. */
+/** Put back the chamber, depth, and dilution used before the Countess 3 preset, except a dilution set since. */
 function leaveCountess() {
   if (!state.countess) return;
   Object.assign(state.params, state.countess);
@@ -539,17 +665,79 @@ function leaveCountess() {
  * Settings for a count on the given grid, with the squares chosen for that grid. A cropped grid is
  * different in every photo, so its squares are left to the engine (null) until some are picked.
  */
-const countParams = (gridMode = state.params.grid_mode) => ({
-  ...state.params,
-  selected_squares: state.squares[gridMode] || null,
+const countParams = ({ params, squares } = state) => ({
+  ...params,
+  selected_squares: squares[params.grid_mode] || null,
 });
 
-/** Settings for recounting the open photo. */
-const openPhotoParams = () => {
-  const cal = state.analysis.calibration;
-  const params = countParams(cal.grid_mode);
-  return cal.is_partial_grid ? { ...params, selected_squares: state.partialSquares } : params;
-};
+/** A Countess 3 image can only come from a Countess 3 chamber. */
+const COUNTESS_CHAMBER = { chamber_type: "countess_3", custom_depth_mm: null };
+
+/**
+ * Settings for recounting the open photo: those its cells were found with, plus the ones that can
+ * change without finding cells again. Other settings wait for the next count.
+ */
+function openPhotoParams() {
+  const { calibration: cal, params: used, summary } = state.analysis;
+  const { dilution_factor, chamber_type, custom_depth_mm = null } = state.params;
+  const params = {
+    ...used,
+    dilution_factor,
+    chamber_type,
+    custom_depth_mm,
+    selected_squares: cal.is_partial_grid ? state.partialSquares : state.squares[cal.grid_mode] || null,
+  };
+  if (cal.chamber_lock) Object.assign(params, COUNTESS_CHAMBER);
+  return summary.fluorescence ? { ...params, ...gateParams(summary.fluorescence) } : params;
+}
+
+/** Were the dilution, chamber, or squares changed while this photo was being counted? */
+function countSettingsMoved() {
+  const { calibration: cal, params: used } = state.analysis;
+  const live = openPhotoParams();
+  const same = (key) => JSON.stringify(live[key] ?? null) === JSON.stringify(used[key] ?? null);
+  return !["dilution_factor", "chamber_type", "custom_depth_mm"].every(same) ||
+    (!cal.is_partial_grid && cal.grid_mode === used.grid_mode && !same("selected_squares"));
+}
+
+/* ---------- Session Settings vs. an Open History Record ---------- */
+
+/**
+ * A History record brings its own dilution, chamber, squares, gates, and notes. The session's are kept
+ * aside while it is open, and come back for the next photo.
+ */
+function stashSession() {
+  if (state.recordStash) return;
+  state.recordStash = {
+    params: JSON.parse(JSON.stringify(state.params)),
+    squares: JSON.parse(JSON.stringify(state.squares)),
+    countess: state.countess && { ...state.countess },
+    flSpillover: { ...state.flSpillover },
+    meta: recordMeta(),
+    hadPhoto: !!state.analysis,
+  };
+}
+
+function releaseRecord() {
+  const stash = state.recordStash;
+  if (!stash) return;
+  const meta = nextPhotoMeta();
+  const { params, squares, countess, flSpillover } = stash;
+  // Say so when they differ, in case they were changed on purpose while the record was open.
+  const back = [["dilution_factor", "dilution"], ["chamber_type", "chamber"], ["custom_depth_mm", "depth"], ["grid_mode", "grid"]]
+    .filter(([key]) => (params[key] ?? null) !== (state.params[key] ?? null)).map(([, label]) => label);
+  if (back.length) toast(`Back to your own ${back.join(", ")} (dilution ${params.dilution_factor}×), not the record's`, { ms: 5000 });
+  Object.assign(state, { params, squares, countess, flSpillover, recordStash: null });
+  fillMeta(meta);
+  $("[data-preset='countess_3']").classList.toggle("active", !!countess);
+  syncParamsUI();
+}
+
+/** Change a setting of the microscope, which outlives an open History record. */
+function setScopeParams(patch) {
+  Object.assign(state.params, patch);
+  if (state.recordStash) Object.assign(state.recordStash.params, patch);
+}
 
 /** Do two counts of one photo share the same cropped grid, so its square numbers still apply? */
 function sameLattice(a, b) {
@@ -560,8 +748,15 @@ function sameLattice(a, b) {
 }
 
 function syncParamsUI() {
-  $("#chamberSelect").value = state.params.chamber_type;
-  $("#depthInput").value = state.params.custom_depth_mm ?? "";
+  const locked = !!state.analysis?.calibration?.chamber_lock;
+  const { chamber_type, custom_depth_mm } = locked ? COUNTESS_CHAMBER : state.params;
+  $("#chamberSelect").value = chamber_type;
+  $("#depthInput").value = custom_depth_mm ?? "";
+  ["#chamberSelect", "#depthInput"].forEach((id) => {
+    $(id).disabled = locked;
+    $(id).title = locked ? "Set by the Countess 3 image" : "";
+  });
+  renderDilutionBadge(state.params.dilution_factor);
   $("#dilutionInput").value = state.params.dilution_factor;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === state.params.dilution_factor));
   $("#gridModeSelect").value = state.params.grid_mode;
@@ -613,8 +808,9 @@ function scaleCanvas(source, w, h) {
 /** Decoded TIFF, or null when the file is not a TIFF. Checks the bytes, not the name. */
 async function decodeIfTIFF(file) {
   if (!isTIFF(await file.slice(0, 8).arrayBuffer())) return null;
-  const buffer = await file.arrayBuffer();
-  return runWorkerJob("decode_tiff", { buffer, maxSide: WORK_SIDE }, [buffer]);
+  const read = async () => ({ buffer: await file.arrayBuffer(), maxSide: WORK_SIDE });
+  const payload = await read();
+  return runWorkerJob("decode_tiff", payload, { transfer: [payload.buffer], reload: read });
 }
 
 function tiffToCanvas(t) {
@@ -650,15 +846,19 @@ async function decodeFileToCanvas(file, maxSide = WORK_SIDE) {
 
 async function loadDemo(name) {
   setMode("brightfield");
-  leaveCountess();
   const token = ++viewJob;
   showAnalyzing(true);
   try {
-    const params = countParams(DEMO_PRESETS.find((d) => d.name === name)?.grid_mode);
-    const { result, imageBuffer, width, height } = await runWorkerJob("demo", { name, params });
+    const { grid_mode } = DEMO_PRESETS.find((d) => d.name === name) || DEMO_PRESETS[0];
+    const { params, squares, countess } = state.recordStash || state;
+    const settings = countParams({ params: { ...params, ...countess, grid_mode }, squares });
+    const { result, imageBuffer, width, height } = await runWorkerJob("demo", { name, params: settings });
     if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
+    releaseRecord();
+    leaveCountess();
+    state.params.grid_mode = grid_mode;
     const base = canvasFromRGBA(new Uint8ClampedArray(imageBuffer), width, height);
-    showPhoto({ id: newId(), base, result, frameScale: null, name, saved: null });
+    showPhoto({ id: newId(), base, result, frameScale: null, name, saved: null, split: null });
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
     announceAnalysis(name, result.summary);
   } catch (err) {
@@ -682,93 +882,139 @@ async function readPhoto(file) {
     tiff = await decodeIfTIFF(file);
     base = tiff ? tiffToCanvas(tiff) : await decodeFileToCanvas(file);
   } catch (err) {
-    throw new Error(`Could not open ${file.name}${err?.message ? ` (${err.message})` : ""}`);
+    throw new Error(`Could not open ${file.name}${openErrorHint(file, err)}`);
   }
   if (tiff) base.origWidth = tiff.origWidth;
+  base.countess3 = !!tiff?.pxPerUm; // only Countess 3 files carry a scale
   return { base, name: fileStem(file), frameScale: tiff?.pxPerUm ? (tiff.pxPerUm * tiff.width) / tiff.origWidth : null };
 }
 
+const openErrorHint = (file, err) =>
+  /\.hei[cf]$/i.test(file.name) ? " (this browser can't read HEIC; export it as JPEG)" : err?.message ? ` (${err.message})` : "";
+
 const isCountess = (p) => p.chamber_type === "countess_3" && p.grid_mode === "free_fov";
-const countSettings = () => ({ params: countParams(), countess: isCountess(state.params) });
+const countSettings = (session = state) => ({ params: countParams(session), countess: isCountess(session.params) });
+
+/**
+ * Scale of a Countess image opened with the preset. The full 4:3 frame may have been exported at any
+ * size, so its width stands for 2592 px. Any other shape is a crop at the original size.
+ */
+function countessScale(base, origWidth) {
+  const isFullFrame = Math.abs(base.width / base.height / COUNTESS_ASPECT - 1) < 0.01;
+  return (COUNTESS_PX_PER_UM * base.width) / (isFullFrame ? COUNTESS_WIDTH : origWidth);
+}
 
 /** Count one image. Does not touch the view. */
 async function countCanvas(base, frameScale, { params, countess }) {
-  const origWidth = base.origWidth || base.width;
-  const scale = frameScale || (countess ? (COUNTESS_PX_PER_UM * base.width) / origWidth : null);
-  const { buffer } = base.getContext("2d").getImageData(0, 0, base.width, base.height).data;
+  const { width, height } = base;
+  const origWidth = base.origWidth || width;
+  const scale = frameScale || (countess ? countessScale(base, origWidth) : null);
+  const locked = !!(base.countess3 && frameScale);
   // A Countess frame has a known scale and no counting grid.
-  const used = scale ? { ...params, grid_mode: "free_fov", manual_px_per_micron: scale, enable_grid_suppression: false } : params;
-  const { result } = await runWorkerJob("analyze", { buffer, width: base.width, height: base.height, params: used }, [buffer]);
+  const used = scale ? { ...params, grid_mode: "free_fov", manual_px_per_micron: scale, enable_grid_suppression: false } : { ...params };
+  if (locked) Object.assign(used, COUNTESS_CHAMBER);
+  const read = () => ({ buffer: base.getContext("2d").getImageData(0, 0, width, height).data.buffer, width, height, params: used });
+  const payload = read();
+  const { result } = await runWorkerJob("analyze", payload, { transfer: [payload.buffer], reload: read });
   if (scale) {
     const { grid_mode, manual_px_per_micron, enable_grid_suppression } = params;
     Object.assign(result.params, { grid_mode, manual_px_per_micron, enable_grid_suppression });
     result.calibration.known_scale = true;
   }
+  if (locked) result.calibration.chamber_lock = COUNTESS_CHAMBER.chamber_type;
   result.orig_width = origWidth;
   return result;
 }
+
+/** Name without its trailing number, so "HEK_01", "HEK (2)", and "IMG_4411" group as one series. */
+const seriesStem = (name) => name.replace(/[\s_\-.]*\(?\d+\)?$/, "").trim().toLowerCase();
+
+/** A folder of different samples dropped by mistake would be averaged into one count. */
+const looksUnrelated = (names) => names.length > 4 && new Set(names.map(seriesStem)).size > 4;
 
 /**
  * Count photos one after another and show the last one. Each is saved to History, added to the
  * replicate pool, or just shown. Several at once are always kept, or all but the last would be lost.
  */
-async function runPhotos(readers, { from = "file", keep = readers.length > 1 } = {}) {
+async function runPhotos(readers, { from = "file", keep = readers.length > 1, names = [] } = {}) {
   if (photosRunning) {
-    toast("Still counting");
+    toast(names.length ? `Still counting. Not opened: ${nameList(names)}` : "Still counting", { ms: names.length ? 5000 : 2600 });
     return;
   }
   photosRunning = true;
-  renderCameraControls();
   const token = ++viewJob;
   const inView = () => state.mode === "brightfield" && token === viewJob;
-  const settings = countSettings();
-  const goal = pool.on ? "pool" : batch.on || keep ? "save" : "show";
-  // Notes typed while a photo is open belong to that photo, not to the ones after it.
-  const notes = state.analysis ? "" : $("#notesInput").value.trim();
+  // Everything below is read once. Opening History or typing during a batch must not relabel the rest.
+  const session = state.recordStash || state;
+  const settings = countSettings(session);
+  const hadPhoto = state.recordStash ? state.recordStash.hadPhoto : !!state.analysis;
+  const meta = nextPhotoMeta();
+  const unrelated = pool.on && looksUnrelated(names);
+  const goal = pool.on && !unrelated ? "pool" : batch.on || keep ? "save" : "show";
   const n = readers.length;
-  let last = null, kept = 0, problem = "";
-  for (let i = 0; i < n; i++) {
-    if (inView()) showAnalyzing(true, n > 1 ? `Counting ${i + 1} of ${n}…` : undefined);
-    try {
-      const { base, name, frameScale } = await readers[i]();
-      const result = await countCanvas(base, frameScale, settings);
-      last = { id: newId(), base, result, frameScale, name, saved: null, from: goal === "show" ? "file" : from };
-      if (goal === "show") continue;
-      const numbered = autoName();
-      last.name = numbered || name;
-      if (goal === "pool") putInPool(last);
-      else {
-        last.notes = notes;
-        last.saved = await saveAnalysis(last);
+  const problems = [];
+  let last = null, kept = 0;
+  try {
+    renderCameraControls();
+    for (let i = 0; i < n; i++) {
+      if (inView()) showAnalyzing(true, n > 1 ? `Counting ${i + 1} of ${n}…` : undefined);
+      let reserved = null, name = "";
+      try {
+        const photo = await readers[i]();
+        name = photo.name;
+        const { base, frameScale } = photo;
+        const result = await countCanvas(base, frameScale, settings);
+        const counted = { id: newId(), base, result, frameScale, name, saved: null, from: goal === "show" ? "file" : from };
+        last = counted; // from here on it is shown even if saving fails, so the count is never lost
+        if (goal === "show") {
+          counted.split = hadPhoto ? null : undefined;
+          continue;
+        }
+        reserved = reserveName();
+        if (reserved) counted.name = reserved.name;
+        if (goal === "pool") putInPool(counted);
+        else {
+          Object.assign(counted, { notes: meta.notes, split: meta.split_ratio });
+          counted.saved = await saveAnalysis({ ...counted, meta });
+        }
+        kept++;
+      } catch (err) {
+        releaseName(reserved);
+        if (reserved && last) last.name = name;
+        const text = err?.message || "Unknown error";
+        problems.push(!name || text.includes(name) ? text : `${name}: ${text}`);
       }
-      if (numbered) setNextNumber(batch.next + 1);
-      kept++;
-    } catch (err) {
-      problem = err?.message || "Unknown error";
     }
+  } finally {
+    photosRunning = false;
+    if (inView()) showAnalyzing(false);
+    renderCameraControls();
   }
-  photosRunning = false;
-  if (inView()) {
-    showAnalyzing(false);
-    if (last) showPhoto(last);
+  let moved = false;
+  if (last && inView()) {
+    releaseRecord();
+    showPhoto(last);
+    moved = kept > 0 && goal === "save" && state.dirty;
   }
-  renderCameraControls();
   if (goal === "save" && kept) refreshHistoryCount();
   if (last && goal !== "pool") announceAnalysis(last.name, last.result.summary);
-  report(photoMessage({ n, kept, last, goal, problem }));
+  report(photoMessage({ n, kept, last, goal, problems }), problems.length ? 6000 : undefined);
+  if (moved) toast(`Settings changed while counting. ${n > 1 ? "Saved counts use" : "The saved count uses"} ${settings.params.dilution_factor}× and the earlier settings.`, { ms: 6000 });
+  if (unrelated) toast("Not pooled: these names look like different samples. Select them in History to pool them.", { ms: 6000 });
 }
 
-function photoMessage({ n, kept, last, goal, problem }) {
+function photoMessage({ n, kept, last, goal, problems }) {
   if (n > 1) {
     const done = goal === "pool" ? `Added ${kept}${kept < n ? ` of ${n}` : ""} photos to pool` : `Saved ${kept}${kept < n ? ` of ${n}` : ""} counts`;
-    return problem ? `${done}. ${problem}` : done;
+    return problems.length ? `${done}. ${nameList(problems)}` : done;
   }
-  if (!last) return problem;
-  if (problem) return `Not saved: ${problem}`;
+  if (problems.length) return problems[0].startsWith("Could not open") ? problems[0] : `${goal === "show" ? "Not counted" : "Not saved"}: ${problems[0]}`;
+  if (!last) return "Nothing to count";
   if (goal === "show") return `Counted in ${Math.round(last.result.timings_ms.total)} ms`;
   const s = last.result.summary;
   if (goal === "pool") {
     const p = poolReplicateRecords(pool.items);
+    if (!p) return `Added ${last.name} · ${s.included_total} cells`;
     return `Added ${last.name} · ${s.included_total} cells · Mean of ${pool.items.length}: ${formatSci(p.summary.concentration_per_ml)}/mL`;
   }
   const v = viabilityOf(s);
@@ -776,19 +1022,20 @@ function photoMessage({ n, kept, last, goal, problem }) {
 }
 
 /** Messages go to the viewfinder while the camera is open. */
-function report(msg) {
-  if ($("#cameraModal").classList.contains("hidden")) toast(msg);
-  else setCameraStatus(msg);
+function report(msg, ms) {
+  if (isOpen("#cameraModal")) setCameraStatus(msg);
+  else toast(msg, { ms });
 }
 
-function showPhoto({ id, base, result, frameScale, name, saved, notes, from = "file" }) {
+function showPhoto({ id, base, result, frameScale, name, saved, notes, split, from = "file", adopt = false }) {
   $("#sampleNameInput").value = name;
   if (notes !== undefined) $("#notesInput").value = notes;
+  if (split !== undefined) fillSplit(split);
   state.frameScale = frameScale;
   state.photoId = id;
   state.saved = saved;
   state.dirty = false;
-  hydrateSession(result, base);
+  hydrateSession(result, base, { adopt });
   const next = $("#nextPhotoBtn");
   next.dataset.from = from;
   next.classList.toggle("hidden", from === "file");
@@ -816,14 +1063,26 @@ async function analyzeCurrentCanvas() {
   }
 }
 
-function hydrateSession(result, baseCanvas) {
+/**
+ * Show a counted image. A new count keeps the session's settings, even ones changed while it ran.
+ * A History record (`adopt`) brings its own; call stashSession() first.
+ */
+function hydrateSession(result, baseCanvas, { adopt = false } = {}) {
   state.analysis = result;
-  if (result.params.grid_mode !== "free_fov") leaveCountess();
-  // Records saved before the depth override existed used the chamber's own depth.
-  state.params = { ...state.params, custom_depth_mm: null, ...result.params };
-  const grid = result.calibration.grid_mode;
-  state.partialSquares = result.calibration.is_partial_grid ? result.params.selected_squares || null : null;
-  if (!result.calibration.is_partial_grid && SQUARE_DEFAULTS[grid] && result.params.selected_squares) state.squares[grid] = [...result.params.selected_squares];
+  const { calibration: cal, params } = result;
+  if (adopt) {
+    state.countess = null;
+    // Records saved before the depth override existed used the chamber's own depth.
+    state.params = { ...state.params, custom_depth_mm: null, thresholds: {}, threshold_auto: {}, ...params };
+    if (!cal.is_partial_grid && SQUARE_DEFAULTS[cal.grid_mode] && params.selected_squares) {
+      state.squares = { ...state.squares, [cal.grid_mode]: [...params.selected_squares] };
+    }
+  }
+  state.partialSquares = cal.is_partial_grid ? params.selected_squares || null : null;
+  if (!adopt && countSettingsMoved()) {
+    resummarize();
+    if (state.saved) state.dirty = true;
+  }
   syncParamsUI();
 
   state.baseCanvas = baseCanvas;
@@ -835,6 +1094,7 @@ function hydrateSession(result, baseCanvas) {
   }
   state.undoStack = [];
   state.redoStack = [];
+  endDrag();
   updateUndoButtons();
 
   $("#emptyStage").classList.add("hidden");
@@ -850,8 +1110,8 @@ function hydrateSession(result, baseCanvas) {
   updateSeeding();
 }
 
-function recomputeCounts() {
-  if (!state.analysis) return;
+/** Count again from the cell list with the current dilution, chamber, squares, and gates. */
+function resummarize() {
   const fluorescence = state.analysis.summary.fluorescence;
   const params = openPhotoParams();
   state.analysis.summary = summarizeCounts(
@@ -863,41 +1123,91 @@ function recomputeCounts() {
   );
   if (fluorescence) {
     state.analysis.summary.fluorescence = fluorescence;
+    fluorescence.spillover = params.spillover;
     refreshFluorescence(state.analysis.summary, state.analysis.cells, { histograms: true });
   }
   state.analysis.params = params;
+}
+
+function recomputeCounts() {
+  if (!state.analysis) return;
+  resummarize();
   markDirty();
   renderInspector();
   updateSeeding();
   draw();
 }
 
+const CALC_OUTPUTS = [
+  "#recipeCellVol", "#recipeMediaVol", "#recipeTotalCells", "#recipeTotalVol",
+  "#resuspVolOut", "#resuspVolUlOut", "#resuspVialsOut", "#resuspExactVialsOut", "#resuspTotalCells", "#resuspDirectOut",
+  "#chromiumCellUl", "#chromiumWaterUl", "#chromiumStockConc", "#chromiumCellsToLoad", "#chromiumMultiplet", "#chromiumActionBadge",
+];
+
+/** No concentration, no volumes. Old ones must not outlive the count they came from. */
+function clearCalculators(todo) {
+  CALC_OUTPUTS.forEach((id) => ($(id).textContent = "--"));
+  $("#chromiumActionBadge").className = "status-text";
+  ["#recipeGuidance", "#resuspGuidance"].forEach((id) => ($(id).textContent = `${todo} to calculate volumes.`));
+  $("#chromiumGuidance").textContent = `${todo} to calculate 10x loading volumes.`;
+  ["#resuspWarnings", "#chromiumWarnings"].forEach((id) => ($(id).innerHTML = ""));
+}
+
+const LIVE_ONLY_BOXES = ["#seedLiveOnly", "#resuspLiveOnly", "#chromiumLiveOnly"];
+
+/** A grayscale photo has no viability, so "live only" is off and says why. The choice returns with the next stained photo. */
+function renderLiveOnly(grayscale) {
+  for (const id of LIVE_ONLY_BOXES) {
+    const box = $(id);
+    if (!box) continue;
+    const row = box.closest(".toggle-row") || box.parentElement;
+    let note = row.querySelector(".live-only-note");
+    if (grayscale && !box.disabled) {
+      box.dataset.wanted = String(box.checked);
+      box.checked = false;
+      box.disabled = true;
+    } else if (!grayscale && box.disabled) {
+      box.checked = box.dataset.wanted !== "false";
+      box.disabled = false;
+    }
+    if (grayscale && !note) {
+      note = document.createElement("span");
+      note.className = "muted live-only-note";
+      note.textContent = "Grayscale: using total cells";
+      row.append(note);
+    } else if (!grayscale) note?.remove();
+  }
+}
+
+/** Number in a field, or `fallback` when it is empty or below `min`. Zero is a valid entry. */
+function fieldNumber(sel, fallback, min = 0) {
+  const v = parseFloat($(sel)?.value);
+  return Number.isFinite(v) && v >= min ? v : fallback;
+}
+
+const CHROMIUM_ACTIONS = { ready: "Ready", dilute: "Dilute", concentrate: "Concentrate", insufficient: "Too few cells" };
+
 function updateSeeding() {
-  if (!state.analysis) return;
-  const s = state.analysis.summary;
-  const noScale = Boolean(s.fluorescence && !s.fluorescence.scale_known);
-  if (noScale) {
-    ["#recipeCellVol", "#recipeMediaVol", "#recipeTotalCells", "#recipeTotalVol"].forEach((id) => ($(id).textContent = "--"));
-    $("#recipeGuidance").textContent = "Set the image scale to calculate volumes.";
-    ["#resuspVolOut", "#resuspVolUlOut", "#resuspVialsOut", "#resuspExactVialsOut", "#resuspTotalCells", "#resuspDirectOut"].forEach((id) => ($(id).textContent = "--"));
-    $("#resuspGuidance").textContent = "Set the image scale to calculate volumes.";
-    $("#resuspWarnings").innerHTML = "";
-    ["#chromiumCellUl", "#chromiumWaterUl", "#chromiumStockConc", "#chromiumCellsToLoad", "#chromiumMultiplet"].forEach((id) => ($(id).textContent = "--"));
-    $("#chromiumActionBadge").textContent = "--";
-    $("#chromiumActionBadge").className = "status-text";
-    $("#chromiumGuidance").textContent = "Set the image scale to calculate 10x loading volumes.";
-    $("#chromiumWarnings").innerHTML = "";
+  if (!state.analysis) {
+    clearCalculators("Open a slide");
     return;
   }
-  const viability = viabilityOf(s);
+  const s = state.analysis.summary;
+  if (s.fluorescence && !s.fluorescence.scale_known) {
+    clearCalculators("Set the image scale");
+    return;
+  }
+  const viability = s.fluorescence ? null : viabilityOf(s);
+  if (!s.fluorescence) renderLiveOnly(viability === null);
+  const liveOnly = (sel) => viability !== null && $(sel).checked;
   const plan = computeSeedingPlan({
     concentration_per_ml: s.concentration_per_ml,
     target_cells_per_well: parseFloat($("#seedTargetInput").value) || 200000,
     num_wells: parseInt($("#seedWellsInput").value, 10) || 6,
     volume_per_well_ml: parseFloat($("#seedVolInput").value) || 2.0,
-    overage_percent: parseFloat($("#seedOverageInput").value) || 10,
-    use_live_only: !s.fluorescence && viability !== null && $("#seedLiveOnly").checked,
-    viability_percent: viability ?? 100,
+    overage_percent: fieldNumber("#seedOverageInput", 10),
+    use_live_only: liveOnly("#seedLiveOnly"),
+    viability_percent: viability ?? 100, // unused without live-only
   });
   $("#recipeCellVol").textContent = `${plan.cell_suspension_ml.toFixed(3)} mL`;
   $("#recipeMediaVol").textContent = `${plan.fresh_media_ml.toFixed(3)} mL`;
@@ -906,16 +1216,20 @@ function updateSeeding() {
   $("#recipeGuidance").textContent = plan.guidance;
 
   // Resuspend & cryovials plan
+  const pelletUl = fieldNumber("#resuspDeadVolInput", 0);
   const resusp = computeResuspensionPlan({
     concentration_per_ml: s.concentration_per_ml,
-    current_volume_ml: parseFloat($("#resuspVolInput").value) || 0,
-    viability_percent: viability ?? 100,
-    use_live_only: !s.fluorescence && viability !== null && $("#resuspLiveOnly").checked,
+    current_volume_ml: fieldNumber("#resuspVolInput", 0),
+    viability_percent: viability,
+    use_live_only: liveOnly("#resuspLiveOnly"),
     target_concentration_per_ml: parseFloat($("#resuspTargetInput").value) || 1e6,
     vial_volume_ml: parseFloat($("#resuspVialInput").value) || 1.0,
+    pellet_dead_volume_ul: pelletUl,
   });
+  const ul = (v) => `${Math.round(v).toLocaleString("en-US")} µL`;
   $("#resuspVolOut").textContent = `${resusp.resuspend_volume_ml.toFixed(3)} mL`;
-  $("#resuspVolUlOut").textContent = `${Math.round(resusp.resuspend_volume_ul).toLocaleString("en-US")} µL`;
+  // The liquid left on the pellet is part of the final volume, so less buffer goes in.
+  $("#resuspVolUlOut").textContent = pelletUl > 0 ? `Add ${ul(resusp.buffer_to_add_ul)}` : ul(resusp.resuspend_volume_ul);
   $("#resuspVialsOut").textContent = String(resusp.full_vials);
   $("#resuspExactVialsOut").textContent = `${resusp.vial_count_exact.toFixed(2)} exact`;
   $("#resuspTotalCells").textContent = formatSci(resusp.total_cells);
@@ -926,22 +1240,25 @@ function updateSeeding() {
   $("#resuspWarnings").innerHTML = resusp.warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
 
   // 10x Genomics Chromium loading
-  const presetKey = $("#chromiumPresetSelect").value || "3p_v3.1";
-  const targetRec = parseInt($("#chromiumRecoveryInput").value, 10) || 10000;
   const cr = computeSingleCellLoading({
     concentration_per_ml: s.concentration_per_ml,
-    viability_percent: viability ?? 100,
-    use_live_only: !s.fluorescence && viability !== null && $("#chromiumLiveOnly").checked,
-    target_recovery: targetRec,
-    preset: presetKey,
-    current_volume_ml: parseFloat($("#chromiumCurrentVolInput").value) || 1.0,
+    viability_percent: viability, // null when unknown, never 100
+    use_live_only: liveOnly("#chromiumLiveOnly"),
+    target_recovery: parseInt($("#chromiumRecoveryInput").value, 10) || 10000,
+    preset: $("#chromiumPresetSelect").value || "3p_v3.1",
+    current_volume_ml: fieldNumber("#chromiumCurrentVolInput", 1.0),
+    pellet_dead_volume_ul: fieldNumber("#chromiumDeadVolInput", 0),
   });
   const badge = $("#chromiumActionBadge");
-  const actionLabel = cr.recommended_action === "ready" ? "Ready" : cr.recommended_action === "dilute" ? "Dilute" : "Concentrate";
-  badge.textContent = actionLabel;
-  badge.className = `status-text ${cr.recommended_action === "ready" ? "pass" : cr.feasible ? "warn" : "fail"}`;
-  $("#chromiumCellUl").textContent = cr.cell_suspension_ul > 0 ? `${cr.cell_suspension_ul.toFixed(1)} µL` : "-- µL";
-  $("#chromiumWaterUl").textContent = cr.cell_suspension_ul > 0 ? `${cr.water_ul.toFixed(1)} µL` : "-- µL";
+  const action = cr.recommended_action;
+  badge.textContent = CHROMIUM_ACTIONS[action] || action;
+  badge.className = `status-text ${action === "ready" ? "pass" : action !== "insufficient" && cr.feasible ? "warn" : "fail"}`;
+  // Volumes are for this stock as it is. When it has to be adjusted first, the text below has them.
+  const loadable = cr.cell_suspension_ul > 0;
+  $("#chromiumCellUl").textContent = loadable ? `${cr.cell_suspension_ul.toFixed(1)} µL` : "-- µL";
+  $("#chromiumWaterUl").textContent = loadable ? `${cr.water_ul.toFixed(1)} µL` : "-- µL";
+  const diluentLabel = $("#chromiumWaterUl").previousElementSibling;
+  if (diluentLabel) diluentLabel.textContent = cr.diluent === "PBS" ? "PBS" : "Water";
   $("#chromiumStockConc").textContent = `${Math.round(cr.cells_per_ul).toLocaleString("en-US")} /µL`;
   $("#chromiumCellsToLoad").textContent = cr.cells_to_load.toLocaleString("en-US");
   $("#chromiumMultiplet").textContent = `${cr.estimated_multiplet_pct.toFixed(1)}%`;
@@ -976,8 +1293,11 @@ function bindCalculatorEvents() {
       updateSeeding();
     })
   );
-  ["#resuspVolInput", "#resuspTargetInput", "#resuspVialInput", "#resuspLiveOnly", "#chromiumPresetSelect", "#chromiumRecoveryInput", "#chromiumCurrentVolInput", "#chromiumLiveOnly"].forEach((id) =>
-    $(id).addEventListener("input", () => {
+  [
+    "#resuspVolInput", "#resuspTargetInput", "#resuspVialInput", "#resuspDeadVolInput", "#resuspLiveOnly",
+    "#chromiumPresetSelect", "#chromiumRecoveryInput", "#chromiumCurrentVolInput", "#chromiumDeadVolInput", "#chromiumLiveOnly",
+  ].forEach((id) =>
+    $(id)?.addEventListener("input", () => {
       if (id === "#chromiumRecoveryInput") {
         const val = $("#chromiumRecoveryInput").value;
         $$("[data-chromium-recovery]").forEach((b) => b.classList.toggle("active", b.dataset.chromiumRecovery === val));
@@ -1015,6 +1335,7 @@ function renderInspector() {
     return;
   }
 
+  renderDilutionBadge(s.dilution_factor);
   $("#concValue").textContent = formatSci(s.concentration_per_ml);
   $("#concCI").textContent = s.included_total > 0
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
@@ -1054,14 +1375,17 @@ function renderInspector() {
   renderSquares(s, cal, stained);
 
   const qcBadge = $("#qcBadge");
+  const qcFailLabel = cal.scale_estimated ? "Grid not found" : (q.focus_score < 25 ? "Blurry" : "Fail");
   qcBadge.className = `status-text ${q.qc_status}`;
-  qcBadge.textContent = q.qc_status === "pass" ? "Good" : q.qc_status === "warn" ? "Check" : "Blurry";
+  qcBadge.textContent = q.qc_status === "pass" ? "Good" : q.qc_status === "warn" ? "Check" : qcFailLabel;
   const focusLabel = q.focus_score >= 80 ? "Sharp" : q.focus_score >= 25 ? "Fair" : "Soft";
   $("#qcFocus").textContent = `${focusLabel} (${q.focus_score.toFixed(0)})`;
   $("#qcGlare").textContent = `${(q.glare_ratio * 100).toFixed(1)}%`;
   $("#qcUniform").textContent = `${Math.round(q.illumination_uniformity * 100)}%`;
-  $("#qcCal").textContent = cal.auto_detected ? "Auto" : state.frameScale || cal.known_scale ? "Countess 3" : "Manual";
-  $("#qcMedianDiam").textContent = formatMedianDiameterIQR(a.cells, stained);
+  $("#qcCal").textContent = calibrationSource(a);
+  const diam = $("#qcMedianDiam");
+  diam.textContent = formatMedianDiameterIQR(a.cells, stained);
+  if (diam.previousElementSibling) diam.previousElementSibling.textContent = stained && s.included_live > 0 ? "Live Ø" : "Cell Ø";
 
   const wList = $("#warningsList");
   wList.innerHTML = "";
@@ -1075,6 +1399,13 @@ function renderInspector() {
     wList.appendChild(box);
   });
   renderPool();
+}
+
+/** Where the px/µm scale comes from. A scale the engine had to guess must not look like a choice. */
+function calibrationSource({ calibration: cal, params }) {
+  if (cal.auto_detected) return "Auto";
+  if (state.frameScale || cal.known_scale) return "Countess 3";
+  return !cal.scale_estimated && (cal.user_adjusted || params.manual_px_per_micron) ? "Manual" : "Estimated";
 }
 
 function formatMedianDiameterIQR(cells, stained) {
@@ -1095,23 +1426,17 @@ function formatMedianDiameterIQR(cells, stained) {
   return `${qAt(0.5).toFixed(1)} µm (IQR ${qAt(0.25).toFixed(1)} to ${qAt(0.75).toFixed(1)})`;
 }
 
+/** Add a dilution recipe to the "High density" warning. 10 µL in 10 × (N - 1) µL is exact at every N. */
 function enrichDensityWarnings(warnings, summary) {
-  if (!(summary?.mean_per_large_square > 200)) return warnings;
-  const extraDil = Math.max(2, Math.ceil(summary.mean_per_large_square / 75));
-  const sampleUl = extraDil <= 10 ? Math.round(100 / extraDil) : 10;
-  const bufferUl = extraDil <= 10 ? 100 - sampleUl : (extraDil - 1) * 10;
-  const estPerSq = Math.round(summary.mean_per_large_square / extraDil);
-  const hint = `Try 1:${extraDil} dilution (${sampleUl} uL sample + ${bufferUl} uL buffer) to hit ~${estPerSq}/sq.`;
-  let patched = false;
-  const next = warnings.map((w) => {
-    if (!patched && /^High density/i.test(w)) {
-      patched = true;
-      return `${w} ${hint}`;
-    }
-    return w;
-  });
-  if (!patched) next.push(`High density (${summary.mean_per_large_square.toFixed(1)}/sq). ${hint}`);
-  return next;
+  if (summary?.density_status !== "high" || !(summary.mean_per_large_square > 0)) return warnings;
+  const mean = summary.mean_per_large_square;
+  const extra = Math.max(2, Math.ceil(mean / 75));
+  const unit = summary.is_partial_grid || summary.grid_mode === "free_fov" ? "mm²" : "sq";
+  const total = Number((summary.dilution_factor * extra).toFixed(2));
+  const hint = `Dilute ${extra}× more: 10 µL sample + ${10 * (extra - 1)} µL buffer, for about ${Math.round(mean / extra)}/${unit}. Then set the total dilution to ${total}×.`;
+  const at = warnings.findIndex((w) => /^High density/i.test(w));
+  if (at < 0) return [...warnings, `High density (${mean.toFixed(1)}/${unit}). ${hint}`];
+  return warnings.map((w, i) => (i === at ? `${w} ${hint}` : w));
 }
 
 const CLIPPED_HINT = "Clipped by frame or eyepiece";
@@ -1198,11 +1523,13 @@ function resizeCanvas() {
   canvas.height = Math.max(1, Math.floor(rect.height * dpr));
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   redrawHistograms();
-  draw();
+  if (state.autoFit && state.baseCanvas && rect.width > 1) fitImageToCanvas();
+  else draw();
 }
 
 function fitImageToCanvas() {
   if (!state.baseCanvas) return;
+  state.autoFit = true;
   const rect = $("#canvasViewport").getBoundingClientRect();
   const pad = 42;
   const sx = (rect.width - pad * 2) / state.baseCanvas.width;
@@ -1215,6 +1542,7 @@ function fitImageToCanvas() {
 }
 
 function zoomBy(factor, cx = null, cy = null) {
+  state.autoFit = false;
   const rect = $("#canvasViewport").getBoundingClientRect();
   const x = cx ?? rect.width * 0.5;
   const y = cy ?? rect.height * 0.5;
@@ -1284,6 +1612,13 @@ function drawGridOverlay() {
   const { origin_x: ox, origin_y: oy, grid_width_px: gw, grid_height_px: gh } = cal;
   const accent = getCssVar("--accent");
 
+  ctx.save();
+  // Squares and rulings are laid out upright, so turn the canvas to the tilt of the grid.
+  if (cal.rotation_deg && Number.isFinite(cal.rotation_cx) && Number.isFinite(cal.rotation_cy)) {
+    ctx.translate(cal.rotation_cx, cal.rotation_cy);
+    ctx.rotate((-cal.rotation_deg * Math.PI) / 180);
+    ctx.translate(-cal.rotation_cx, -cal.rotation_cy);
+  }
   drawSquares(ctx, state.analysis, {
     lineWidth: 1.4 / state.zoom, stroke: accent, included: getCssVar("--live"), excluded: getCssVar("--dead"),
   });
@@ -1301,14 +1636,23 @@ function drawGridOverlay() {
       ctx.stroke();
     });
   }
+  ctx.restore();
+}
+
+/** Image position along the axes of the grid, which may be tilted in the photo. */
+function gridPoint(pt, cal) {
+  const [x, y] = imageToGrid(pt.x, pt.y, cal);
+  return { x, y };
 }
 
 /** Rulings, with the counted edges in green and the excluded ones in red. */
 function drawGridLines(cal, { ox, oy, gw, gh }) {
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(0, 0, state.analysis.image_width, state.analysis.image_height);
-  ctx.clip();
+  if (!cal.rotation_deg) {
+    ctx.beginPath();
+    ctx.rect(0, 0, state.analysis.image_width, state.analysis.image_height);
+    ctx.clip();
+  }
   const divs = { full_grid_3mm: 3, center_5x5_1mm: 5 }[cal.grid_mode] || 4;
   ctx.strokeStyle = "rgba(110, 110, 115, 0.45)";
   ctx.lineWidth = 1.0 / state.zoom;
@@ -1377,26 +1721,37 @@ function drawDetections() {
 
 /* ---------- Editing & Undo/Redo ---------- */
 
-function pushUndo() {
+/** Everything an edit can change: cells, the grid position, and the spillover settings. */
+const editSnapshot = () => JSON.parse(JSON.stringify({
+  cells: state.analysis.cells, calibration: state.analysis.calibration, spillover: state.flSpillover,
+}));
+
+function pushUndo(snapshot = null) {
   if (!state.analysis) return;
-  state.undoStack.push(JSON.parse(JSON.stringify(state.analysis.cells)));
+  state.undoStack.push(snapshot || editSnapshot());
   if (state.undoStack.length > 50) state.undoStack.shift();
   state.redoStack = [];
   updateUndoButtons();
 }
 
 function undo() {
-  if (!state.undoStack.length || !state.analysis) return;
-  state.redoStack.push(JSON.parse(JSON.stringify(state.analysis.cells)));
-  state.analysis.cells = state.undoStack.pop();
-  updateUndoButtons();
-  recomputeCounts();
+  stepHistory(state.undoStack, state.redoStack);
 }
 
 function redo() {
-  if (!state.redoStack.length || !state.analysis) return;
-  state.undoStack.push(JSON.parse(JSON.stringify(state.analysis.cells)));
-  state.analysis.cells = state.redoStack.pop();
+  stepHistory(state.redoStack, state.undoStack);
+}
+
+function stepHistory(from, to) {
+  if (!from.length || !state.analysis || state.dragHandle) return;
+  to.push(editSnapshot());
+  const { cells, calibration, spillover } = from.pop();
+  Object.assign(state.analysis, { cells, calibration });
+  const f = state.analysis.summary.fluorescence;
+  if (f) {
+    state.flSpillover = spillover;
+    if (Object.keys(activeSpilloverCoeffs(f.channels)).length) compensateCells(cells, f.channels);
+  }
   updateUndoButtons();
   recomputeCounts();
 }
@@ -1424,16 +1779,42 @@ function onCanvasWheel(e) {
   zoomBy(e.deltaY < 0 ? 1.14 : 0.88, e.clientX - rect.left, e.clientY - rect.top);
 }
 
+/** Keep getting this pointer's moves when it leaves the image, so a drag always ends. */
+function claimPointer(e) {
+  state.activePointer = e.pointerId;
+  try {
+    canvas.setPointerCapture(e.pointerId);
+  } catch {} // the pointer is already gone
+}
+
+function startPan(e, sx, sy) {
+  claimPointer(e);
+  state.isPanning = true;
+  state.panStart = { x: sx - state.panX, y: sy - state.panY };
+  canvas.style.cursor = "grabbing";
+}
+
+/** Forget the pan, lasso, or grid drag in progress. */
+function endDrag() {
+  if (state.activePointer !== null && canvas.hasPointerCapture?.(state.activePointer)) canvas.releasePointerCapture(state.activePointer);
+  Object.assign(state, {
+    activePointer: null, isPanning: false, isLassoing: false, lassoPoints: [],
+    dragHandle: null, dragStartImg: null, dragOrigCal: null, dragSnapshot: null,
+  });
+  updateCursor();
+}
+
+/** A second finger, or the end of a pointer that is not the one dragging. */
+const isOtherPointer = (e) => state.activePointer !== null && e.pointerId !== state.activePointer;
+
 function onPointerDown(e) {
-  if (!state.analysis) return;
+  if (!state.analysis || isOtherPointer(e)) return;
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const imgPt = screenToImage(sx, sy);
 
   if (e.button === 1 || state.spaceHeld) {
-    state.isPanning = true;
-    state.panStart = { x: sx - state.panX, y: sy - state.panY };
-    canvas.style.cursor = "grabbing";
+    startPan(e, sx, sy);
     return;
   }
 
@@ -1450,11 +1831,7 @@ function onPointerDown(e) {
       hit.is_live = !hit.is_live;
       hit.is_manual = true;
       recomputeCounts();
-    } else {
-      state.isPanning = true;
-      state.panStart = { x: sx - state.panX, y: sy - state.panY };
-      canvas.style.cursor = "grabbing";
-    }
+    } else startPan(e, sx, sy);
   } else if (isFl && state.tool === "add_live") {
     addFluorescenceCell(imgPt);
   } else if (state.tool === "add_live" || state.tool === "add_dead") {
@@ -1477,11 +1854,13 @@ function onPointerDown(e) {
     });
     recomputeCounts();
   } else if (state.tool === "lasso") {
+    claimPointer(e);
     state.isLassoing = true;
     state.lassoPoints = [imgPt];
-  } else if (state.tool === "calibrate") {
+  } else if (state.tool === "calibrate" && state.analysis.calibration.grid_mode !== "free_fov") {
     const cal = state.analysis.calibration;
     const hitR = 18 / state.zoom;
+    const at = gridPoint(imgPt, cal);
     const corners = {
       tl: [cal.origin_x, cal.origin_y],
       tr: [cal.origin_x + cal.grid_width_px, cal.origin_y],
@@ -1490,17 +1869,32 @@ function onPointerDown(e) {
     };
     state.dragHandle = null;
     for (const [key, [hx, hy]] of Object.entries(corners)) {
-      if (Math.hypot(imgPt.x - hx, imgPt.y - hy) <= hitR) { state.dragHandle = key; break; }
+      if (Math.hypot(at.x - hx, at.y - hy) <= hitR) { state.dragHandle = key; break; }
     }
-    if (!state.dragHandle && imgPt.x >= cal.origin_x && imgPt.x <= cal.origin_x + cal.grid_width_px &&
-        imgPt.y >= cal.origin_y && imgPt.y <= cal.origin_y + cal.grid_height_px) {
+    if (!state.dragHandle && at.x >= cal.origin_x && at.x <= cal.origin_x + cal.grid_width_px &&
+        at.y >= cal.origin_y && at.y <= cal.origin_y + cal.grid_height_px) {
       state.dragHandle = "move";
     }
     if (state.dragHandle) {
-      state.dragStartImg = imgPt;
+      claimPointer(e);
+      state.dragStartImg = at;
       state.dragOrigCal = { ...cal };
+      state.dragSnapshot = editSnapshot(); // becomes an undo step if the grid really moves
     }
   }
+}
+
+/** Resize a square grid about the corner opposite the dragged one, which stays where it is. */
+function resizeWholeGrid(cal, o, handle, dx, dy) {
+  const right = handle.includes("r"), bottom = handle.includes("b");
+  const side = Math.max(60, Math.min(o.grid_width_px + (right ? dx : -dx), o.grid_height_px + (bottom ? dy : -dy)));
+  cal.origin_x = right ? o.origin_x : o.origin_x + o.grid_width_px - side;
+  cal.origin_y = bottom ? o.origin_y : o.origin_y + o.grid_height_px - side;
+  cal.grid_width_px = side;
+  cal.grid_height_px = side;
+  const spanUm = cal.grid_mode === "full_grid_3mm" ? 3000 : 1000;
+  cal.px_per_micron = Math.round((side / spanUm) * 100000) / 100000;
+  cal.large_square_px = cal.px_per_micron * 1000;
 }
 
 /** Scale a cropped grid about the corner opposite the dragged one, keeping its shape. */
@@ -1513,25 +1907,32 @@ function resizePartialGrid(cal, o, handle, dx, dy) {
   for (const key of ["origin_y", "sub_square_origin_y"]) cal[key] = fixY + (o[key] - fixY) * k;
   for (const key of ["grid_width_px", "grid_height_px", "sub_square_step_x", "sub_square_step_y", "large_square_px"]) cal[key] = o[key] * k;
   cal.px_per_micron = Math.round(o.px_per_micron * k * 100000) / 100000;
-  cal.auto_detected = false;
 }
 
 function onPointerMove(e) {
-  if (!state.analysis) return;
+  if (!state.analysis || isOtherPointer(e)) return;
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const imgPt = screenToImage(sx, sy);
 
   const cal = state.analysis.calibration;
-  const umX = ((imgPt.x - cal.origin_x) / Math.max(cal.px_per_micron, 1e-4)).toFixed(0);
-  const umY = ((imgPt.y - cal.origin_y) / Math.max(cal.px_per_micron, 1e-4)).toFixed(0);
+  const at = gridPoint(imgPt, cal);
+  const umX = ((at.x - cal.origin_x) / Math.max(cal.px_per_micron, 1e-4)).toFixed(0);
+  const umY = ((at.y - cal.origin_y) / Math.max(cal.px_per_micron, 1e-4)).toFixed(0);
   $("#cursorPill").textContent = `${Math.round(imgPt.x)}, ${Math.round(imgPt.y)} px · ${umX}, ${umY} µm`;
 
-  if (state.isPanning) { state.panX = sx - state.panStart.x; state.panY = sy - state.panStart.y; draw(); return; }
+  if (state.isPanning) {
+    const x = sx - state.panStart.x, y = sy - state.panStart.y;
+    if (Math.hypot(x - state.panX, y - state.panY) >= 1) state.autoFit = false;
+    state.panX = x;
+    state.panY = y;
+    draw();
+    return;
+  }
   if (state.isLassoing) { state.lassoPoints.push(imgPt); draw(); return; }
 
   if (state.dragHandle && state.dragOrigCal) {
-    const dx = imgPt.x - state.dragStartImg.x, dy = imgPt.y - state.dragStartImg.y;
+    const dx = at.x - state.dragStartImg.x, dy = at.y - state.dragStartImg.y;
     const o = state.dragOrigCal;
     if (state.dragHandle === "move") {
       cal.origin_x = o.origin_x + dx;
@@ -1542,20 +1943,11 @@ function onPointerMove(e) {
       }
     } else if (cal.is_partial_grid) {
       resizePartialGrid(cal, o, state.dragHandle, dx, dy);
-    } else {
-      let x0 = o.origin_x, y0 = o.origin_y, x1 = o.origin_x + o.grid_width_px, y1 = o.origin_y + o.grid_height_px;
-      if (state.dragHandle.includes("l")) x0 += dx;
-      if (state.dragHandle.includes("r")) x1 += dx;
-      if (state.dragHandle.includes("t")) y0 += dy;
-      if (state.dragHandle.includes("b")) y1 += dy;
-      const side = Math.max(60, Math.min(Math.abs(x1 - x0), Math.abs(y1 - y0)));
-      cal.origin_x = Math.min(x0, x1);
-      cal.origin_y = Math.min(y0, y1);
-      cal.grid_width_px = side;
-      cal.grid_height_px = side;
-      const spanUm = cal.grid_mode === "full_grid_3mm" ? 3000 : 1000;
-      cal.px_per_micron = Math.round((side / spanUm) * 100000) / 100000;
-      cal.large_square_px = cal.px_per_micron * 1000;
+    } else resizeWholeGrid(cal, o, state.dragHandle, dx, dy);
+    if (dx || dy) {
+      // Moving a grid whose size was only a guess does not make the size any better known.
+      if (state.dragHandle !== "move") cal.scale_estimated = false;
+      cal.user_adjusted = o.user_adjusted || o.auto_detected || state.dragHandle !== "move";
       cal.auto_detected = false;
     }
     draw();
@@ -1582,19 +1974,31 @@ function onPointerMove(e) {
   }
 }
 
-function onPointerUp() {
-  if (state.isPanning) { state.isPanning = false; updateCursor(); }
-  if (state.dragHandle) {
-    state.dragHandle = null;
-    // Without an eyepiece edge, only the frame clips squares, and that is measured on every count.
+/** The system took the pointer (a call, a palm, a page gesture), so put a half-done drag back. */
+function onPointerCancel(e) {
+  if (e.pointerId !== state.activePointer) return;
+  if (state.dragHandle && state.analysis) state.analysis.calibration = state.dragOrigCal;
+  endDrag();
+  draw();
+}
+
+function onPointerUp(e) {
+  if (state.activePointer === null || isOtherPointer(e)) return;
+  const { isPanning, dragHandle, dragOrigCal, dragSnapshot, isLassoing, lassoPoints: pts } = state;
+  endDrag();
+  if (!state.analysis || isPanning) return;
+  if (dragHandle) {
     const { calibration: cal, quality } = state.analysis;
-    if (cal.square_coverages && !quality.eyepiece_vignette_detected) cal.square_coverages = cal.square_coverages.map(() => 1);
+    if (["origin_x", "origin_y", "grid_width_px"].every((k) => cal[k] === dragOrigCal[k])) {
+      state.analysis.calibration = dragOrigCal; // a tap on the grid is not an edit
+      return;
+    }
+    pushUndo(dragSnapshot);
+    // The frame and a round eyepiece edge are measured again on every count. Any other edge is not.
+    if (cal.square_coverages && (cal.fov_circle || !quality.eyepiece_vignette_detected)) cal.square_coverages = cal.square_coverages.map(() => 1);
     recomputeCounts();
   }
-  if (state.isLassoing) {
-    state.isLassoing = false;
-    const pts = state.lassoPoints;
-    state.lassoPoints = [];
+  if (isLassoing) {
     if (pts.length <= 4) {
       const hit = findCellNear(pts[0].x, pts[0].y);
       if (hit) {
@@ -1635,10 +2039,12 @@ async function saveCurrentSample() {
     state.imageB64 = state.baseCanvas.toDataURL("image/jpeg", 0.88);
   }
   const { saved } = state;
+  const meta = recordMeta();
+  stampSplit(state.analysis, meta.split_ratio);
   try {
     const record = await saveSampleRecord({
       ...saved,
-      ...recordMeta(),
+      ...meta,
       name: $("#sampleNameInput").value.trim() || "Untitled",
       analysis: state.analysis,
       thumbnail_b64: state.thumbnailB64,
@@ -1661,14 +2067,42 @@ const recordMeta = () => ({
   project: $("#projectInput").value.trim(),
   operator: $("#operatorInput").value.trim(),
   notes: $("#notesInput").value.trim(),
+  split_ratio: fieldNumber("#splitRatioInput", null, 1),
 });
 
+/** Fields for new counts. While a History record is open, the form shows the record's, not the session's. */
+const sessionMeta = () => (state.recordStash ? { ...state.recordStash.meta } : recordMeta());
+
+/** The same for the next photo: notes and a split typed for the open photo stay with that photo. */
+function nextPhotoMeta() {
+  const hadPhoto = state.recordStash ? state.recordStash.hadPhoto : !!state.analysis;
+  return hadPhoto ? { ...sessionMeta(), notes: "", split_ratio: null } : sessionMeta();
+}
+
+function fillSplit(value) {
+  const el = $("#splitRatioInput");
+  if (el) el.value = value > 0 ? value : "";
+}
+
+function fillMeta({ project, operator, notes, split_ratio }) {
+  $("#projectInput").value = project || "";
+  $("#operatorInput").value = operator || "";
+  $("#notesInput").value = notes || "";
+  fillSplit(split_ratio);
+}
+
+/** The split is stored on the summary too, which is where the growth curve looks for it. */
+function stampSplit(analysis, split) {
+  if (split > 0) analysis.summary.split_ratio = split;
+  else delete analysis.summary.split_ratio;
+}
+
 /** Save a photo that is not necessarily the one in view. */
-async function saveAnalysis({ name, base, result, notes }) {
+async function saveAnalysis({ name, base, result, meta }) {
+  stampSplit(result, meta.split_ratio);
   const { id, created_at } = await saveSampleRecord({
-    ...recordMeta(),
+    ...meta,
     name,
-    notes,
     analysis: result,
     thumbnail_b64: makeThumbnailB64(base, 160),
     image_b64: base.toDataURL("image/jpeg", 0.88),
@@ -1689,15 +2123,20 @@ async function copySummaryRow() {
   if (!state.analysis) return;
   const s = state.analysis.summary;
   const f = s.fluorescence;
-  const name = ($("#sampleNameInput").value.trim() || "Untitled").replace(/[\t\r\n]+/g, " ");
-  const conc = f && !f.scale_known ? "" : Math.round(s.concentration_per_ml || 0);
-  const viability = viabilityOf(s);
-  const viab = f ? "" : viability !== null ? viability.toFixed(1) : "";
-  const live = f ? f.total : viability !== null ? s.included_live : s.included_total;
-  const dead = f || viability === null ? "" : s.included_dead;
-  const dilution = s.dilution_factor ?? "";
-  const area = s.counted_area_mm2 != null ? s.counted_area_mm2.toFixed(4) : "";
-  const row = [name, conc, viab, live, dead, dilution, area].join("\t");
+  const viability = f ? null : viabilityOf(s);
+  const hasConc = !f || f.scale_known;
+  // Spreadsheets run text that starts like a formula.
+  const name = ($("#sampleNameInput").value.trim() || "Untitled").replace(/[\t\r\n]+/g, " ").replace(/^(?=[=+\-@])/, "'");
+  const row = [
+    name,
+    hasConc ? Math.round(s.concentration_per_ml || 0) : "",
+    viability === null ? "" : viability.toFixed(1),
+    viability === null ? "" : s.included_live,
+    viability === null ? "" : s.included_dead,
+    f ? f.total : s.included_total,
+    s.dilution_factor ?? "",
+    hasConc && s.counted_area_mm2 > 0 ? s.counted_area_mm2.toFixed(4) : "",
+  ].join("\t");
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       await navigator.clipboard.writeText(row);
@@ -1729,29 +2168,25 @@ function markDirty() {
 
 async function refreshHistoryCount() {
   try {
-    $("#historyCount").textContent = await countSampleRecords();
+    $("#historyCount").textContent = Math.max(0, (await countSampleRecords()) - pendingDeletes.size);
   } catch {}
 }
 
 /* ---------- Auto-Save Naming ---------- */
 
-function readStored(store, key) {
+function readStored(kind, key) {
   try {
-    return JSON.parse(store.getItem(key)) || {};
+    return JSON.parse(safeStorage(kind).getItem(key)) || {};
   } catch {
     return {};
   }
 }
 
-function writeStored(store, key, value) {
-  try {
-    store.setItem(key, JSON.stringify(value));
-  } catch {} // full or blocked storage only costs the setting its memory
-}
+const writeStored = (kind, key, value) => storeText(kind, key, JSON.stringify(value));
 
 const BATCH_KEY = "cytocount-batch";
-const batch = { on: false, prefix: "", next: 1, keepOpen: false, ...readStored(localStorage, BATCH_KEY) };
-const storeBatch = () => writeStored(localStorage, BATCH_KEY, batch);
+const batch = { on: false, prefix: "", next: 1, keepOpen: false, ...readStored("localStorage", BATCH_KEY) };
+const storeBatch = () => writeStored("localStorage", BATCH_KEY, batch);
 
 const padNumber = (n) => String(n).padStart(2, "0");
 
@@ -1759,6 +2194,20 @@ const padNumber = (n) => String(n).padStart(2, "0");
 function autoName() {
   const stem = batch.prefix.trim().replace(/[\s_-]+$/, "");
   return stem ? `${stem}_${padNumber(batch.next)}` : "";
+}
+
+/** Take the next name before saving, so two saves that overlap can never share it. */
+function reserveName() {
+  const name = autoName();
+  if (!name) return null;
+  const number = batch.next;
+  setNextNumber(number + 1);
+  return { name, number };
+}
+
+/** Give a reserved number back after a failed save, unless a later photo already took the next one. */
+function releaseName(reserved) {
+  if (reserved && batch.next === reserved.number + 1) setNextNumber(reserved.number);
 }
 
 function setNextNumber(n) {
@@ -1778,6 +2227,12 @@ function renderBatch() {
   renderCameraControls();
 }
 
+/** "HEK_P4_03" is number 3 of "HEK_P4". Only _01 to _99 count: "HEK_293" and "A549_2026" are names. */
+function splitCounter(name) {
+  const m = name.match(/^(.+)_(\d{2})$/);
+  return m && +m[2] ? { prefix: m[1], number: +m[2] } : { prefix: name, number: null };
+}
+
 function bindBatchEvents() {
   $("#autoSaveToggle").addEventListener("change", (e) => { batch.on = e.target.checked; storeBatch(); renderBatch(); });
   $("#prefixInput").addEventListener("input", (e) => { batch.prefix = e.target.value; storeBatch(); renderBatch(); });
@@ -1785,80 +2240,61 @@ function bindBatchEvents() {
   $("#resetNumBtn").addEventListener("click", () => setNextNumber(1));
   $("#sampleNameInput").addEventListener("input", (e) => {
     if (!batch.on || state.analysis) return;
-    const m = e.target.value.match(/^(.+)_(\d{1,4})$/);
-    batch.prefix = m ? m[1] : e.target.value;
-    if (m && +m[2]) batch.next = +m[2];
+    const { prefix, number } = splitCounter(e.target.value);
+    batch.prefix = prefix;
+    if (number) batch.next = number;
     storeBatch();
     renderBatch();
   });
-  ["#sampleNameInput", "#projectInput", "#operatorInput", "#notesInput"].forEach((id) =>
-    $(id).addEventListener("input", () => { if (state.saved) markDirty(); })
+  ["#sampleNameInput", "#projectInput", "#operatorInput", "#notesInput", "#splitRatioInput"].forEach((id) =>
+    $(id)?.addEventListener("input", () => { if (state.saved) markDirty(); })
   );
+  // A switch inside a summary must not also fold the section.
+  $$(".fold-block summary .switch, .fold-block summary .switch-label").forEach((el) => el.addEventListener("click", (e) => e.stopPropagation()));
 }
 
 /* ---------- Replicate Pool ---------- */
 
 // Kept for the browser session, because phones may reload the page after taking a photo.
 const POOL_KEY = "cytocount-pool";
-const pool = { on: false, items: [], ...readStored(sessionStorage, POOL_KEY) };
+const pool = { on: false, items: [], ...readStored("sessionStorage", POOL_KEY) };
 
-/** Tiny 64-bit perceptual difference hash (9x8 grayscale -> 16 hex chars) to catch duplicate photos. */
-function computeCanvasDHash(sourceCanvas) {
-  if (!sourceCanvas || !sourceCanvas.width || !sourceCanvas.height) return null;
-  const c = document.createElement("canvas");
-  c.width = 9;
-  c.height = 8;
-  const g = c.getContext("2d");
-  g.drawImage(sourceCanvas, 0, 0, 9, 8);
-  const d = g.getImageData(0, 0, 9, 8).data;
-  const gray = new Float32Array(72);
-  for (let i = 0, p = 0; i < 72; i++, p += 4) {
-    gray[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+/**
+ * Where the cells of a photo lie, for spotting the same square photographed twice. Different squares of one
+ * chamber look alike as pictures, but never share their cell positions. Null when it cannot be computed.
+ */
+function fingerprintOf({ cells, calibration }) {
+  try {
+    return benchAssist.computeConstellationFingerprint?.(cells, calibration) ?? null;
+  } catch {
+    return null;
   }
-  let hex = "";
-  for (let y = 0; y < 8; y++) {
-    let byte = 0;
-    const row = y * 9;
-    for (let x = 0; x < 8; x++) {
-      if (gray[row + x] > gray[row + x + 1]) byte |= 1 << (7 - x);
-    }
-    hex += byte.toString(16).padStart(2, "0");
-  }
-  return hex;
-}
-
-function dHashHamming(a, b) {
-  if (!a || !b || a.length !== 16 || b.length !== 16) return Infinity;
-  let dist = 0;
-  for (let i = 0; i < 16; i += 2) {
-    let v = parseInt(a.slice(i, i + 2), 16) ^ parseInt(b.slice(i, i + 2), 16);
-    while (v) {
-      v &= v - 1;
-      dist++;
-    }
-  }
-  return dist;
 }
 
 function findPoolDuplicateWarnings() {
-  const warns = [];
-  for (let j = 1; j < pool.items.length; j++) {
-    const hJ = pool.items[j].dhash;
-    if (!hJ) continue;
-    for (let i = 0; i < j; i++) {
-      if (dHashHamming(pool.items[i].dhash, hJ) <= 5) {
-        warns.push(`Photo #${j + 1} looks identical to photo #${i + 1}`);
-        break;
-      }
+  const { compareConstellations } = benchAssist;
+  if (typeof compareConstellations !== "function") return [];
+  const isRepeat = (a, b) => {
+    try {
+      return !!a && !!b && !!compareConstellations(a, b)?.isDuplicate;
+    } catch {
+      return false;
     }
-  }
+  };
+  const warns = [];
+  pool.items.forEach((item, j) => {
+    const i = pool.items.findIndex((other, k) => k < j && isRepeat(other.fingerprint, item.fingerprint));
+    if (i >= 0) warns.push(`Photo #${j + 1} shows the same cells as photo #${i + 1}. Remove one of them.`);
+  });
   return warns;
 }
 
 function putInPool({ id, name, base, result }) {
   const { per_square, ...summary } = result.summary;
-  const dhash = computeCanvasDHash(base);
-  const item = { id, name, summary, dhash, params: { custom_depth_mm: result.params.custom_depth_mm ?? null }, thumbnail_b64: makeThumbnailB64(base, 160) };
+  const item = {
+    id, name, summary, fingerprint: fingerprintOf(result),
+    params: { custom_depth_mm: result.params.custom_depth_mm ?? null }, thumbnail_b64: makeThumbnailB64(base, 160),
+  };
   const at = pool.items.findIndex((x) => x.id === id);
   if (at >= 0) pool.items[at] = item;
   else {
@@ -1869,8 +2305,11 @@ function putInPool({ id, name, base, result }) {
   announcePool();
 }
 
+let duplicateWarnings = null; // compared once per change of the pool, not on every edit of the open photo
+
 function changePool() {
-  writeStored(sessionStorage, POOL_KEY, pool);
+  duplicateWarnings = null;
+  writeStored("sessionStorage", POOL_KEY, pool);
   renderPool();
 }
 
@@ -1881,8 +2320,8 @@ function renderPool() {
   $("#cameraPoolToggle").checked = pool.on;
   const n = pool.items.length;
   const p = poolReplicateRecords(pool.items);
-  const dupWarnings = findPoolDuplicateWarnings();
-  const allPoolWarnings = [...(p?.warnings || []), ...dupWarnings];
+  duplicateWarnings ??= findPoolDuplicateWarnings();
+  const allPoolWarnings = [...(p?.warnings || []), ...duplicateWarnings];
   $("#poolCount").textContent = n;
   $("#poolCount").classList.toggle("warn", !!allPoolWarnings.length);
   $("#poolBody").classList.toggle("hidden", !n);
@@ -1918,6 +2357,7 @@ const replicateChips = (reps, removable = false) =>
 async function savePooled(records, meta) {
   const { summary, replicates } = poolReplicateRecords(records);
   const name = pooledName(records);
+  stampSplit({ summary }, meta.split_ratio);
   await saveSampleRecord({
     ...meta,
     name,
@@ -1952,11 +2392,16 @@ function bindPoolEvents() {
     btn.disabled = true;
     try {
       const items = [...pool.items];
-      const name = await savePooled(items, recordMeta());
+      const name = await savePooled(items, sessionMeta());
       // Start empty for the next sample, but keep photos added while saving.
       pool.items = pool.items.filter((x) => !items.includes(x));
       changePool();
-      if (!state.saved) $("#notesInput").value = ""; // saved with this pool
+      // Saved with this pool, so the next count starts without them.
+      if (state.recordStash) Object.assign(state.recordStash.meta, { notes: "", split_ratio: null });
+      else if (!state.saved) {
+        $("#notesInput").value = "";
+        fillSplit(null);
+      }
       toast(`Saved ${name}`);
     } catch (err) {
       toast(`Save error: ${err.message}`);
@@ -1970,6 +2415,9 @@ function bindPoolEvents() {
 /* ---------- History ---------- */
 
 const history = { items: [], selected: new Set(), open: new Set(), poolOpen: false };
+const pendingDeletes = new Map(); // id -> commits the delete; still in the database until the Undo toast is gone
+const UNDO_MS = 5000;
+let historyTrigger = null;
 
 function bindHistoryEvents() {
   $("#historySearchInput").addEventListener("input", renderHistory);
@@ -1998,21 +2446,70 @@ const visibleHistory = () => filterSampleRecords(history.items, $("#historySearc
 const selectedHistory = () => history.items.filter((r) => history.selected.has(r.id));
 
 function openHistory() {
+  historyTrigger = document.activeElement;
   $("#historyBackdrop").classList.remove("hidden");
   $("#historyDrawer").classList.remove("hidden");
+  $("#closeHistoryBtn").focus();
   history.selected.clear();
   history.poolOpen = false;
   loadHistory();
 }
 
 function closeHistory() {
+  if (!isOpen("#historyDrawer")) return;
   $("#historyBackdrop").classList.add("hidden");
   $("#historyDrawer").classList.add("hidden");
+  returnFocus(historyTrigger, "#historyBtn");
+  historyTrigger = null;
+}
+
+/** Focus the control that opened a dialog, or its usual button when that one is gone. */
+function returnFocus(trigger, fallback) {
+  (trigger?.isConnected && trigger !== document.body ? trigger : $(fallback))?.focus();
+}
+
+/** Hide a record now and delete it when the Undo toast expires. */
+function deleteWithUndo(item) {
+  if (pendingDeletes.has(item.id)) return;
+  // The open photo can be saved again, and must not update a record that is about to go.
+  const linked = [state, ...Object.values(parkedSessions)].filter((s) => s?.saved?.id === item.id).map((s) => [s, s.saved, s.photoId]);
+  for (const [s] of linked) s.saved = null;
+  renderSaveButton();
+
+  const commit = async () => {
+    clearTimeout(timer);
+    if (!pendingDeletes.has(item.id)) return;
+    try {
+      await deleteSampleRecord(item.id);
+    } catch (err) {
+      toast(`Could not delete ${item.name}: ${err?.message || "database error"}`);
+    }
+    pendingDeletes.delete(item.id);
+    refreshHistoryCount();
+    if (isOpen("#historyDrawer")) loadHistory();
+  };
+  const timer = setTimeout(commit, UNDO_MS);
+  pendingDeletes.set(item.id, commit);
+  history.selected.delete(item.id);
+  history.items = history.items.filter((r) => r.id !== item.id);
+  $("#historyCount").textContent = history.items.length;
+  renderHistory();
+  toast("Deleted", {
+    ms: UNDO_MS,
+    action: "Undo",
+    onAction: () => {
+      clearTimeout(timer);
+      if (!pendingDeletes.delete(item.id)) return;
+      for (const [s, saved, photoId] of linked) if (!s.saved && s.photoId === photoId) s.saved = saved;
+      renderSaveButton();
+      loadHistory();
+    },
+  });
 }
 
 async function loadHistory() {
   try {
-    history.items = await listSampleRecords();
+    history.items = (await listSampleRecords()).filter((r) => !pendingDeletes.has(r.id));
   } catch (err) {
     toast(`Could not read History: ${err.message}`);
     return;
@@ -2067,7 +2564,9 @@ function renderHistoryGrowth(items) {
   const spanLabel = span >= 96 ? `${(span / 24).toFixed(1)} d` : `${span.toFixed(1)} h`;
 
   $("#growthMeta").textContent = td !== null ? `Td ${td.toFixed(1)} h` : `${activeSeries.count} pts`;
-  $("#growthMedianTd").textContent = td !== null ? `${td.toFixed(1)} h` : "Need 2+ timepoints";
+  $("#growthMedianTd").textContent = td !== null ? `${td.toFixed(1)} h`
+    : activeSeries.count < 2 ? "Need 2+ timepoints" : activeSeries.needs_split_ratio ? "Enter split ratio" : "No net growth";
+  $("#growthMedianTd").title = (activeSeries.notes || []).join(". ");
   $("#growthMeanViab").textContent = viab !== null ? `${viab.toFixed(1)}%` : "--";
   $("#growthSpan").textContent = `${activeSeries.count} pts · ${spanLabel}`;
   $("#growthSvgWrap").innerHTML = renderGrowthSparklineSVG(activeSeries, { width: 336, height: 136, theme });
@@ -2076,7 +2575,7 @@ function renderHistoryGrowth(items) {
 function historyRow(item) {
   const row = document.createElement("div");
   row.className = `history-item ${item.is_pooled ? "is-pooled" : ""}`;
-  const dt = new Date(item.created_at).toLocaleString();
+  const dt = item.created_at ? new Date(item.created_at).toLocaleString() : "No date";
   const s = item.analysis.summary;
   const pooledLine = item.is_pooled ? `<div class="history-stats">Pooled ${s.replicate_count} photos · CV ${percentOr(s.between_photo_cv_percent)}</div>` : "";
   row.innerHTML = `
@@ -2088,7 +2587,7 @@ function historyRow(item) {
       ${pooledLine}
       <div class="history-stats">${dt}${item.project ? ` · ${escapeHtml(item.project)}` : ""}</div>
     </div>
-    <button class="icon-btn" title="Delete">✕</button>
+    <button class="icon-btn" title="Delete" aria-label="Delete ${escapeHtml(item.name)}">✕</button>
     ${item.is_pooled && history.open.has(item.id) ? `<div class="history-detail"><div class="pool-chips">${replicateChips(item.replicates || [])}</div><p class="hint-text">${escapeHtml(item.notes)}</p></div>` : ""}
   `;
   row.querySelector(".history-check-hit").addEventListener("click", (e) => e.stopPropagation());
@@ -2096,14 +2595,9 @@ function historyRow(item) {
     history.selected[e.target.checked ? "add" : "delete"](item.id);
     renderHistorySelection();
   });
-  row.querySelector(".icon-btn").addEventListener("click", async (e) => {
+  row.querySelector(".icon-btn").addEventListener("click", (e) => {
     e.stopPropagation();
-    await deleteSampleRecord(item.id);
-    if (state.saved?.id === item.id) {
-      state.saved = null; // the open photo can be saved again
-      renderSaveButton();
-    }
-    loadHistory();
+    deleteWithUndo(item);
   });
   row.addEventListener("click", () => {
     if (!item.is_pooled) {
@@ -2158,8 +2652,10 @@ function renderHistoryPool() {
   save.addEventListener("click", async () => {
     save.disabled = true;
     const shared = (key) => (records.every((r) => r[key] === records[0][key]) ? records[0][key] : "");
+    const splitOf = (r) => r.split_ratio ?? r.analysis.summary.split_ratio ?? null;
+    const split_ratio = records.every((r) => splitOf(r) === splitOf(records[0])) ? splitOf(records[0]) : null;
     try {
-      await savePooled(records, { project: shared("project"), operator: shared("operator"), notes: "" });
+      await savePooled(records, { project: shared("project"), operator: shared("operator"), notes: "", split_ratio });
       toast(`Saved ${name}`);
       history.selected.clear();
       history.poolOpen = false;
@@ -2180,12 +2676,46 @@ function renderHistoryPool() {
   });
 }
 
+let openRecordToken = 0; // the last record clicked wins, whichever loads first
+
+const loadImage = (src) => new Promise((resolve, reject) => {
+  const img = new Image();
+  img.onload = () => resolve(img);
+  img.onerror = () => reject(new Error("its image is unreadable"));
+  img.src = src;
+});
+
 async function openHistoryRecord(id) {
-  const item = await getSampleRecord(id);
-  if (!item) {
-    loadHistory();
+  const token = ++openRecordToken;
+  const startedView = viewJob, startedFl = flJob;
+  // A newer record, photo, or sample has taken the view.
+  const stale = () => token !== openRecordToken || viewJob !== startedView || flJob !== startedFl;
+  let item, c;
+  try {
+    item = await getSampleRecord(id);
+    if (stale()) return;
+    if (!item) {
+      toast("This record is missing or incomplete");
+      loadHistory();
+      return;
+    }
+    const { image_width, image_height, orig_width, calibration } = item.analysis;
+    c = document.createElement("canvas");
+    c.width = image_width;
+    c.height = image_height;
+    c.origWidth = orig_width || image_width;
+    c.countess3 = !!calibration.chamber_lock;
+    if (item.image_b64) {
+      const img = await loadImage(item.image_b64);
+      if (stale()) return;
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    }
+  } catch (err) {
+    if (!stale()) toast(`Could not open ${item?.name || "this record"}: ${err?.message || "database error"}`, { ms: 5000 });
     return;
   }
+
+  // Nothing in view changes before this point, so a failed load leaves the open photo and its fields alone.
   const saved = item.analysis;
   const isFl = !!saved.summary.fluorescence;
   setMode(isFl ? "fluorescence" : "brightfield");
@@ -2193,59 +2723,56 @@ async function openHistoryRecord(id) {
   showAnalyzing(false);
   if (isFl) {
     beginFluorescenceJob();
+    flQueueId++; // files still waiting belong to the sample being left
+    restoreGatesBeforeDemo();
+  }
+  stashSession();
+  if (isFl) {
     state.fl = newFluorescence();
     state.fl.savedView = true;
+    adoptSpillover(saved);
   }
-  $("#projectInput").value = item.project || "";
-  $("#operatorInput").value = item.operator || "";
-  $("#notesInput").value = item.notes || "";
-  const c = document.createElement("canvas");
-  c.width = saved.image_width;
-  c.height = saved.image_height;
-  c.origWidth = saved.orig_width || saved.image_width;
-  if (item.image_b64) {
-    const img = await new Promise((res, rej) => {
-      const i = new Image();
-      i.onload = () => res(i);
-      i.onerror = rej;
-      i.src = item.image_b64;
-    });
-    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-  }
+  fillMeta({ ...item, split_ratio: item.split_ratio ?? saved.summary.split_ratio });
   // Brightfield counts at a known frame scale have a free field the user never chose in Settings.
   const known = !isFl && (saved.calibration.known_scale || (saved.calibration.grid_mode === "free_fov" && saved.params.grid_mode !== "free_fov"));
-  const before = state.countess || chamberSettings();
-  showPhoto({ id: item.id, base: c, result: saved, frameScale: known ? saved.calibration.px_per_micron : null, name: item.name, saved: null });
+  const { params: own, countess } = state.recordStash;
+  const { chamber_type, dilution_factor, custom_depth_mm = null } = { ...own, ...countess };
+  showPhoto({ id: item.id, base: c, result: saved, frameScale: known ? saved.calibration.px_per_micron : null, name: item.name, saved: null, adopt: true });
   if (isFl) showSession();
-  else if (isCountess(state.params) && !state.countess && before.chamber_type !== "countess_3") {
-    state.countess = before;
-    $$("[data-preset]").forEach((b) => b.classList.toggle("active", b.dataset.preset === "countess_3"));
+  else {
+    // Leaving the preset on a Countess record goes back to the session's own chamber.
+    if (isCountess(state.params) && chamber_type !== "countess_3") state.countess = { chamber_type, dilution_factor, custom_depth_mm };
+    $("[data-preset='countess_3']").classList.toggle("active", !!state.countess);
   }
   closeHistory();
   toast(`Loaded ${item.name}`);
 }
 
+const fileName = (name) => name.replace(/[^a-zA-Z0-9_-]/g, "_");
+
 async function triggerExport(kind) {
   if (!state.analysis) return;
-  const sampleName = ($("#sampleNameInput").value.trim() || "sample").replace(/[^a-zA-Z0-9_-]/g, "_");
-  const meta = {
-    sampleName,
-    project: $("#projectInput").value.trim(),
-    operator: $("#operatorInput").value.trim(),
-    notes: $("#notesInput").value.trim(),
-  };
-  if (kind === "summary") {
-    const csv = buildSummaryCSV(state.analysis, meta);
-    triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `${sampleName}_summary.csv`);
-  } else if (kind === "detections") {
-    const csv = buildDetectionsCSV(state.analysis);
-    triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `${sampleName}_cells.csv`);
-  } else if (kind === "png" && state.baseCanvas) {
-    const ann = renderAnnotatedCanvas(state.baseCanvas, state.analysis);
-    ann.toBlob((blob) => { if (blob) triggerDownload(blob, `${sampleName}_annotated.png`); }, "image/png");
-  } else if (kind === "pdf") {
-    const blob = await buildPDFBlob(state.baseCanvas, state.analysis, meta);
-    triggerDownload(blob, `${sampleName}_report.pdf`);
+  const { analysis, baseCanvas } = state;
+  const sampleName = $("#sampleNameInput").value.trim() || "sample";
+  const stem = fileName(sampleName);
+  // The report keeps the name as typed. Only the file name is limited to safe characters.
+  const meta = { ...recordMeta(), sampleName, created_at: state.saved?.created_at || analysis.created_at || null, spillover: analysis.params.spillover };
+  try {
+    if (kind === "summary") {
+      const csv = "\uFEFF" + buildSummaryCSV(analysis, meta);
+      triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `${stem}_summary.csv`);
+    } else if (kind === "detections") {
+      const csv = buildDetectionsCSV(analysis);
+      triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `${stem}_cells.csv`);
+    } else if (kind === "png" && baseCanvas) {
+      const ann = renderAnnotatedCanvas(baseCanvas, analysis);
+      ann.toBlob((blob) => { if (blob) triggerDownload(blob, `${stem}_annotated.png`); }, "image/png");
+    } else if (kind === "pdf") {
+      const blob = await buildPDFBlob(baseCanvas, analysis, meta);
+      triggerDownload(blob, `${stem}_report.pdf`);
+    }
+  } catch (err) {
+    toast(`Export failed: ${err?.message || "unknown error"}`);
   }
 }
 
@@ -2254,11 +2781,16 @@ async function triggerExport(kind) {
 let autoSnapEnabled = false;
 let autoSnapTimer = null;
 let autoSnapMonitor = null;
-let autoSnapCanvas = null;
+let autoSnapBurst = []; // full-size frames of the burst in progress, with their sharpness
+const frameCanvases = new Map(); // one per size, because resizing a canvas on every tick is slow
+let cameraTrigger = null;
 let zSweepActive = false;
 let zSweepAborted = false;
 
 async function openCamera() {
+  unlockVoice();
+  if (isOpen("#cameraModal")) return;
+  cameraTrigger = document.activeElement;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     $("#nativeCameraInput").click();
     return;
@@ -2290,6 +2822,13 @@ function closeCamera() {
   $("#cameraModal").classList.add("hidden");
 }
 
+/** Closed by the user, not by a capture that is about to show its photo. */
+function dismissCamera() {
+  closeCamera();
+  returnFocus(cameraTrigger, "#cameraBtn");
+  cameraTrigger = null;
+}
+
 function setCameraStatus(msg) {
   $("#cameraStatus").textContent = msg;
   $("#cameraStatus").classList.toggle("hidden", !msg);
@@ -2310,6 +2849,7 @@ function setCameraFocusHud({ visible, pill = "", score = "", progress = 0, tone 
 
 function startAutoSnap() {
   stopAutoSnap();
+  autoSnapBurst = [];
   autoSnapMonitor = createAutoSnapMonitor({
     minSharpness: 18,
     maxMotion: 0.018,
@@ -2340,15 +2880,25 @@ function captureVideoFrame(video, maxSide = WORK_SIDE) {
   const sc = Math.min(1, maxSide / Math.max(vw, vh));
   const w = Math.max(3, Math.round(vw * sc));
   const h = Math.max(3, Math.round(vh * sc));
-  if (!autoSnapCanvas) autoSnapCanvas = document.createElement("canvas");
-  if (autoSnapCanvas.width !== w || autoSnapCanvas.height !== h) {
-    autoSnapCanvas.width = w;
-    autoSnapCanvas.height = h;
+  let frameCanvas = frameCanvases.get(maxSide);
+  if (!frameCanvas) frameCanvases.set(maxSide, (frameCanvas = document.createElement("canvas")));
+  if (frameCanvas.width !== w || frameCanvas.height !== h) {
+    frameCanvas.width = w;
+    frameCanvas.height = h;
   }
-  const g = autoSnapCanvas.getContext("2d", { willReadFrequently: true });
+  const g = frameCanvas.getContext("2d", { willReadFrequently: true });
   g.drawImage(video, 0, 0, w, h);
   const { data } = g.getImageData(0, 0, w, h);
   return { rgba: data, width: w, height: h };
+}
+
+const MONITOR_SIDE = 320;
+
+/** The current video frame at counting size, on a canvas of its own. */
+function grabFrame(video) {
+  const { videoWidth: vw, videoHeight: vh } = video;
+  const sc = Math.min(1, WORK_SIDE / Math.max(vw, vh));
+  return scaleCanvas(video, Math.max(1, Math.round(vw * sc)), Math.max(1, Math.round(vh * sc)));
 }
 
 function autoSnapTick() {
@@ -2358,10 +2908,13 @@ function autoSnapTick() {
     return;
   }
   const video = $("#cameraVideo");
-  const frame = captureVideoFrame(video, WORK_SIDE);
+  const frame = captureVideoFrame(video, MONITOR_SIDE);
   if (!frame) return;
 
   const res = autoSnapMonitor.pushFrame(frame.rgba, frame.width, frame.height, performance.now());
+  // Focus is judged on small frames. Only a burst, a few ticks long, keeps the full-size ones.
+  if (res.status === "bursting" || res.status === "ready") autoSnapBurst.push({ canvas: grabFrame(video), sharpness: res.sharpness });
+  else autoSnapBurst = [];
   const tone =
     res.status === "ready" ? "ready"
     : res.status === "stabilizing" || res.status === "bursting" ? "locking"
@@ -2376,8 +2929,9 @@ function autoSnapTick() {
     tone,
   });
 
-  if (res.status === "ready" && res.bestFrame) {
-    const bestCanvas = canvasFromRGBA(res.bestFrame.rgba, res.bestFrame.width, res.bestFrame.height);
+  if (res.status === "ready") {
+    const bestCanvas = autoSnapBurst.reduce((a, b) => (b.sharpness > a.sharpness ? b : a)).canvas;
+    autoSnapBurst = [];
     if (batch.keepOpen) setCameraStatus("Captured sharpest frame");
     else closeCamera();
     runPhotos([async () => ({ base: bestCanvas, name: captureName(), frameScale: null })], { from: "camera", keep: batch.keepOpen });
@@ -2385,6 +2939,7 @@ function autoSnapTick() {
 }
 
 async function runZSweep() {
+  unlockVoice();
   const video = $("#cameraVideo");
   if (photosRunning || zSweepActive || !video.videoWidth) return;
   const resumeAutoSnap = autoSnapEnabled;
@@ -2409,7 +2964,7 @@ async function runZSweep() {
       setCameraStatus(msg);
       setCameraFocusHud({ visible: true, pill: msg, score: "Turn fine focus", progress: Math.round((i / totalFrames) * 100), tone: "locking" });
       const cap = captureVideoFrame(video, 1200);
-      if (!cap) break;
+      if (!cap) throw new Error("the camera stopped");
       frameW = cap.width;
       frameH = cap.height;
       frames.push({ rgba: new Uint8ClampedArray(cap.rgba), width: frameW, height: frameH });
@@ -2417,27 +2972,30 @@ async function runZSweep() {
     }
     if (zSweepAborted || frames.length < 2) return;
 
-    setCameraStatus("Fusing focus stack...");
-    setCameraFocusHud({ visible: true, pill: "Fusing focus stack...", score: `${frames.length} planes`, progress: 100, tone: "ready" });
+    setCameraStatus("Fusing focus stack…");
+    setCameraFocusHud({ visible: true, pill: "Fusing focus stack…", score: `${frames.length} planes`, progress: 100, tone: "ready" });
     await new Promise((r) => setTimeout(r, 20));
     if (zSweepAborted) return;
 
     const fused = fuseFocusStack(frames, frameW, frameH);
     const fusedCanvas = canvasFromRGBA(fused.rgba, fused.width, fused.height);
     zSweepActive = false;
+    const sweepMsg = fused.fallback_single_frame && fused.warning
+      ? fused.warning
+      : `Focus sweep fused (${fused.frame_count} planes)`;
+    if (fused.fallback_single_frame && fused.warning) toast(fused.warning);
     if (batch.keepOpen) {
-      setCameraStatus(`Focus sweep fused (${fused.frame_count} planes)`);
-      if (resumeAutoSnap && autoSnapEnabled) startAutoSnap();
+      setCameraStatus(sweepMsg);
     } else {
       closeCamera();
     }
     runPhotos([async () => ({ base: fusedCanvas, name: `ZSweep_${captureName().slice(8)}`, frameScale: null })], { from: "camera", keep: batch.keepOpen });
   } catch (err) {
-    zSweepActive = false;
     setCameraStatus(`Z-Sweep failed: ${err.message}`);
-    if (resumeAutoSnap && autoSnapEnabled && !$("#cameraModal").classList.contains("hidden")) startAutoSnap();
   } finally {
     zSweepActive = false;
+    if (resumeAutoSnap && autoSnapEnabled && isOpen("#cameraModal")) startAutoSnap();
+    else setCameraFocusHud({ visible: false });
     renderCameraControls();
   }
 }
@@ -2456,6 +3014,7 @@ function renderCameraControls() {
 }
 
 function snapCamera() {
+  unlockVoice();
   const video = $("#cameraVideo");
   const c = document.createElement("canvas");
   if (photosRunning || zSweepActive || !video.videoWidth) return;
@@ -2476,11 +3035,7 @@ const voice = { on: false };
 const announcer = createSpeechAnnouncer({ enabled: false });
 
 function initVoice() {
-  try {
-    voice.on = localStorage.getItem(VOICE_KEY) === "1";
-  } catch {
-    voice.on = false;
-  }
+  voice.on = safeStorage("localStorage").getItem(VOICE_KEY) === "1";
   announcer.setEnabled(voice.on);
   $("#voiceReadoutToggle").checked = voice.on;
   $("#cameraVoiceToggle").checked = voice.on;
@@ -2488,12 +3043,16 @@ function initVoice() {
 
 function setVoiceEnabled(on) {
   voice.on = Boolean(on);
-  try {
-    localStorage.setItem(VOICE_KEY, voice.on ? "1" : "0");
-  } catch {}
+  storeText("localStorage", VOICE_KEY, voice.on ? "1" : "0");
   announcer.setEnabled(voice.on);
+  unlockVoice({ silent: false }); // says "Voice on"
   $("#voiceReadoutToggle").checked = voice.on;
   $("#cameraVoiceToggle").checked = voice.on;
+}
+
+/** iOS only speaks after a first call made directly inside a tap, so every tap that leads to a readout makes one. */
+function unlockVoice({ silent = true } = {}) {
+  if (voice.on) announcer.unlock?.({ silent });
 }
 
 function announceAnalysis(sampleName, summary) {
@@ -2518,21 +3077,25 @@ function announcePool() {
 }
 
 function initScopeProfiles() {
-  state.scopeProfiles = loadMicroscopeProfiles();
-  try {
-    state.activeScopeProfileId = localStorage.getItem(SCOPE_PROFILE_KEY) || "";
-  } catch {
-    state.activeScopeProfileId = "";
-  }
+  state.scopeProfiles = loadMicroscopeProfiles(safeStorage("localStorage"));
+  state.activeScopeProfileId = safeStorage("localStorage").getItem(SCOPE_PROFILE_KEY) || "";
   const active = state.scopeProfiles.find((p) => p.id === state.activeScopeProfileId);
   if (active) {
-    state.params.blue_lab_b_threshold = active.blue_lab_b_threshold;
-    if (Number.isFinite(active.blue_excess_threshold)) state.params.blue_excess_threshold = active.blue_excess_threshold;
+    setScopeParams(profileParams(active));
     syncParamsUI();
   } else {
     state.activeScopeProfileId = "";
   }
   renderScopeProfiles();
+}
+
+/** Trypan blue cutoffs of a saved profile, or the defaults without one. */
+function profileParams(profile) {
+  const { blue_lab_b_threshold, blue_excess_threshold } = defaultParams();
+  return {
+    blue_lab_b_threshold: profile?.blue_lab_b_threshold ?? blue_lab_b_threshold,
+    blue_excess_threshold: Number.isFinite(profile?.blue_excess_threshold) ? profile.blue_excess_threshold : blue_excess_threshold,
+  };
 }
 
 function renderScopeProfiles() {
@@ -2546,7 +3109,7 @@ function renderScopeProfiles() {
   const calBtn = $("#calibrateDeadCellBtn");
   calBtn.disabled = !canCal;
   calBtn.classList.toggle("active", state.calibratingDeadCell);
-  calBtn.textContent = state.calibratingDeadCell ? "Tap a blue dead cell..." : "Calibrate from dead cell";
+  calBtn.textContent = state.calibratingDeadCell ? "Tap a blue dead cell…" : "Calibrate from dead cell";
 }
 
 function setCalibratingDeadCell(on) {
@@ -2559,18 +3122,10 @@ function bindScopeProfileEvents() {
   $("#scopeProfileSelect").addEventListener("change", (e) => {
     const id = e.target.value;
     state.activeScopeProfileId = id;
-    try { localStorage.setItem(SCOPE_PROFILE_KEY, id); } catch {}
+    storeText("localStorage", SCOPE_PROFILE_KEY, id);
     const prof = state.scopeProfiles.find((p) => p.id === id);
-    if (prof) {
-      state.params.blue_lab_b_threshold = prof.blue_lab_b_threshold;
-      if (Number.isFinite(prof.blue_excess_threshold)) state.params.blue_excess_threshold = prof.blue_excess_threshold;
-      toast(`Applied ${prof.name}`);
-    } else {
-      const def = defaultParams();
-      state.params.blue_lab_b_threshold = def.blue_lab_b_threshold;
-      state.params.blue_excess_threshold = def.blue_excess_threshold;
-      toast("Restored default color profile");
-    }
+    setScopeParams(profileParams(prof));
+    toast(prof ? `Applied ${prof.name}` : "Restored default color profile");
     syncParamsUI();
     renderScopeProfiles();
     if (state.mode === "brightfield" && state.baseCanvas) analyzeCurrentCanvas();
@@ -2578,12 +3133,10 @@ function bindScopeProfileEvents() {
 
   $("#deleteScopeProfileBtn").addEventListener("click", () => {
     if (!state.activeScopeProfileId) return;
-    state.scopeProfiles = deleteMicroscopeProfile(state.activeScopeProfileId);
+    state.scopeProfiles = deleteMicroscopeProfile(state.activeScopeProfileId, safeStorage("localStorage"));
     state.activeScopeProfileId = "";
-    try { localStorage.setItem(SCOPE_PROFILE_KEY, ""); } catch {}
-    const def = defaultParams();
-    state.params.blue_lab_b_threshold = def.blue_lab_b_threshold;
-    state.params.blue_excess_threshold = def.blue_excess_threshold;
+    storeText("localStorage", SCOPE_PROFILE_KEY, "");
+    setScopeParams(profileParams(null));
     syncParamsUI();
     renderScopeProfiles();
     toast("Profile deleted");
@@ -2594,39 +3147,52 @@ function bindScopeProfileEvents() {
     if (!state.baseCanvas || !state.analysis || state.analysis.summary.fluorescence) return;
     const next = !state.calibratingDeadCell;
     setCalibratingDeadCell(next);
-    if (next) toast("Tap a known blue dead cell");
+    if (!next) return;
+    toast("Tap a known blue dead cell");
+    // On a phone the photo sits above the settings, out of sight.
+    const { top, bottom } = $("#canvasViewport").getBoundingClientRect();
+    if (top < 0 || bottom > window.innerHeight) $("#canvasViewport").scrollIntoView({ behavior: "smooth", block: "center" });
   });
 }
 
 function handleDeadCellCalibrationTap(imgPt) {
-  setCalibratingDeadCell(false);
-  if (!state.baseCanvas || !state.analysis) return;
-  const w = state.baseCanvas.width;
-  const h = state.baseCanvas.height;
-  const { data } = state.baseCanvas.getContext("2d").getImageData(0, 0, w, h);
-  const cal = state.analysis.calibration;
-  const hit = findCellNear(imgPt.x, imgPt.y) || {
+  if (!state.baseCanvas || !state.analysis) {
+    setCalibratingDeadCell(false);
+    return;
+  }
+  const { width, height } = state.baseCanvas;
+  if (imgPt.x < 0 || imgPt.y < 0 || imgPt.x >= width || imgPt.y >= height) {
+    toast("Tap a cell inside the photo");
+    return;
+  }
+  const { data } = state.baseCanvas.getContext("2d").getImageData(0, 0, width, height);
+  const { calibration: cal, cells } = state.analysis;
+  // A detected cell carries its measured color (lab_b, flatRGB); anything else is sampled from the photo.
+  const tappedCell = findCellNear(imgPt.x, imgPt.y) || {
     x: imgPt.x,
     y: imgPt.y,
     radius_px: Math.max(5.5, 7 * (cal?.px_per_micron || 1)),
   };
-  const illum = estimateBackgroundIlluminant(data, w, h);
-  const sameLampCount = state.scopeProfiles.filter((p) => p.name.startsWith(illum.lampType)).length;
-  const profileName = `${illum.lampType} ${sameLampCount + 1}`;
-
-  const profile = calibrateMicroscopeProfile({
-    name: profileName,
-    rgba: data,
-    width: w,
-    height: h,
-    tappedCell: hit,
-    cells: state.analysis.cells,
-  });
-  state.scopeProfiles = saveMicroscopeProfile(profile);
+  let profile;
+  try {
+    const illum = estimateBackgroundIlluminant(data, width, height);
+    const sameLampCount = state.scopeProfiles.filter((p) => p.name.startsWith(illum.lampType)).length;
+    profile = calibrateMicroscopeProfile({
+      name: `${illum.lampType} ${sameLampCount + 1}`, rgba: data, width, height, tappedCell, cells,
+    });
+  } catch (err) {
+    profile = { valid: false, warning: err?.message };
+  }
+  if (profile.valid === false) {
+    // Stay in calibration, so the next tap can be a better cell.
+    toast(profile.warning || "Not calibrated. Tap the center of a dark blue cell.", { ms: 5000 });
+    return;
+  }
+  setCalibratingDeadCell(false);
+  state.scopeProfiles = saveMicroscopeProfile(profile, safeStorage("localStorage"));
   state.activeScopeProfileId = profile.id;
-  try { localStorage.setItem(SCOPE_PROFILE_KEY, profile.id); } catch {}
-  state.params.blue_lab_b_threshold = profile.blue_lab_b_threshold;
-  state.params.blue_excess_threshold = profile.blue_excess_threshold;
+  storeText("localStorage", SCOPE_PROFILE_KEY, profile.id);
+  setScopeParams(profileParams(profile));
   syncParamsUI();
   renderScopeProfiles();
   toast(`Saved ${profile.name} (b* ${profile.blue_lab_b_threshold})`);
@@ -2647,13 +3213,15 @@ function escapeHtml(s) {
 // Each mode keeps its own image, counts, settings, and undo history.
 const SESSION_KEYS = [
   "analysis", "baseCanvas", "thumbnailB64", "imageB64", "debugCanvases", "undoStack", "redoStack", "params", "frameScale",
-  "photoId", "saved", "dirty", "countess", "squares",
+  "photoId", "saved", "dirty", "countess", "squares", "partialSquares", "recordStash",
+  "flSpillover",
 ];
 const parkedSessions = {
   fluorescence: {
     analysis: null, baseCanvas: null, thumbnailB64: null, imageB64: null, debugCanvases: {},
     undoStack: [], redoStack: [], params: defaultFluorescenceParams(), frameScale: null, sampleName: "Sample 1",
     photoId: null, saved: null, dirty: false, countess: null, squares: { ...SQUARE_DEFAULTS },
+    partialSquares: null, recordStash: null, flSpillover: {},
   },
 };
 
@@ -2661,15 +3229,28 @@ function setMode(mode) {
   if (mode === state.mode) return;
   beginFluorescenceJob();
   showAnalyzing(false);
-  const parked = { sampleName: $("#sampleNameInput").value, notes: $("#notesInput").value };
+  endDrag();
+  if (state.mode === "fluorescence") flQueueId++;
+  const parked = { sampleName: $("#sampleNameInput").value, notes: $("#notesInput").value, split: $("#splitRatioInput")?.value };
+  // Both modes share the project and initials, but not those of an open History record.
+  const swapSharedFields = (values) => {
+    const now = { project: $("#projectInput").value, operator: $("#operatorInput").value };
+    $("#projectInput").value = values.project;
+    $("#operatorInput").value = values.operator;
+    return now;
+  };
+  if (state.recordStash) parked.recordFields = swapSharedFields(state.recordStash.meta);
   const hadPhoto = !!state.analysis;
   for (const k of SESSION_KEYS) parked[k] = state[k];
   parkedSessions[state.mode] = parked;
   const next = parkedSessions[mode];
   for (const k of SESSION_KEYS) state[k] = next[k];
+  if (state.recordStash && next.recordFields) Object.assign(state.recordStash.meta, swapSharedFields(next.recordFields));
   $("#sampleNameInput").value = next.sampleName;
-  if (next.analysis) $("#notesInput").value = next.notes || "";
-  else if (hadPhoto) $("#notesInput").value = "";
+  if (next.analysis || hadPhoto) {
+    $("#notesInput").value = next.analysis ? next.notes || "" : "";
+    fillSplit(next.analysis ? next.split : null);
+  }
 
   state.mode = mode;
   state.hoverCellId = null;
@@ -2715,6 +3296,8 @@ function showSession() {
     $("#concCI").textContent = "95% CI --";
     $("#flStrip").innerHTML = "";
     $("#flCombos").innerHTML = "";
+    $("#flWarnings").innerHTML = "";
+    updateSeeding();
     renderBatch();
     renderPool();
   }
@@ -2722,111 +3305,189 @@ function showSession() {
 
 /* ---------- Fluorescence: Opening Images ---------- */
 
-const CHANNEL_ALIASES = {
-  BF: "BF", Brightfield: "BF", GFP: "GFP", FITC: "GFP", RFP: "RFP", mCherry: "RFP", TxRed: "RFP",
-  CFP: "CFP", DAPI: "CFP", Composite: "Composite",
-};
+// Channel word at the end of a file name. Longest first, so "EGFP" is not read as "GFP" after an "E".
+const CHANNEL_WORDS = [
+  ["bright[ _-]?field", "BF"], ["texas[ _-]?red", "RFP"], ["txred", "RFP"], ["composite", "Composite"], ["hoechst", "CFP"],
+  ["mcherry", "RFP"], ["egfp", "GFP"], ["fitc", "GFP"], ["tritc", "RFP"], ["dapi", "CFP"],
+  ["gfp", "GFP"], ["rfp", "RFP"], ["cfp", "CFP"], ["bf", "BF"],
+].map(([word, slot]) => ({ slot, end: new RegExp(`^(?:(.*?)[ _.-]+)?${word}$`, "i") }));
 
 /**
- * Channel from the end of the file name, e.g. "sample_mCh_2_RFP.tiff". Only the last word counts and
- * case matters, because sample names themselves often contain "gfp" or "mCh".
+ * Channel and sample from a file name: "S1_mCh_2_EGFP_001.ome.tif" is the GFP image of "S1_mCh_2_001".
+ * Only the last word names the channel, because sample names often contain "gfp" too. A trailing number stays
+ * in the sample, so field 1 never mixes with field 2. `core` leaves it out. Copy marks such as " (1)" are dropped.
  */
 function classifyFile(file) {
-  const base = file.name.replace(/\.[^.]+$/, "");
-  const m = base.match(/^(.*?)[_\-. ]?([A-Za-z]+)$/);
-  const slot = m && Object.hasOwn(CHANNEL_ALIASES, m[2]) && /(^|[_\-. ])[A-Za-z]+$/.test(base) ? CHANNEL_ALIASES[m[2]] : null;
-  return { file, slot, stem: slot ? m[1] : base };
+  const base = file.name.replace(/\.[^.]+$/, "").replace(/\.ome$/i, "");
+  const name = base.replace(/(?:\s*\(\d+\)|[ _-]+copy(?:[ _-]?\d+)?)$/i, "");
+  const numbered = name.match(/^(.*[^\d])[ _.-](\d{1,4})$/);
+  const word = numbered ? numbered[1] : name;
+  for (const { slot, end } of CHANNEL_WORDS) {
+    const m = word.match(end);
+    if (!m) continue;
+    const core = (m[1] || "").replace(/[ _.-]+$/, "");
+    const stem = [core, numbered?.[2]].filter(Boolean).join("_");
+    // A bare "GFP_01.tif" names no sample, only a number, so its stem is empty. `key` compares files of one drop.
+    return { file, slot, stem: core ? stem : "", core, tagged: true, key: stem.toLowerCase() };
+  }
+  return { file, slot: null, stem: base, core: base, tagged: false, key: base.toLowerCase() };
+}
+
+const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
+const isChannel = (slot) => FL_CHANNELS.some((c) => c.key === slot);
+const IMAGE_FILE = /\.(tiff?|png|jpe?g|jfif|webp|bmp|gif|avif|hei[cf])$/i;
+const namesOf = (items) => items.map((i) => i.file.name);
+
+function toastSkipped(why, names) {
+  if (names.length) toast(`${why}: ${nameList(names)}`, { ms: 5000 });
+}
+
+/**
+ * The files of a brightfield drop that are really one fluorescence sample: two or more channels of the same
+ * name, one of them fluorescent. A single "HEK293_GFP.jpg" is an ordinary photo of a GFP cell line.
+ */
+function findChannelSets(items) {
+  const sets = new Map();
+  for (const i of items) {
+    if (!i.slot || i.slot === "Composite") continue;
+    sets.set(i.key, [...(sets.get(i.key) || []), i]);
+  }
+  return [...sets.values()].filter((set) => new Set(set.map((i) => i.slot)).size > 1 && set.some((i) => isChannel(i.slot)));
 }
 
 function openFiles(files) {
-  const items = files.map(classifyFile);
-  const hasChannel = items.some((i) => FL_CHANNELS.some((c) => c.key === i.slot));
-  if (hasChannel || state.mode === "fluorescence") {
-    const usable = items.filter((i) => i.slot && i.slot !== "Composite");
-    if (!usable.length) {
-      toast(items[0].slot === "Composite" ? "Composites can't be measured. Open the channel images." : "Pick a channel for this image under Images");
-      return;
-    }
-    const slots = usable.map((i) => i.slot);
-    if (new Set(slots).size !== slots.length) {
-      toast("Open one sample at a time");
-      return;
-    }
-    if (new Set(usable.map((i) => i.stem)).size > 1) {
-      toast("File names are from different samples. Add images one at a time under Images.");
-      return;
-    }
-    setMode("fluorescence");
-    openChannels(usable);
-    return;
-  }
-  // A merged image next to its brightfield frame is the same sample, not another photo.
-  const photos = items.filter((i) => i.slot !== "Composite");
-  const queue = (photos.length ? photos : items.slice(0, 1)).map((i) => i.file);
-  queue.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-  runPhotos(queue.map((f) => () => readPhoto(f)));
+  const isImage = (f) => f.type.startsWith("image/") || IMAGE_FILE.test(f.name);
+  toastSkipped("Skipped, not an image", files.filter((f) => !isImage(f)).map((f) => f.name));
+  const items = files.filter(isImage).map(classifyFile);
+  if (!items.length) return;
+  if (state.mode === "fluorescence" || findChannelSets(items).length) openChannelFiles(items);
+  else openPhotoFiles(items);
 }
 
-/** Load images into channel slots, then count. A different sample name starts over. */
-async function openChannels(items, { keepOthers = false } = {}) {
-  const loaded = [state.fl.bf, ...Object.values(state.fl.channels)].filter(Boolean);
-  const sameSample = loaded.length && loaded.every((x) => x.stem === items[0].stem);
-  const next = newFluorescence();
-  next.visible = { ...state.fl.visible };
-  if (keepOthers || sameSample) {
-    Object.assign(next, { bf: state.fl.bf, channels: { ...state.fl.channels }, pxPerUm: state.fl.pxPerUm, scaleSource: state.fl.scaleSource });
+function openChannelFiles(items) {
+  const usable = items.filter((i) => i.slot && i.slot !== "Composite");
+  const composites = items.filter((i) => i.slot === "Composite");
+  const unknown = items.filter((i) => !i.slot);
+  if (!usable.length) {
+    toastSkipped("Composites can't be measured. Open the channel images", namesOf(composites));
+    toastSkipped("No channel in the name. Add these under Images", namesOf(unknown));
+    return;
   }
-  const newSample = !keepOthers && !sameSample;
-  // Gates set on the demo or on a reopened record do not belong to the next images.
-  const resetGates = newSample && (state.fl.isDemo || state.fl.savedView);
+  if (usable.some((i) => i.key !== usable[0].key)) {
+    toastSkipped("Not opened, these are different samples. Open one sample at a time", namesOf(usable));
+    return;
+  }
+  if (new Set(usable.map((i) => i.slot)).size !== usable.length) {
+    toastSkipped("Not opened, a channel appears twice", namesOf(usable));
+    return;
+  }
+  toastSkipped("Skipped, composites can't be measured", namesOf(composites));
+  toastSkipped("Skipped, no channel in the name", namesOf(unknown));
+  setMode("fluorescence");
+  openChannels(usable);
+}
+
+function openPhotoFiles(items) {
+  // A merged image next to its brightfield frame is the same sample, not another photo.
+  const photos = items.filter((i) => i.slot !== "Composite");
+  const queue = photos.length ? photos : items.slice(0, 1);
+  toastSkipped("Skipped, merged image", namesOf(items.filter((i) => !queue.includes(i))));
+  queue.sort((a, b) => a.file.name.localeCompare(b.file.name, undefined, { numeric: true }));
+  runPhotos(queue.map(({ file }) => () => readPhoto(file)), { names: queue.map(({ file }) => fileStem(file)) });
+}
+
+let flQueue = Promise.resolve(); // channel files open one after another, so two quick drops both land
+let flQueueId = 0;               // changes when a record, the demo, or another mode takes over
+
+/** Load images into channel slots, then count. `explicit` is for an image added to a slot by hand. */
+function openChannels(items, options) {
+  const id = flQueueId;
+  flQueue = flQueue.then(async () => {
+    if (id !== flQueueId || state.mode !== "fluorescence") toastSkipped("Not opened, another sample took over", namesOf(items));
+    else await loadChannels(items, options);
+  }).catch((err) => {
+    showAnalyzing(false);
+    toast(`Could not open image: ${err?.message || "unknown error"}`);
+  });
+  return flQueue;
+}
+
+/** Do these images start a new sample, or join the one that is loaded? */
+function startsNewSample(items, { explicit }) {
+  const { fl } = state;
+  const loaded = Object.entries({ BF: fl.bf, ...fl.channels }).filter(([, x]) => x);
+  if (!loaded.length || fl.isDemo || fl.savedView) return true;
+  if (items.some((i) => loaded.some(([slot]) => slot === i.slot))) return true; // replaces a channel
+  const { stem, core, tagged } = items[0];
+  // Added by hand to an empty slot: believe the user unless both names clearly belong to different samples.
+  if (explicit) return tagged && !!core && loaded.some(([, x]) => x.tagged && x.core && !sameName(x.core, core));
+  return !stem || loaded.some(([, x]) => !sameName(x.stem, stem));
+}
+
+async function loadChannels(items, { explicit = false } = {}) {
+  const before = state.fl;
+  const isNew = startsNewSample(items, { explicit });
+  const next = newFluorescence();
+  next.visible = { ...before.visible };
+  if (!isNew) {
+    const { bf, channels, pxPerUm, scaleSource, countess } = before;
+    Object.assign(next, { bf, channels: { ...channels }, pxPerUm, scaleSource, countess });
+  }
   // A scale typed by hand usually belongs to the microscope, so carry it over unless the file knows better.
-  if (state.fl.scaleSource === "Manual") Object.assign(next, { pxPerUm: state.fl.pxPerUm, scaleSource: "Manual" });
+  if (before.scaleSource === "Manual") Object.assign(next, { pxPerUm: before.pxPerUm, scaleSource: "Manual" });
 
   const token = beginFluorescenceJob();
   showAnalyzing(true);
   try {
-    for (const { file, slot, stem } of items) {
+    for (const { file, slot, stem, core, tagged } of items) {
       const image = await decodeChannelFile(file);
-      Object.assign(image, { name: file.name, stem });
-      if (image.pxPerUm && (newSample || next.scaleSource !== "Manual")) Object.assign(next, { pxPerUm: image.pxPerUm, scaleSource: "Countess 3" });
+      Object.assign(image, { name: file.name, stem, core, tagged });
+      if (image.pxPerUm) next.countess = true;
+      if (image.pxPerUm && (isNew || next.scaleSource !== "Manual")) Object.assign(next, { pxPerUm: image.pxPerUm, scaleSource: "Countess 3" });
       if (slot === "BF") next.bf = image;
       else next.channels[slot] = image;
       next.visible[slot] = true;
     }
-    if (token !== flJob) return;
+    if (token !== flJob) {
+      toastSkipped("Not opened, another sample took over", namesOf(items));
+      return;
+    }
     alignChannels(next);
   } catch (err) {
-    if (token === flJob) {
-      toast(`Could not open image: ${err.message}`);
-      showAnalyzing(false);
-    }
+    if (token === flJob) showAnalyzing(false);
+    toast(`Could not open image: ${err.message}`, { ms: 5000 });
     return;
   }
-  state.fl = next;
-  if (resetGates) {
-    state.params.thresholds = state.flControl && !state.flControl.isDemo ? { ...state.flControl.thresholds } : {};
-  } else if (state.flControl) {
-    state.params.thresholds = { ...state.flControl.thresholds, ...state.params.thresholds };
-  }
-  if (newSample) {
-    if (batch.on && state.analysis) $("#notesInput").value = ""; // they belong to the previous sample
-    // Drop the previous counts with the previous name, so they can never be saved under the new one.
+
+  if (isNew) {
+    if (state.recordStash) releaseRecord();
+    else {
+      restoreGatesBeforeDemo();
+      if (state.analysis) {
+        fillSplit(null);
+        if (batch.on) $("#notesInput").value = ""; // they belong to the previous sample
+      }
+    }
+    state.params.threshold_auto = {}; // chosen for the previous sample only
+    const closed = !before.isDemo && !before.savedView && (before.bf || Object.keys(before.channels).length);
+    state.fl = next;
+    // Drop the previous counts and their record, so they can never be saved under the new name or the reverse.
     clearFluorescenceResult();
-    $("#sampleNameInput").value = items[0].stem || items[0].file.name;
-  }
+    $("#sampleNameInput").value = items[0].stem || fileStem(items[0].file);
+    if (closed) toast("New sample started. The previous images were closed.", { ms: 4000 });
+  } else state.fl = next;
   if ((await runFluorescence()) && batch.on) await autoSaveFluorescence();
 }
 
 /** Save a new sample under the next name. Channels added to it later update the same record. */
 async function autoSaveFluorescence() {
   const isNew = !state.saved;
-  const numbered = isNew ? autoName() : "";
-  if (numbered) $("#sampleNameInput").value = numbered;
+  const reserved = isNew ? reserveName() : null;
+  if (reserved) $("#sampleNameInput").value = reserved.name;
   const analysis = state.analysis;
   const record = await saveCurrentSample();
-  if (!record || !isNew) return;
-  if (numbered) setNextNumber(batch.next + 1);
-  if (state.analysis !== analysis) return;
+  if (!record) releaseName(reserved);
+  if (!record || !isNew || state.analysis !== analysis) return;
   state.saved = { id: record.id, created_at: record.created_at };
   state.dirty = false;
   renderSaveButton();
@@ -2840,6 +3501,7 @@ async function decodeChannelFile(file) {
   return {
     canvas, plane: planeFromRGBA(data), white: 255, width: canvas.width, height: canvas.height,
     origWidth: canvas.origWidth, origHeight: canvas.origHeight, pxPerUm: null,
+    noise_gain: interpolationGain(canvas.origWidth, canvas.width) * interpolationGain(canvas.origHeight, canvas.height),
   };
 }
 
@@ -2874,20 +3536,24 @@ async function runFluorescence() {
   showAnalyzing(true);
   try {
     const { manual_px_per_micron, ...params } = countParams();
-    const mergedThresholds = state.flControl
-      ? { ...state.flControl.thresholds, ...(params.thresholds || {}) }
-      : (params.thresholds || {});
+    if (fl.countess) Object.assign(params, COUNTESS_CHAMBER);
+    const white_levels = Object.fromEntries(keys.map((key) => [key, whiteLevel(fl.channels[key])]));
     const { result, signals } = await runWorkerJob("fluorescence", {
       bf: fl.bf ? { rgba: fl.bf.canvas.getContext("2d").getImageData(0, 0, width, height).data } : null,
-      channels: keys.map((key) => ({ key, data: fl.channels[key].plane, white: fl.channels[key].white })),
+      channels: keys.map((key) => {
+        const { plane, white, noise_gain } = fl.channels[key];
+        return { key, data: plane, white, noise_gain };
+      }),
       width,
       height,
-      params: { ...params, thresholds: mergedThresholds, px_per_micron: fl.pxPerUm ? (fl.pxPerUm * width) / ref.origWidth : null },
+      params: { ...params, white_levels, thresholds: effectiveThresholds(), px_per_micron: fl.pxPerUm ? (fl.pxPerUm * width) / ref.origWidth : null },
     });
     if (token !== flJob) return;
     markDirty();
     showFluorescence(result, signals);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
+    const mismatch = controlScaleWarning();
+    if (mismatch) toast(mismatch, { ms: 7000 });
     announceAnalysis($("#sampleNameInput").value.trim() || "Fluorescence", state.analysis.summary);
     return true;
   } catch (err) {
@@ -2903,10 +3569,13 @@ async function runFluorescence() {
 async function loadFluorescenceDemo() {
   setMode("fluorescence");
   const token = beginFluorescenceJob();
+  flQueueId++;
   showAnalyzing(true);
   try {
-    const { result, signals, images } = await runWorkerJob("fluorescence_demo", { params: state.params });
+    const params = countParams(state.recordStash || state);
+    const { result, signals, images } = await runWorkerJob("fluorescence_demo", { params });
     if (token !== flJob) return;
+    releaseRecord();
     const { width, height } = images;
     const size = { width, height, origWidth: width, origHeight: height, stem: "Sample" };
     const fl = newFluorescence();
@@ -2915,9 +3584,13 @@ async function loadFluorescenceDemo() {
     fl.pxPerUm = images.pxPerUm;
     fl.scaleSource = "Sample";
     fl.isDemo = true;
+    // The demo starts with automatic gates. Gates and spillover of the real samples wait until it is closed.
+    const { thresholds = {}, threshold_auto = {} } = state.params;
+    fl.gatesBefore = state.fl.gatesBefore || { thresholds, threshold_auto, spillover: state.flSpillover };
     state.fl = fl;
-    state.flSpillover = {};
-    Object.assign(state, { photoId: newId(), saved: null });
+    Object.assign(state.params, { thresholds: {}, threshold_auto: {} });
+    Object.assign(state, { photoId: newId(), saved: null, flSpillover: {} });
+    fillSplit(null);
     $("#sampleNameInput").value = "fluorescence_sample";
     showFluorescence(result, signals);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
@@ -2937,22 +3610,23 @@ function showFluorescence(result, signals) {
     state.fl.tints[key] = tintChannel(key, signals[key], result.image_width, result.image_height, result.summary.fluorescence.info[key]);
   }
   const f = result.summary.fluorescence;
-  if (f && f.channels.length >= 2) {
-    const activeCoeffs = activeSpilloverCoeffs(f.channels);
-    if (Object.keys(activeCoeffs).length) {
-      const sm = buildSpilloverMatrix(f.channels, activeCoeffs);
-      applySpilloverCompensation(result.cells, f.channels, sm, { in_place: true });
-      refreshFluorescence(result.summary, result.cells, { histograms: true });
-    }
-  }
+  // Gates may have moved while this was counting.
+  const gates = effectiveThresholds();
+  for (const key of f.channels) f.thresholds[key] = Number.isFinite(gates[key]) ? gates[key] : f.info[key].auto_threshold;
+  compensateCells(result.cells, f.channels);
+  refreshFluorescence(result.summary, result.cells, { histograms: true });
+  if (state.fl.countess) result.calibration.chamber_lock = COUNTESS_CHAMBER.chamber_type;
   hydrateSession(result, buildComposite(result.image_width, result.image_height));
+  recordGates();
   showSession();
 }
 
 function clearFluorescenceResult() {
   beginFluorescenceJob();
-  Object.assign(state, { analysis: null, baseCanvas: null, thumbnailB64: null, imageB64: null, undoStack: [], redoStack: [], saved: null });
+  Object.assign(state, { analysis: null, baseCanvas: null, thumbnailB64: null, imageB64: null, undoStack: [], redoStack: [], saved: null, dirty: false });
+  endDrag();
   updateUndoButtons();
+  syncParamsUI();
   showAnalyzing(false);
   showSession();
 }
@@ -3019,12 +3693,7 @@ function addFluorescenceCell(pt) {
   const cell = makeCell(id, pt.x, pt.y, radii.length ? radii[radii.length >> 1] : 7 * ppm, ppm, 1, true);
   a.cells.push(cell);
   measureCells([cell], state.fl.signals, a.image_width, a.image_height, ppm, a.cells);
-  const flChannels = a.summary.fluorescence?.channels || [];
-  const activeCoeffs = activeSpilloverCoeffs(flChannels);
-  if (Object.keys(activeCoeffs).length) {
-    const sm = buildSpilloverMatrix(flChannels, activeCoeffs);
-    applySpilloverCompensation([cell], flChannels, sm, { in_place: true });
-  }
+  compensateCells([cell], a.summary.fluorescence.channels);
   recomputeCounts();
 }
 
@@ -3037,6 +3706,7 @@ function renderFluorescenceInspector() {
   const a = state.analysis;
   const s = a.summary;
   const f = s.fluorescence;
+  renderDilutionBadge(s.dilution_factor);
   $("#concValue").textContent = f.scale_known ? formatSci(s.concentration_per_ml) : "--";
   $("#concCI").textContent = f.scale_known && f.total
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
@@ -3054,11 +3724,17 @@ function renderFluorescenceInspector() {
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === s.dilution_factor));
   $("#chamberLabel").textContent = `${chamberDepth(s.chamber_type, a.params.custom_depth_mm) ?? 0.1} mm deep`;
 
-  $("#flWarnings").innerHTML = [...f.warnings, ...(s.warnings || [])].map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+  renderFlWarnings();
   renderFlControlBar();
   renderThresholds();
   renderSpilloverControls();
   updateGateReadout();
+}
+
+function renderFlWarnings() {
+  const s = state.analysis.summary;
+  $("#flWarnings").innerHTML = [controlScaleWarning(), ...s.fluorescence.warnings, ...(s.warnings || [])]
+    .filter(Boolean).map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
 }
 
 /** Numbers that follow the thresholds. Runs on every slider step. */
@@ -3118,11 +3794,19 @@ function setThreshold(key, value) {
   const f = summary.fluorescence;
   f.thresholds[key] = value ?? f.info[key].auto_threshold;
   // Manual gates carry over to the next sample, so a control can set the gate for the others.
-  const manual = { ...state.params.thresholds };
-  if (value === null) delete manual[key];
-  else manual[key] = value;
-  state.params.thresholds = manual;
+  // "Auto" is remembered too, or the next recount would go back to the control gate.
+  const manual = { ...state.params.thresholds }, auto = { ...state.params.threshold_auto };
+  if (value === null) {
+    delete manual[key];
+    auto[key] = true;
+  } else {
+    manual[key] = value;
+    delete auto[key];
+  }
+  Object.assign(state.params, { thresholds: manual, threshold_auto: auto });
   refreshFluorescence(summary, cells);
+  recordGates();
+  renderFlWarnings();
   markDirty();
   updateGateReadout();
   drawThreshold(key);
@@ -3140,7 +3824,7 @@ function drawThreshold(key) {
   const { min, max, counts } = f.info[key].histogram;
   const t = f.thresholds[key];
   const isAuto = t === f.info[key].auto_threshold;
-  const isControl = state.flControl?.thresholds?.[key] !== undefined && Math.abs(t - state.flControl.thresholds[key]) < 1e-4;
+  const isControl = usesControlGate(key);
   item.querySelector(".mono").textContent = t.toFixed(1);
   const auto = item.querySelector("button");
   auto.disabled = isAuto;
@@ -3203,7 +3887,9 @@ function renderChannelList() {
     row.addEventListener("drop", (e) => {
       e.preventDefault();
       row.classList.remove("drag-over");
-      const file = e.dataTransfer?.files?.[0];
+      e.stopPropagation(); // the stage would open the same files again
+      const [file, ...rest] = Array.from(e.dataTransfer?.files || []);
+      toastSkipped("One image per channel. Skipped", rest.map((f) => f.name));
       if (file) openSlot(key, file);
     });
     list.appendChild(row);
@@ -3212,7 +3898,7 @@ function renderChannelList() {
 }
 
 function openSlot(slot, file) {
-  openChannels([{ file, slot, stem: classifyFile(file).stem }], { keepOthers: true });
+  openChannels([{ ...classifyFile(file), slot }], { explicit: true });
 }
 
 function removeChannel(key) {
@@ -3236,6 +3922,7 @@ function renderScale() {
 }
 
 function historyStats(item) {
+  if (item.is_corrupt) return "Incomplete record";
   const f = item.analysis.summary.fluorescence;
   if (!f) return `${formatSci(item.concentration_per_ml)} /mL · ${percentOr(viabilityOf(item.analysis.summary), "N/A")}`;
   const conc = f.scale_known ? `${formatSci(item.concentration_per_ml)} /mL` : `${f.total} cells`;
@@ -3247,10 +3934,65 @@ function historyStats(item) {
 const FL_CONTROL_KEY = "cytocount-fl-control";
 
 function initFlControl() {
-  const saved = readStored(sessionStorage, FL_CONTROL_KEY);
+  const saved = readStored("sessionStorage", FL_CONTROL_KEY);
   if (saved && saved.thresholds && typeof saved.thresholds === "object") {
     state.flControl = saved;
   }
+}
+
+/** The locked control, if it applies to the loaded sample. A gate from the demo never applies to real images, or the reverse. */
+const activeControl = () => (state.flControl && !!state.flControl.isDemo === !!state.fl.isDemo ? state.flControl : null);
+
+/** Gates to count with: the control's, then those set by hand. A channel set to Auto has none. */
+function effectiveThresholds() {
+  const { thresholds, threshold_auto } = state.params;
+  const gates = { ...activeControl()?.thresholds, ...thresholds };
+  for (const [key, on] of Object.entries(threshold_auto || {})) if (on) delete gates[key];
+  return gates;
+}
+
+function usesControlGate(key) {
+  const gate = activeControl()?.thresholds?.[key];
+  return gate !== undefined && Math.abs(state.analysis.summary.fluorescence.thresholds[key] - gate) < 1e-4;
+}
+
+/** Demo gates are for the demo. Bring back the ones used before it. */
+function restoreGatesBeforeDemo() {
+  const before = state.fl.gatesBefore;
+  if (!before) return;
+  const { thresholds, threshold_auto, spillover } = before;
+  Object.assign(state.params, { thresholds, threshold_auto });
+  state.flSpillover = spillover;
+  delete state.fl.gatesBefore;
+}
+
+/** What gated the open sample, for its record. Gates equal to the automatic ones are left out. */
+function gateParams(f) {
+  const thresholds = {};
+  for (const key of f.channels) if (f.thresholds[key] !== f.info[key].auto_threshold) thresholds[key] = f.thresholds[key];
+  return { thresholds, threshold_auto: { ...state.params.threshold_auto }, spillover: activeSpilloverCoeffs(f.channels) };
+}
+
+/** Write the gates and spillover into the open analysis, where saving and exporting read them. */
+function recordGates() {
+  const { summary, params } = state.analysis;
+  Object.assign(params, gateParams(summary.fluorescence));
+  summary.fluorescence.spillover = params.spillover;
+}
+
+/** Brightest value the camera can give: 255, or 1023 to 65535 for 10 to 16-bit images. */
+const whiteLevel = (image) => image?.white_level || image?.white || 255;
+
+/** The control gate is in camera units, so it means nothing on an image with another intensity scale. */
+function controlScaleWarning() {
+  const control = activeControl();
+  const levels = state.analysis?.params.white_levels;
+  if (!control?.white_levels || !levels) return "";
+  const differs = (a, b) => (a <= 255) !== (b <= 255) || Math.max(a, b) / Math.min(a, b) > 5;
+  const off = Object.keys(levels).filter((k) => control.white_levels[k] && usesControlGate(k) && differs(control.white_levels[k], levels[k]));
+  if (!off.length) return "";
+  const scales = off.map((k) => `${k} ${levels[k]} vs ${control.white_levels[k]}`).join(", ");
+  return `Intensity scale differs from the WT control (white level ${scales}). The control gate may not fit; use Auto or a matching control.`;
 }
 
 function renderFlControlBar() {
@@ -3259,59 +4001,83 @@ function renderFlControlBar() {
   const hasFl = Boolean(state.analysis?.summary?.fluorescence);
   if (setBtn) setBtn.disabled = !hasFl;
   if (!bar) return;
-  if (!state.flControl) {
+  const control = activeControl();
+  if (!control) {
     bar.classList.add("hidden");
     return;
   }
-  const pct = ((state.flControl.quantile ?? 0.995) * 100).toFixed(1);
-  $("#flControlBadge").textContent = `Control: ${state.flControl.control_name} (${pct}%)`;
+  const pct = ((control.quantile ?? 0.995) * 100).toFixed(1);
+  $("#flControlBadge").textContent = `Control: ${control.control_name} (${pct}%)`;
   bar.classList.remove("hidden");
 }
 
 function setFlControlFromCurrent() {
   if (!state.analysis?.summary?.fluorescence) return;
   const f = state.analysis.summary.fluorescence;
+  if (!state.analysis.cells.some((c) => c.is_included !== false)) {
+    toast("No cells to set a control gate from", { ms: 4000 });
+    return;
+  }
   const noiseSigmas = {};
   for (const ch of f.channels) {
     if (f.info?.[ch]?.background_sigma !== undefined) noiseSigmas[ch] = f.info[ch].background_sigma;
   }
   const controlName = $("#sampleNameInput").value.trim() || "WT Control";
+  const levels = state.analysis.params.white_levels || null;
+  const white_level = levels ? Math.max(...Object.values(levels)) : null;
+  const bit_depth = white_level ? Math.round(Math.log2(white_level + 1)) : null;
   const cal = calibrateFromControl(state.analysis.cells, f.channels, {
     quantile: 0.995,
     min_sigma_floor: 3.0,
     noise_sigmas: noiseSigmas,
     control_name: controlName,
+    white_level,
+    bit_depth,
   });
-  state.flControl = { ...cal, isDemo: Boolean(state.fl.isDemo) };
-  writeStored(sessionStorage, FL_CONTROL_KEY, state.flControl);
-
-  const nextManual = { ...(state.params.thresholds || {}) };
-  for (const ch of f.channels) {
-    if (Number.isFinite(cal.thresholds[ch])) {
-      f.thresholds[ch] = cal.thresholds[ch];
-      nextManual[ch] = cal.thresholds[ch];
-    }
+  if (cal.valid === false) {
+    toast(cal.warnings?.[0] || "No control gate could be set", { ms: 5000 });
+    return;
   }
-  state.params.thresholds = nextManual;
+  state.flControl = { ...cal, isDemo: Boolean(state.fl.isDemo), white_levels: levels, white_level, bit_depth };
+  writeStored("sessionStorage", FL_CONTROL_KEY, state.flControl);
+
+  // The control now gates these channels, in place of earlier manual or automatic choices.
+  const gated = f.channels.filter((ch) => Number.isFinite(cal.thresholds[ch]));
+  for (const ch of gated) f.thresholds[ch] = cal.thresholds[ch];
+  dropGateChoices(gated);
   refreshFluorescence(state.analysis.summary, state.analysis.cells, { histograms: true });
+  recordGates();
   markDirty();
   renderFlControlBar();
+  renderFlWarnings();
   renderThresholds();
   updateGateReadout();
   scheduleDraw();
   toast(`Control gate locked (${controlName})`);
+  if (cal.warnings?.length) toast(cal.warnings.join(" "), { ms: 7000 });
+}
+
+/** Forget earlier gate choices, all or for some channels. Those waiting behind an open History record too, or they would override a control set from it. */
+function dropGateChoices(channels = null) {
+  for (const params of [state.params, state.recordStash?.params]) {
+    if (!params) continue;
+    const keep = (gates) => Object.fromEntries(Object.entries(gates || {}).filter(([key]) => channels && !channels.includes(key)));
+    Object.assign(params, { thresholds: keep(params.thresholds), threshold_auto: keep(params.threshold_auto) });
+  }
 }
 
 function clearFlControl() {
   state.flControl = null;
-  try { sessionStorage.removeItem(FL_CONTROL_KEY); } catch {}
-  state.params.thresholds = {};
+  safeStorage("sessionStorage").removeItem(FL_CONTROL_KEY);
+  dropGateChoices();
   if (state.analysis?.summary?.fluorescence) {
     const f = state.analysis.summary.fluorescence;
     for (const ch of f.channels) {
       f.thresholds[ch] = f.info[ch].auto_threshold;
     }
     refreshFluorescence(state.analysis.summary, state.analysis.cells, { histograms: true });
+    recordGates();
+    renderFlWarnings();
     markDirty();
     renderThresholds();
     updateGateReadout();
@@ -3321,21 +4087,36 @@ function clearFlControl() {
   toast("Control gate cleared");
 }
 
+const EMISSION_ORDER = ["CFP", "GFP", "RFP"]; // short to long wavelength
+
+/**
+ * Every source and target pair, the likely ones first. Light leaks toward longer wavelengths, most of
+ * it into the next channel: CFP → GFP, GFP → RFP, CFP → RFP, then the same pairs reversed.
+ */
 function activeSpilloverPairs(channels) {
-  if (!Array.isArray(channels) || channels.length < 2) return [];
-  if (channels.length === 2) {
-    return [
-      [channels[0], channels[1]],
-      [channels[1], channels[0]],
-    ];
-  }
-  const pairs = [];
-  for (let i = 0; i < channels.length; i++) {
-    for (let j = i + 1; j < channels.length; j++) {
-      pairs.push([channels[i], channels[j]]);
-    }
-  }
-  return pairs;
+  const at = (key) => EMISSION_ORDER.indexOf(key);
+  const rank = ([src, tgt]) => {
+    const step = at(tgt) - at(src);
+    return (step < 0 ? 100 : 0) + Math.abs(step) * 10 + Math.min(at(src), at(tgt));
+  };
+  return (channels || []).flatMap((src) => channels.filter((tgt) => tgt !== src).map((tgt) => [src, tgt])).sort((a, b) => rank(a) - rank(b));
+}
+
+/** Set each cell's intensities from its raw ones with the current spillover settings. */
+function compensateCells(cells, channels) {
+  const coeffs = activeSpilloverCoeffs(channels);
+  if (!Object.keys(coeffs).length) restoreRawIntensities(cells, channels);
+  else applySpilloverCompensation(cells, channels, buildSpilloverMatrix(channels, coeffs), { in_place: true });
+}
+
+/**
+ * Take over the spillover settings of a saved record. Records from before they were saved keep their
+ * intensities as they are, because the settings behind them are unknown.
+ */
+function adoptSpillover({ params, cells, summary }) {
+  state.flSpillover = { ...params.spillover };
+  const { channels } = summary.fluorescence;
+  if (Object.keys(activeSpilloverCoeffs(channels)).length && cells.every((c) => c.fl_raw)) compensateCells(cells, channels);
 }
 
 function activeSpilloverCoeffs(channels) {
@@ -3355,7 +4136,7 @@ function updateSpilloverMeta(channels) {
   if (!meta) return;
   const active = Object.entries(activeSpilloverCoeffs(channels));
   if (!active.length) meta.textContent = "Off";
-  else if (active.length === 1) meta.textContent = `${active[0][0].replace("->", " -> ")} ${(active[0][1] * 100).toFixed(1)}%`;
+  else if (active.length === 1) meta.textContent = `${active[0][0].replace("->", " → ")} ${(active[0][1] * 100).toFixed(1)}%`;
   else meta.textContent = `${active.length} active`;
 }
 
@@ -3377,15 +4158,19 @@ function renderSpilloverControls() {
     row.className = "spillover-row";
     row.innerHTML = `
       <div class="slider-head">
-        <span>${src} -&gt; ${tgt}</span>
+        <span>${src} → ${tgt}</span>
         <span class="mono" data-spill-val="${pairKey}">${pct.toFixed(1)}%</span>
       </div>
       <input type="range" min="0" max="30" step="0.5" value="${pct}" data-spill-pair="${pairKey}" aria-label="${src} to ${tgt} spillover percent" />`;
     const slider = row.querySelector("input");
     const valSpan = row.querySelector("[data-spill-val]");
+    let editing = false; // one undo step per drag, not per slider step
+    slider.addEventListener("change", () => { editing = false; });
     slider.addEventListener("input", () => {
+      if (!editing) pushUndo();
+      editing = true;
       const p = parseFloat(slider.value) || 0;
-      state.flSpillover[pairKey] = p / 100;
+      state.flSpillover = { ...state.flSpillover, [pairKey]: p / 100 };
       valSpan.textContent = `${p.toFixed(1)}%`;
       applyLiveSpillover();
     });
@@ -3397,14 +4182,9 @@ function renderSpilloverControls() {
 function applyLiveSpillover() {
   if (!state.analysis?.summary?.fluorescence) return;
   const f = state.analysis.summary.fluorescence;
-  const coeffs = activeSpilloverCoeffs(f.channels);
-  if (!Object.keys(coeffs).length) {
-    restoreRawIntensities(state.analysis.cells, f.channels);
-  } else {
-    const sm = buildSpilloverMatrix(f.channels, coeffs);
-    applySpilloverCompensation(state.analysis.cells, f.channels, sm, { in_place: true });
-  }
+  compensateCells(state.analysis.cells, f.channels);
   refreshFluorescence(state.analysis.summary, state.analysis.cells, { histograms: true });
+  recordGates();
   markDirty();
   updateGateReadout();
   for (const key of f.channels) {
@@ -3424,6 +4204,7 @@ function applyLiveSpillover() {
 }
 
 function resetSpillover() {
+  if (state.analysis && Object.values(state.flSpillover).some((v) => v > 0)) pushUndo();
   state.flSpillover = {};
   $$("[data-spill-pair]").forEach((s) => {
     s.value = "0";

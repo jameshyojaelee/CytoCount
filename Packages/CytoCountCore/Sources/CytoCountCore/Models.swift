@@ -47,7 +47,8 @@ public enum ChamberType: String, CaseIterable, Codable, Sendable {
     }
 
     /// Spacing of the finest regular ruling in µm, shorter side first; nil for slides without rulings.
-    /// Matches `ChamberSpec.ruling_um` in the Python engine.
+    /// Matches `ChamberSpec.ruling_um` in the Python engine. Bürker values are measured between the
+    /// centers of the double lines.
     var rulingPitchUm: (short: Double, long: Double)? {
         switch self {
         case .neubauerImproved, .burker, .fuchsRosenthal, .burkerTurk: return (250, 250)
@@ -56,6 +57,15 @@ public enum ChamberType: String, CaseIterable, Codable, Sendable {
         case .kova: return (1000.0 / 3.0, 1000.0 / 3.0)
         case .countess3: return nil
         }
+    }
+
+    /// True for chambers whose 200 µm squares are separated by pairs of lines 50 µm apart.
+    var hasDoubleRuling: Bool { self == .burker || self == .burkerTurk }
+
+    /// Scale to use for an unruled slide when none is entered, for a photo `imageWidth` pixels wide.
+    /// A Countess 3 capture is 2592 px wide and covers 2.26 mm.
+    func defaultPxPerMicron(imageWidth: Int) -> Double? {
+        self == .countess3 && imageWidth > 0 ? 1.1481 * (Double(imageWidth) / 2592.0) : nil
     }
 }
 
@@ -127,6 +137,7 @@ public struct DetectionParams: Codable, Equatable, Sendable {
     public var enableGridSuppression: Bool
     public var manualPxPerMicron: Double?
     public var selectedSquares: [Int]
+    /// Longest side in pixels used for analysis. See `effectiveMaxProcessingDim` for 3×3 grids.
     public var maxProcessingDim: Int
     /// Overrides the nominal chamber depth when finite and positive; otherwise ignored.
     public var customDepthMm: Double?
@@ -154,7 +165,7 @@ public struct DetectionParams: Codable, Equatable, Sendable {
         enableGridSuppression: Bool = true,
         manualPxPerMicron: Double? = nil,
         selectedSquares: [Int]? = nil,
-        maxProcessingDim: Int = 960,
+        maxProcessingDim: Int = 1280,
         minFocusScore: Double = 25.0,
         maxGlareRatio: Double = 0.12,
         customDepthMm: Double? = nil
@@ -190,6 +201,24 @@ public struct DetectionParams: Codable, Equatable, Sendable {
         return chamberType.depthMm
     }
 
+    /// Longest side in pixels actually used. A 3×3 grid spreads the same photo over nine times the area, so
+    /// its cells need more pixels to be resolved. A limit set below the default is respected.
+    public var effectiveMaxProcessingDim: Int {
+        gridMode == .fullGrid3mm && maxProcessingDim >= 1280 ? max(maxProcessingDim, 2048) : maxProcessingDim
+    }
+
+    /// These parameters with the unruled-slide defaults filled in: a Countess 3 slide without an entered scale
+    /// is counted over the whole photo at the instrument's scale.
+    func resolved(imageWidth: Int) -> DetectionParams {
+        guard manualPxPerMicron == nil, let scale = chamberType.defaultPxPerMicron(imageWidth: imageWidth) else {
+            return self
+        }
+        var out = self
+        out.gridMode = .freeFOV
+        out.manualPxPerMicron = scale
+        return out
+    }
+
     public static let standard10x = DetectionParams()
     public static let full3x3 = DetectionParams(minCellDiameterUm: 8.0, maxCellDiameterUm: 36.0, gridMode: .fullGrid3mm)
     public static let center5x5 = DetectionParams(gridMode: .center5x5Subsquares)
@@ -219,6 +248,9 @@ public struct DetectedCell: Identifiable, Codable, Equatable, Sendable {
     public var squareIndex: Int?
     public var isIncluded: Bool
     public var isManual: Bool
+    /// Radius of the whole live cell, out to where its dark rim fades. `radiusPx` covers the bright core only.
+    /// Nil for stained and hand-placed cells.
+    public var outerRadiusPx: Double?
 
     public var centroid: CGPoint { CGPoint(x: x, y: y) }
 
@@ -243,7 +275,8 @@ public struct DetectedCell: Identifiable, Codable, Equatable, Sendable {
         wasClumpSplit: Bool = false,
         squareIndex: Int? = nil,
         isIncluded: Bool = true,
-        isManual: Bool = false
+        isManual: Bool = false,
+        outerRadiusPx: Double? = nil
     ) {
         self.id = id
         self.x = x
@@ -266,6 +299,7 @@ public struct DetectedCell: Identifiable, Codable, Equatable, Sendable {
         self.squareIndex = squareIndex
         self.isIncluded = isIncluded
         self.isManual = isManual
+        self.outerRadiusPx = outerRadiusPx
     }
 }
 
@@ -276,6 +310,9 @@ public struct GridCalibration: Codable, Equatable, Sendable {
     public var originY: Double
     public var gridWidthPx: Double
     public var gridHeightPx: Double
+    /// Counterclockwise tilt of the grid in the photo. `originX` and `originY` give the counting grid before it is
+    /// turned by this angle about its own center; the same holds for the `subSquare…` lattice. Use `gridPoint` and
+    /// `imagePoint` to convert. Line positions are in the straightened photo.
     public var rotationDeg: Double
     public var autoDetected: Bool
     public var confidence: Double
@@ -301,6 +338,8 @@ public struct GridCalibration: Codable, Equatable, Sendable {
     public var subSquareStepY: Double
     /// Visible fraction of each counting square, row-major. Empty means "not measured", read as fully visible.
     public var squareCoverages: [Double]
+    /// True when no ruling was found and no scale was entered, so `pxPerMicron` is only a guess.
+    public var scaleEstimated: Bool
 
     public init(
         pxPerMicron: Double,
@@ -325,7 +364,8 @@ public struct GridCalibration: Codable, Equatable, Sendable {
         subSquareOriginY: Double = 0.0,
         subSquareStepX: Double = 0.0,
         subSquareStepY: Double = 0.0,
-        squareCoverages: [Double] = []
+        squareCoverages: [Double] = [],
+        scaleEstimated: Bool = false
     ) {
         self.pxPerMicron = pxPerMicron
         self.gridMode = gridMode
@@ -350,6 +390,31 @@ public struct GridCalibration: Codable, Equatable, Sendable {
         self.subSquareStepX = subSquareStepX
         self.subSquareStepY = subSquareStepY
         self.squareCoverages = squareCoverages
+        self.scaleEstimated = scaleEstimated
+    }
+
+    /// Center of the counting grid or, on a partial grid, of the lattice. The tilt turns the grid about this point.
+    public var rotationCenter: (x: Double, y: Double) {
+        isPartialGrid
+            ? (
+                subSquareOriginX + 0.5 * Double(subGridCols) * subSquareStepX,
+                subSquareOriginY + 0.5 * Double(subGridRows) * subSquareStepY
+            )
+            : (originX + 0.5 * gridMode.gridSpanUm * pxPerMicron, originY + 0.5 * gridMode.gridSpanUm * pxPerMicron)
+    }
+
+    /// Position of a photo pixel relative to the untilted grid given by `originX`, `originY` or the lattice fields.
+    public func gridPoint(imageX x: Double, y: Double) -> (x: Double, y: Double) { turned(x, y, by: rotationDeg) }
+
+    /// Photo pixel for a position on the untilted grid, for drawing it. Inverse of `gridPoint`.
+    public func imagePoint(gridX x: Double, y: Double) -> (x: Double, y: Double) { turned(x, y, by: -rotationDeg) }
+
+    private func turned(_ x: Double, _ y: Double, by degrees: Double) -> (x: Double, y: Double) {
+        guard degrees != 0 else { return (x, y) }
+        let a = degrees * .pi / 180
+        let center = rotationCenter
+        let dx = x - center.x, dy = y - center.y
+        return (center.x + cos(a) * dx - sin(a) * dy, center.y + sin(a) * dx + cos(a) * dy)
     }
 }
 
@@ -380,7 +445,8 @@ extension GridCalibration {
             subSquareOriginY: try c.decodeIfPresent(Double.self, forKey: .subSquareOriginY) ?? 0.0,
             subSquareStepX: try c.decodeIfPresent(Double.self, forKey: .subSquareStepX) ?? 0.0,
             subSquareStepY: try c.decodeIfPresent(Double.self, forKey: .subSquareStepY) ?? 0.0,
-            squareCoverages: try c.decodeIfPresent([Double].self, forKey: .squareCoverages) ?? []
+            squareCoverages: try c.decodeIfPresent([Double].self, forKey: .squareCoverages) ?? [],
+            scaleEstimated: try c.decodeIfPresent(Bool.self, forKey: .scaleEstimated) ?? false
         )
     }
 }
@@ -528,7 +594,7 @@ public struct PooledReplicateSummary: Codable, Equatable, Sendable {
     public let sdConcentrationPerML: Double?
     /// 100 × SD / mean; nil without an SD or when the mean is 0.
     public let cvPercent: Double?
-    /// 95% interval from Poisson counting error only; between-photo spread is in `sdConcentrationPerML`.
+    /// 95% interval of the mean: Student t on the spread between photos, never narrower than Poisson counting error.
     public let concentrationCI95Low: Double
     public let concentrationCI95High: Double
     /// Included cells summed over all photos.
@@ -565,4 +631,9 @@ public struct AnalysisResult: Sendable {
     public var summary: CountSummary
     public var params: DetectionParams
     public let timingsMs: [String: Double]
+
+    /// False when the photo has no color, so live and dead cells cannot be told apart.
+    public var viabilityAvailable: Bool { summary.viabilityAvailable }
+    /// True when the scale is only a guess; see `GridCalibration.scaleEstimated`.
+    public var scaleEstimated: Bool { calibration.scaleEstimated }
 }

@@ -49,5 +49,16 @@ private struct RootTabView: View {
             .tag(3)
         }
         .background(p.background.ignoresSafeArea())
+        .alert(
+            "Something Went Wrong",
+            isPresented: Binding(
+                get: { appState.errorMessage != nil },
+                set: { if !$0 { appState.errorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(appState.errorMessage ?? "")
+        }
     }
 }

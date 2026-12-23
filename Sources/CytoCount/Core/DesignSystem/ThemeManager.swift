@@ -24,7 +24,7 @@ public enum AppTheme: String, CaseIterable, Identifiable {
     }
 }
 
-public struct ThemePalette {
+public struct ThemePalette: Sendable {
     public let background: Color
     public let elevated: Color
     public let surface: Color
@@ -95,21 +95,22 @@ public struct LabCard<Content: View>: View {
 }
 
 public struct ViabilityRingGauge: View {
-    let percent: Double
+    let percent: Double?
     let size: CGFloat
     @ObservedObject private var theme = ThemeManager.shared
 
-    public init(percent: Double, size: CGFloat = 88) {
+    /// - Parameter percent: nil when live and dead cells could not be told apart; shown as "N/A".
+    public init(percent: Double?, size: CGFloat = 88) {
         self.percent = percent
         self.size = size
     }
 
     public var body: some View {
         let p = theme.palette
-        let clamped = max(0, min(100, percent))
+        let clamped = percent.map { max(0, min(100, $0)) }
 
         VStack(alignment: .trailing, spacing: 6) {
-            Text(String(format: "%.1f%%", clamped))
+            Text(clamped.map { String(format: "%.1f%%", $0) } ?? "N/A")
                 .font(.system(size: 24, weight: .semibold, design: .monospaced))
                 .foregroundColor(p.textPrimary)
             Text("Viable")
@@ -117,8 +118,10 @@ public struct ViabilityRingGauge: View {
                 .foregroundColor(p.textSecondary)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(p.dead.opacity(0.85))
-                    Capsule().fill(p.live).frame(width: geo.size.width * (clamped / 100.0))
+                    Capsule().fill(clamped == nil ? p.border : p.dead.opacity(0.85))
+                    if let clamped {
+                        Capsule().fill(p.live).frame(width: geo.size.width * (clamped / 100.0))
+                    }
                 }
             }
             .frame(width: size, height: 5)

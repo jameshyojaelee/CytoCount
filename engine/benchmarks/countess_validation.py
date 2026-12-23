@@ -12,6 +12,13 @@ flags and skipped without being opened, so this script never triggers a download
 
 Run the stages in that order on a fresh cache; `scan` lists the captures. Output is cached
 per engine hash, so `report` alone rebuilds statistics and figures in under a minute.
+
+The primary comparator uses the true optical scale, 1.1481 px/um. `--legacy-scale` adds the older
+radius-derived scale (about 1.5 px/um), which is physically wrong, for comparison with past reports.
+
+Every design stage (scale fit, tuning, gate attribution, ablation, prototype, `detect` scores) uses `dev`
+dates only. `test` dates are scored by `report` and nowhere else. They are not strictly unseen, though:
+versions of this script before 2.6 ran attribution and ablation on them, and that informed engine gates.
 """
 
 from __future__ import annotations
@@ -43,13 +50,15 @@ DEFAULT_DATA = Path(
     "/Users/hyojaelee/Library/Mobile Documents/com~apple~CloudDocs/PhD/"
     "Vickovic lab/009-decoding-behavior/Countess"
 )
-OUT_DIR = Path(__file__).parent / "countess_results"
+# A subfolder, because countess_results/ itself holds the hand-reviewed legacy-scale report and its figures
+OUT_DIR = Path(__file__).parent / "countess_results" / "optical_scale"
 SF_DATALESS = 0x40000000  # macOS: file content is evicted, a read would download it
 IMG_W, IMG_H = 2592, 1944
 
 # True optical scale: Thermo lists the Countess 3 counting area as 2.26 x 1.69 mm.
 # The exact value below follows from Concentration/GatedCount at 0.1 mm depth.
 PX_PER_UM_OPTICAL = 1.1481
+PRIMARY, LEGACY = "optical_scale", "legacy_scale"  # detector configurations; LEGACY only with --legacy-scale
 SINGLE_CELL_RADIUS_CAP_PX = 12.0  # typical Countess single-cell radius, for the strict match
 
 # Density bins reuse the engine's own 20 and 200 cells/mm^2 cut-offs on the Countess count.
@@ -165,9 +174,18 @@ def discover(data: Path) -> Tuple[List[Dict], Dict[str, Any]]:
     return out, log
 
 
+def dev_only(caps: List[Dict]) -> List[Dict]:
+    """The captures that may inform a parameter or a design decision."""
+    dev = [c for c in caps if c["split"] == "dev"]
+    if not dev:
+        raise ValueError("no captures on dev dates")
+    return dev
+
+
 def radius_scale(caps: List[Dict]) -> float:
-    """The brief's scale, 2*mean(radii)/Size, pooled once so clumping cannot shift it per capture."""
-    return float(np.median(np.concatenate([2 * c["r"] / c["size_um"] for c in caps])))
+    """Legacy scale, 2*mean(radii)/Size, fitted on dev dates only and pooled once so clumping cannot
+    shift it per capture. Radii seem to include the dark halo and Size does not, so it is too large."""
+    return float(np.median(np.concatenate([2 * c["r"] / c["size_um"] for c in dev_only(caps)])))
 
 
 # --------------------------------------------------------------------------- detection
@@ -194,6 +212,8 @@ def detect(caps: List[Dict], kw: Dict, name: str, cache: Path) -> Dict[str, Dict
     """Run one configuration, resuming from whatever is already cached."""
     if name == "tuned":
         name = f"tuned_s{kw['sensitivity']}_d{kw['min_cell_diameter_um']}"
+    elif name == LEGACY:  # the scale is fitted, so a cache from another fit must not be reused
+        name = f"{LEGACY}_{kw['manual_px_per_micron']}"
     fp = cache_path(cache, name)
     done: Dict[str, Dict] = json.loads(fp.read_text()) if fp.exists() else {}
     todo = sorted((c for c in caps if c["id"] not in done), key=lambda c: -c["n_ref"])
@@ -208,11 +228,10 @@ def detect(caps: List[Dict], kw: Dict, name: str, cache: Path) -> Dict[str, Dict
     return done
 
 
-def arms(caps: List[Dict], cache: Path) -> Dict[str, Dict]:
-    a = {
-        "as_specified": dict(manual_px_per_micron=round(radius_scale(caps), 4)),
-        "optical_scale": dict(manual_px_per_micron=PX_PER_UM_OPTICAL),
-    }
+def arms(caps: List[Dict], cache: Path, legacy: bool = False) -> Dict[str, Dict]:
+    a = {PRIMARY: dict(manual_px_per_micron=PX_PER_UM_OPTICAL)}
+    if legacy:
+        a[LEGACY] = dict(manual_px_per_micron=round(radius_scale(caps), 4))
     fp = cache_path(cache, "tuned_params")
     if fp.exists():
         a["tuned"] = json.loads(fp.read_text())["best"]
@@ -345,6 +364,45 @@ def agreement(rows: List[Dict]) -> Dict[str, Any]:
     }
 
 
+def ba_diagnostics(rows: List[Dict], n_boot: int = 1000) -> Dict[str, Any]:
+    """Checks of the assumptions behind the Bland-Altman limits, on differences in % of the pair mean.
+
+    Proportional bias is the slope against log10(mean count), so its unit is percentage points per
+    tenfold count. Captures from one date are correlated, which makes the p-values too small. The slope CI
+    resamples dates, so prefer it.
+    """
+    n = len(rows)
+    x = np.array([r["n_ref"] for r in rows], float)
+    y = np.array([r["n_det"] for r in rows], float)
+    diff, lm = 200 * (y - x) / (x + y), np.log10((x + y) / 2)
+    if n < 4 or np.ptp(diff) < 1e-9 or np.ptp(lm) < 1e-9:
+        return {"n": n, "note": "too few or constant differences"}
+    shapiro, fit = sps.shapiro(diff), sps.linregress(lm, diff)
+    resid = diff - fit.intercept - fit.slope * lm
+    # Breusch-Pagan in Koenker's form, n * R^2 of squared residuals on the predictor, which tolerates non-normal
+    # residuals. Zero residual variance has no spread to test.
+    lagrange = float(n * sps.linregress(lm, resid**2).rvalue ** 2) if np.ptp(resid**2) > 1e-12 else 0.0
+    spread = sps.linregress(lm, np.abs(resid))
+    by = defaultdict(list)
+    for i, r in enumerate(rows):
+        by[r["date"]].append(i)
+    rng, keys, boot = np.random.default_rng(0), sorted(by), []
+    for _ in range(n_boot if len(keys) > 2 else 0):
+        i = np.concatenate([by[k] for k in rng.choice(keys, len(keys))])
+        if np.ptp(lm[i]) > 0:
+            boot.append(np.polyfit(lm[i], diff[i], 1)[0])
+    ci = [float(v) for v in np.percentile(boot, [2.5, 97.5])] if boot else None
+    return {
+        "n": n, "n_dates": len(keys),
+        "shapiro_w": float(shapiro.statistic), "shapiro_p": float(shapiro.pvalue),
+        "loa_empirical_low_pct": float(np.percentile(diff, 2.5)), "loa_empirical_high_pct": float(np.percentile(diff, 97.5)),
+        "proportional_bias_slope_pp_per_decade": float(fit.slope), "proportional_bias_p": float(fit.pvalue),
+        "proportional_bias_slope_ci95_by_date": ci,
+        "breusch_pagan_lm": lagrange, "breusch_pagan_p": float(sps.chi2.sf(lagrange, 1)),
+        "abs_residual_slope_pp_per_decade": float(spread.slope),
+    }
+
+
 CI_KEYS = ("pearson_r", "lin_ccc", "ba_bias_pct", "mape_pct", "mean_precision", "mean_recall", "mean_f1", "deming_slope")
 
 
@@ -450,7 +508,7 @@ def stage_runtime(caps: List[Dict], cache: Path) -> None:
     """Serial, single process. Timing inside the pool would be inflated by contention."""
     s = sorted(caps, key=lambda c: c["n_ref"])
     pick = [s[i] for i in np.linspace(0, len(s) - 1, 11).astype(int)]
-    kw = arms(caps, cache)["optical_scale"]
+    kw = arms(caps, cache)[PRIMARY]
     _detect_job((pick[0]["id"], pick[0]["bf"], kw))  # warm-up
     rows = []
     for c in pick:
@@ -507,15 +565,16 @@ def _attribute_job(job: Tuple[Dict, Dict]) -> Dict:
 
 
 def stage_attribute(caps: List[Dict], cache: Path) -> None:
-    kw = arms(caps, cache)["as_specified"]
-    sub = [c for c in caps if c["n_ref"] < 1500]
+    """Why cells were missed, on dev dates only: this is what decides which gate to change."""
+    kw = arms(caps, cache)[PRIMARY]
+    sub = [c for c in dev_only(caps) if c["n_ref"] < 1500]
     sub = sorted(sub, key=lambda c: c["n_ref"])[::2]
     with ProcessPoolExecutor(WORKERS) as ex:
         rows = list(ex.map(_attribute_job, [(c, kw) for c in sub]))
     tot: Counter = Counter()
     for r in rows:
         tot.update(r["why"])
-    cache_path(cache, "attribution").write_text(json.dumps({"n_captures": len(rows), "fn_total": sum(r["fn"] for r in rows), "why": tot.most_common()}, indent=1))
+    cache_path(cache, "attribution_dev").write_text(json.dumps({"split": "dev", "arm": PRIMARY, "n_captures": len(rows), "fn_total": sum(r["fn"] for r in rows), "why": tot.most_common()}, indent=1))
     for k, v in tot.most_common():
         print(v, k)
 
@@ -534,19 +593,20 @@ def _ablate_job(job: Tuple[Dict, Dict, bool]) -> Dict:
 
 
 def stage_ablate(caps: List[Dict], cache: Path) -> None:
+    """Try a gate change on dev dates only. Confirm an adopted change once, with `report`, on test dates."""
     if Path(cytocount.detector.__file__).read_text().count("if r_w < min_r * 0.68") != 1:
         print("size pre-gate is no longer 0.68 in detector.py; ablation skipped")
-        cache_path(cache, "ablation").write_text("null")
+        cache_path(cache, "ablation_dev").write_text("null")
         return
-    kw = arms(caps, cache)["as_specified"]
-    sub = sorted((c for c in caps if c["split"] == "test" and c["n_ref"] < 1500), key=lambda c: c["n_ref"])
+    kw = arms(caps, cache)[PRIMARY]
+    sub = sorted((c for c in dev_only(caps) if c["n_ref"] < 1500), key=lambda c: c["n_ref"])
     sub = [sub[i] for i in np.unique(np.linspace(0, len(sub) - 1, 24).astype(int))]
     out = {}
     with ProcessPoolExecutor(WORKERS) as ex:
         for name, relax in (("gate_0.68_current", False), ("gate_0.60", True)):
             out[name] = agreement(list(ex.map(_ablate_job, [(c, kw, relax) for c in sub])))
             print(name, {k: round(out[name][k], 3) for k in ("n", "mean_precision", "mean_recall", "mean_f1", "ba_bias_pct")})
-    cache_path(cache, "ablation").write_text(json.dumps(out))
+    cache_path(cache, "ablation_dev").write_text(json.dumps(out))
 
 
 # --------------------------------------------------------------------------- prototype fix
@@ -605,7 +665,7 @@ def refine(det: Dict, feats: List, core_min: float, sep: float, r_min: float) ->
 
 def stage_prototype(caps: List[Dict], cache: Path) -> None:
     """Tune the prototype on dev dates only; `report` scores it on the held-out dates."""
-    det = detect(caps, arms(caps, cache)["optical_scale"], "optical_scale", cache)
+    det = detect(caps, arms(caps, cache)[PRIMARY], PRIMARY, cache)
     fp = cache_path(cache, "profiles")
     if not fp.exists():
         with ProcessPoolExecutor(WORKERS) as ex:
@@ -630,7 +690,11 @@ LINES = {"HEK293T": ("#257de0", "o"), "N2a": ("#f47230", "s"), "unspecified": ("
 TP_C, FP_C, FN_C = "#338ced", "#ff8a3d", "#00d4aa"
 
 
-def fig_agreement(rows: List[Dict], s: Dict, ci: Dict, path: Path) -> None:
+def p_text(p: float) -> str:
+    return "p < 0.001" if p < 0.001 else f"p = {p:.3f}"
+
+
+def fig_agreement(rows: List[Dict], s: Dict, diag: Dict, path: Path) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -654,14 +718,23 @@ def fig_agreement(rows: List[Dict], s: Dict, ci: Dict, path: Path) -> None:
         ax.set_axisbelow(True)
     a.set_yscale("log")
     a.set(xlim=lim, ylim=lim, xlabel="Countess 3 FL count per field", ylabel="CytoCount count per field")
-    a.set_title("Counts agree across two orders of magnitude", loc="left", fontsize=11.5, fontweight="bold")
+    a.set_title("Counts per capture", loc="left", fontsize=11.5, fontweight="bold")
     a.text(0.97, 0.05, f"n = {s['n']} captures\nPearson r = {s['pearson_r']:.3f}   R² = {s['r2']:.3f}\n"
            f"Lin's ρc = {s['lin_ccc']:.3f}\nDeming: y = {s['deming_slope']:.3f}x {s['deming_intercept']:+.1f}\n"
            f"log–log r = {s['log10_pearson_r']:.3f}", transform=a.transAxes, ha="right", va="bottom", fontsize=9)
     a.legend(frameon=False, fontsize=9, loc="upper left")
     lo, hi, m = s["ba_loa_low_pct"], s["ba_loa_high_pct"], s["ba_bias_pct"]
-    b.axhline(0, color=MUTED, lw=1, ls=":")
+    b.axhline(0, color=GRIDC, lw=1.4)
     b.axhline(m, color=INK, lw=1.6)
+    if "shapiro_p" in diag:
+        for v in (diag["loa_empirical_low_pct"], diag["loa_empirical_high_pct"]):
+            b.axhline(v, color=MUTED, lw=1.1, ls=":")
+        b.text(0.02, 0.98, f"Shapiro-Wilk {p_text(diag['shapiro_p'])}\nBreusch-Pagan {p_text(diag['breusch_pagan_p'])}\n"
+               f"Proportional bias {diag['proportional_bias_slope_pp_per_decade']:+.1f} pp per tenfold count, {p_text(diag['proportional_bias_p'])}\n"
+               "Dotted: empirical 2.5–97.5%", transform=b.transAxes, va="top", fontsize=8.5,
+               bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.85, "pad": 2})
+        bottom, top = b.get_ylim()
+        b.set_ylim(bottom, top + 0.3 * (top - bottom))
     for v in (lo, hi):
         b.axhline(v, color=INK, lw=1.1, ls="--")
     b.set_xlim(25, 9000)
@@ -669,8 +742,8 @@ def fig_agreement(rows: List[Dict], s: Dict, ci: Dict, path: Path) -> None:
         below = v == lo
         b.annotate(t, (8800, v), xytext=(0, -4 if below else 3), textcoords="offset points", ha="right", va="top" if below else "bottom", fontsize=9)
     b.set(xlabel="mean of the two counts", ylabel="CytoCount − Countess (% of mean)")
-    b.set_title("Per-capture differences reach about ±20%", loc="left", fontsize=11.5, fontweight="bold")
-    fig.text(0.01, 0.005, "Default CytoCount settings, scale as specified in the brief. Counts × 2,616 give cells/mL for both methods, so a "
+    b.set_title(f"Differences: 95% limits {lo:+.0f}% to {hi:+.0f}%", loc="left", fontsize=11.5, fontweight="bold")
+    fig.text(0.01, 0.005, f"Default CytoCount settings at the optical scale, {PX_PER_UM_OPTICAL} px/µm. Counts × 2,616 give cells/mL for both methods, so a "
              "concentration plot has the same shape. ‘Unspecified’: folder name gives no cell line.", fontsize=8, color=MUTED)
     fig.tight_layout(rect=(0, 0.03, 1, 1))
     fig.savefig(path)
@@ -789,7 +862,7 @@ def fig_sheet(caps: List[Dict], det: Dict[str, Dict], kind: str, path: Path) -> 
         x.set(xlim=(X - H, X + H), ylim=(Y + H, Y - H))
         x.set_title(f"{n}: {c['cell_line']} n={c['n_ref']}", fontsize=8)
         x.axis("off")
-    what = "CytoCount-only detections" if kind == "fp" else "Countess-only cells"
+    what = "CytoCount-only detections (dev dates)" if kind == "fp" else "Countess-only cells (dev dates)"
     fig.suptitle(f"60 random {what} (red x). Cyan: Countess outline. Yellow +: CytoCount hit.", fontsize=13)
     fig.tight_layout(rect=(0, 0, 1, 0.98))
     fig.savefig(path)
@@ -813,210 +886,138 @@ def md_table(head: List[str], body: List[List[Any]]) -> str:
     return "\n".join("| " + " | ".join(map(str, r)) + " |" for r in [head, ["---"] * len(head)] + body)
 
 
-REVIEWED_ENGINE = "b60969ba2aea"  # engine version the hand-written findings describe
-
-
-def write_markdown(o: Dict, rows: List[Dict]) -> None:
-    S, T, ci = o["summary"], o["scan"], o["ci95_bootstrap_by_date"]
-    m, ho = S["as_specified"]["all"], {n: S[n]["held_out"] for n in S}
-    c = ci["all"]
-    label = {"as_specified": f"Default, scale {o['scale']['radius_over_size_px_per_um']:.3f} px/µm (as briefed)",
-             "optical_scale": "Default, optical scale 1.148 px/µm",
-             "tuned": f"Tuned: sensitivity {o['tuning']['best']['sensitivity']}, min diameter {o['tuning']['best']['min_cell_diameter_um']} µm",
-             "prototype": "Prototype post-filter (code change needed)"}
+def write_markdown(o: Dict) -> None:
+    """Numbers only. The hand-written findings in ../countess_benchmark_report.md describe an earlier engine at
+    the legacy scale and do not carry over."""
+    S, sc = o["summary"], o["scale"]
+    legacy = S.get(LEGACY)
     pc = lambda v: f"{100 * v:.1f}%"
-    arm_rows = [[label[n], f"{a['pearson_r']:.3f}", f"{a['lin_ccc']:.3f}", f"{a['ba_bias_pct']:+.1f}%", f"{a['ba_loa_low_pct']:+.1f} to {a['ba_loa_high_pct']:+.1f}%",
-                 f"{a['mape_pct']:.1f}%", pc(a["mean_precision"]), pc(a["mean_recall"]), pc(a["mean_f1"])] for n, a in ho.items()]
+    ps = lambda v: p_text(v)
+    best = o["tuning"]["best"]
+    label = {PRIMARY: f"Default, optical scale {PX_PER_UM_OPTICAL} px/µm (primary)",
+             LEGACY: f"Default, legacy scale {sc.get('legacy_radius_over_size_px_per_um', 0):.3f} px/µm",
+             "tuned": f"Tuned: sensitivity {best['sensitivity']}, min diameter {best['min_cell_diameter_um']} µm",
+             "prototype": "Prototype post-filter"}
+    head = ["n", "r", "ρc", "Bias", "Limits of agreement", "MAPE", "Precision", "Recall", "F1", "Chance F1"]
+    cells = lambda a: [a["n"], f"{a['pearson_r']:.3f}", f"{a['lin_ccc']:.3f}", f"{a['ba_bias_pct']:+.1f}%",
+                       f"{a['ba_loa_low_pct']:+.1f} to {a['ba_loa_high_pct']:+.1f}%", f"{a['mape_pct']:.1f}%",
+                       pc(a["mean_precision"]), pc(a["mean_recall"]), pc(a["mean_f1"]), pc(a["chance_mean_f1"])]
+    table = lambda first, groups: md_table([first, *head], [[g, *cells(a)] for g, a in groups if "pearson_r" in a])
 
-    def group_rows(b: Dict, order: Optional[List[str]] = None) -> List[List[Any]]:
-        return [[g, a["n"], a["ref_cells"], f"{a['pearson_r']:.3f}", f"{a['lin_ccc']:.3f}", f"{a['ba_bias_pct']:+.1f}%", f"{a['mape_pct']:.1f}%",
-                 pc(a["mean_precision"]), pc(a["mean_recall"]), pc(a["mean_f1"]), pc(a["chance_mean_f1"])]
-                for g in (order or b) for a in [b[g]] if "pearson_r" in a]
+    def diag_row(name: str, d: Dict) -> List[Any]:
+        if "shapiro_p" not in d:
+            return [name, d["n"], "n/a", "n/a", "n/a", "n/a"]
+        ci = d["proportional_bias_slope_ci95_by_date"]
+        slope = f"{d['proportional_bias_slope_pp_per_decade']:+.1f}" + (f" ({ci[0]:+.1f} to {ci[1]:+.1f})" if ci else "")
+        return [name, d["n"], ps(d["shapiro_p"]), ps(d["breusch_pagan_p"]), f"{slope}; {ps(d['proportional_bias_p'])}",
+                f"{d['loa_empirical_low_pct']:+.1f} to {d['loa_empirical_high_pct']:+.1f}%"]
 
-    gh = ["Group", "n", "Countess cells", "r", "ρc", "Bias", "MAPE", "Precision", "Recall", "F1", "Chance F1"]
-    b, bp = o["breakdown_as_specified"], o["breakdown_prototype_held_out"]
-    ab, w, rt = o["size_gate_ablation_held_out"], o["fn_attribution"], o["runtime"]
-    if ab is None or o["engine_sha256_12"] != REVIEWED_ENGINE:
-        print("WARNING: engine changed since the findings text was written. JSON and figures are current; Markdown NOT rewritten.")
-        return
-    a0, a1 = ab["gate_0.68_current"], ab["gate_0.60"]
-    cl, clp, opt = o["cell_level"]["as_specified"], o["cell_level"]["prototype"], S["optical_scale"]["all"]
-    step = {(g["params"]["sep"], g["params"]["r_min"]): g["mean_f1"] for g in o["prototype_single_steps_dev"]}
-    ratio = o["scale"]["engine_concentration_over_countess_volume"]
-    dead_ref = sum(r["ref_dead"] or 0 for r in rows)
-    dead_det = sum(r["det_dead"] for r in rows)
-    worst = sorted(rows, key=lambda r: r["f1"])[:5]
-    lo_c, hi_c = o["density_cutoffs_cells_per_field"]
-    P = o["prototype"]["best"]
-    gain = {k: f"{100 * v[0]:+.1f} points (95% CI {100 * v[1]:+.1f} to {100 * v[2]:+.1f})" for k, v in o["paired_f1_gain_held_out"].items()}
-    text = f"""# CytoCount vs Countess 3 FL on real brightfield captures
+    why, abl = o["fn_attribution_dev"], o["size_gate_ablation_dev"]
+    ablation = table("Size pre-gate", abl.items()) if abl else "Skipped: the 0.68 size pre-gate is no longer in `detector.py`."
+    legacy_text = "" if not legacy else f"""
+## Legacy scale (requested with `--legacy-scale`)
 
-[Contains Unverified Content] Items marked [Inference] were not directly tested.
-
-**Total counts agree closely, but individual cells agree less well, and part of the count agreement is cancelling errors.**
-Across {m['n']} captures ({m['ref_cells']:,} Countess cells), default CytoCount gave Pearson r = {m['pearson_r']:.3f}, Lin's ρc = {m['lin_ccc']:.3f} and a mean count bias of {m['ba_bias_pct']:+.1f}%.
-At cell level, mean precision was {pc(m['mean_precision'])}, recall {pc(m['mean_recall'])} and F1 {pc(m['mean_f1'])}. The {m['fp_total']:,} extra detections nearly offset the {m['fn_total']:,} missed cells.
-
-**The small bias depends on a scale that is physically wrong.** Those figures use the scale derived as the brief asked ({o['scale']['radius_over_size_px_per_um']:.3f} px/µm; the brief expected about 1.59). At the true optical scale of 1.148 px/µm, the same default settings overcount by {opt['ba_bias_pct']:.1f}% (ρc {opt['lin_ccc']:.3f}, F1 {pc(opt['mean_f1'])}).
-
-Countess is a reference method here, not ground truth. Precision and recall measure agreement with Countess, and no human count was available.
-
-## Agreement, all {m['n']} captures, default settings
-
-| Measure | Value | 95% CI (bootstrap over experiment dates) |
-| --- | --- | --- |
-| Pearson r (R²) | {m['pearson_r']:.4f} ({m['r2']:.4f}) | {c['pearson_r'][0]:.3f} to {c['pearson_r'][1]:.3f} |
-| Pearson r, log–log | {m['log10_pearson_r']:.4f} | |
-| Lin's ρc | {m['lin_ccc']:.4f} | {c['lin_ccc'][0]:.3f} to {c['lin_ccc'][1]:.3f} |
-| OLS | y = {m['ols_slope']:.3f}x {m['ols_intercept']:+.1f} | |
-| Deming (λ = 1) | y = {m['deming_slope']:.3f}x {m['deming_intercept']:+.1f} | slope {c['deming_slope'][0]:.3f} to {c['deming_slope'][1]:.3f} |
-| Bland–Altman bias | {m['ba_bias_pct']:+.1f}% | {c['ba_bias_pct'][0]:+.1f} to {c['ba_bias_pct'][1]:+.1f}% |
-| 95% limits of agreement | {m['ba_loa_low_pct']:+.1f}% to {m['ba_loa_high_pct']:+.1f}% | |
-| Mean absolute % error | {m['mape_pct']:.1f}% | {c['mape_pct'][0]:.1f} to {c['mape_pct'][1]:.1f}% |
-| Mean precision / recall / F1 | {pc(m['mean_precision'])} / {pc(m['mean_recall'])} / {pc(m['mean_f1'])} | F1 {pc(c['mean_f1'][0])} to {pc(c['mean_f1'][1])} |
-| Pooled precision / recall / F1 | {pc(m['micro_precision'])} / {pc(m['micro_recall'])} / {pc(m['micro_f1'])} | |
-| F1, centres within half a Countess radius | {pc(m['tight_mean_f1'])} | |
-| F1 expected by chance (shifted detections) | {pc(m['chance_mean_f1'])} | |
-
-Matching is one-to-one Hungarian within 1.25 × the larger radius. Capping radii at {SINGLE_CELL_RADIUS_CAP_PX:.0f} px, so a merged Countess blob cannot claim a distant cell, gives F1 {pc(m['strict_mean_f1'])}.
-
-![Regression and Bland–Altman](countess_regression_bland_altman.png)
-
-## Which settings to use
-
-Settings were tuned on alternate experiment dates. This table uses only the {ho['as_specified']['n']} held-out captures.
-
-{md_table(["Configuration", "r", "ρc", "Bias", "Limits of agreement", "MAPE", "Precision", "Recall", "F1"], arm_rows)}
-
-The prototype is a post-filter in the benchmark script, not a change to the engine. Its parameters (core_min {P['core_min']}, separation {P['sep']} radii, minimum outer radius {P['r_min']} px) were chosen on the dev dates. It ran on detections made at 1.148 px/µm.
-
-Paired F1 change on held-out captures: tuned vs default {gain['tuned minus as_specified']}; prototype vs default {gain['prototype minus as_specified']}; prototype vs tuned {gain['prototype minus tuned']}.
-The best sensitivity is the lowest value the engine documents (0.1), so the optimum may lie beyond the range tested.
-
-## The 1.5–1.6 px/µm scale is not the optical scale
-
-The brief derived scale from `2 × mean radius / Size`. That gives {o['scale']['radius_over_size_px_per_um']:.3f} px/µm here, but the true scale is **1.148 px/µm**:
-
-- `Concentration / GatedCount` is 2,615.9 per mL per cell, a counting volume of {o['scale']['counting_volume_ul']:.4f} µL. At 0.1 mm depth, a 2592 × 1944 field then needs 1.148 px/µm.
-- Thermo lists the counting area as 2.26 × 1.69 mm (3.82 mm²), and 2592 px / 2.26 mm = 1.147. [Countess 3 specifications](https://www.thermofisher.com/ee/en/home/life-science/cell-analysis/cell-analysis-instruments/automated-cell-counters/models/countess-3.html)
-- Radii and areas of every cell in the four fluorescence-only captures give 1.1481 exactly.
-
-Brightfield radii appear to include the dark halo while `Size` does not [Inference]. Using the briefed scale in `FREE_FOV` mode inflates CytoCount's own cells/mL by **{ratio['as_specified']:.2f}×**; at 1.148 the factor is {ratio['optical_scale']:.2f}×. The default `dilution_factor = 2.0` doubles it again.
-
-Concentrations in this report use Countess's own cells/mL per counted cell, so they repeat the count comparison and add no independent evidence. Twelve captures carry a 10× larger factor, probably a dilution setting [Inference]. Raw concentrations were therefore not pooled.
-
-## Breakdown, default settings
-
-{md_table(gh, group_rows(b["cell_line"]))}
-
-{md_table(gh, group_rows(b["density"], ["low", "optimal", "high"]))}
-
-{md_table(gh, group_rows(b["experiment"]))}
-
-Density uses the engine's own cut-offs of 20 and 200 cells/mm²: under {lo_c:.0f} and over {hi_c:.0f} cells per field. "Unspecified" means the folder name gives no cell line. "Chance F1" rises with density, so high-density F1 is less informative than it looks.
-
-Prototype on held-out dates:
-
-{md_table(gh, group_rows(bp["cell_line"]) + group_rows(bp["density"], ["low", "optimal", "high"]))}
-
-## What goes wrong
-
-![Overlays](countess_visual_overlays.png)
-
-**1. Ghost hits between and beside cells.** {pc(m['fp_rim_or_gap_frac'])} of extra detections sit on the rim of a cell Countess outlined, or in the gap next to it; {pc(m['fp_inside_cell_frac'])} are second hits inside one. In a [random sample of 60](countess_disagreements_fp.png), I judged about 50 to be rim or gap ghosts, 7 debris and 3 real cells that Countess missed (one unblinded reading).
-The gap between dark halos looks like a small bright core with a dark ring. It is also slightly brighter than the global background, so it passes the existing brightness gate (`detector.py:212`). Raising that gate lost real cells as fast as it removed ghosts. Outer size separates the two far better.
-
-**2. The detected radius is the bright core, not the cell.** CytoCount's radius is {m['median_radius_ratio_det_over_ref']:.2f}× the Countess radius (median). Duplicate removal only merges hits closer than 0.72 × that radius, so ghosts survive. At 1.148 px/µm the reported diameter has a median of {cl['median_det_diameter_um']:.1f} µm, against {cl['median_ref_size_um_matched']:.1f} µm for the same cells in Countess. So `min_cell_diameter_um` does not filter on real cell size.
-
-**3. Small cells and border cells are missed, often before validation.** Recall across all captures:
-
-{md_table(["Cells", "Number", "Recall"], [[t, f"{cl[k]['cells']:,}", pc(cl[k]['recall'])] for t, k in (("Countess size under 11 µm", "size_under_11um"), ("Countess size 11 µm or more", "size_11um_or_more"), ("Touching the image border", "border"), ("Interior", "interior"), ("Overlapping a neighbour's outline", "touching"), ("Isolated", "isolated"))])}
-
-Clumping barely changes recall; it mostly creates ghosts. Many missed cells look normal in the [random sample of 60](countess_disagreements_fn.png), and the gate log explains why. In {w['n_captures']} captures with {w['fn_total']:,} misses:
-
-{md_table(["Misses", "Where the cell was lost"], [[n, f"`{k}`"] for k, n in w["why"][:8]])}
-
-One cause is a bug. The smallest scale yields `r = 0.65 × min_r` ([detector.py:152](../../cytocount/detector.py)), but line 241 rejects `r < 0.68 × min_r`, so every peak found at that scale is discarded. At 1.148 px/µm a floor on sigma hides the problem, which is why the two default arms differ so much.
-Relaxing only that gate to 0.60 on {a0['n']} held-out captures moved recall from {pc(a0['mean_recall'])} to {pc(a1['mean_recall'])} and precision from {pc(a0['mean_precision'])} to {pc(a1['mean_precision'])}. F1 stayed at {pc(a1['mean_f1'])}, so this fix needs ghost suppression alongside it.
-
-**The hardest capture is partly a Countess failure.** In the lowest-F1 image (56%), many "extra" hits sit on visible cells that Countess missed or merged into large outlines.
-
-**Viability is not measurable on these images.** They are grayscale, and dead calls require blue. CytoCount called {dead_det} cells dead; Countess called {dead_ref:,}. The app should show viability as unavailable for grayscale input, not 100%.
-
-**Speed.** Median {rt['median_ms']:.0f} ms per capture over {len(rt['rows'])} captures spanning the density range, up to {rt['max_ms'] / 1000:.1f} s at {rt['rows'][-1]['n_ref']:,} cells (default settings at 1.148 px/µm, single process, other jobs running, 1-minute load {rt['load_avg'][0]:.0f} on 12 cores).
-
-Lowest-F1 captures:
-
-{md_table(["Capture", "Countess", "CytoCount", "Precision", "Recall", "F1"], [[f"`{r['id'].split('/')[-1]}`", r['n_ref'], r['n_det'], pc(r['precision']), pc(r['recall']), pc(r['f1'])] for r in worst])}
-
-## Recommended changes
-
-Items 1–3 were tested together as the prototype above. Item 4 was tested only on its own, where F1 did not change. Items 5–7 were not tested. Until the code changes, use 1.148 px/µm with sensitivity 0.1 in the **Python engine only**. The web engine drops its smallest scale even at 1.148 px/µm (item 4), so this setting is not validated there.
-
-1. **Measure an outer radius, and keep it separate from the reported diameter.** After a live peak validates (`detector.py`, end of `_validate_candidate`; `validateCandidate` in `cv-core.js`), sample a 16-angle radial profile and take the angular median. Find the first dark-ring minimum, then the radius where it recovers to 25% of that depth. `_profile_job` in the benchmark script is a working version. Store this as a new `outer_radius_px`, for items 2 and 3 only. **Do not report it as the diameter:** it includes the halo and reads {clp['median_det_diameter_um']:.1f} µm where Countess reports {clp['median_ref_size_um_matched']:.1f}. For `diameter_um`, multiply the outer diameter by {clp['diameter_scale_factor_dev']:.3f}. That factor was fitted on dev dates and gave a median error of {clp['held_out_median_abs_diameter_error_pct_after_scaling']:.0f}% on held-out cells.
-2. **Gate on the outer radius.** Reject outer radii under about {P['r_min']:.0f} px at 1.148 px/µm ({2 * P['r_min'] / PX_PER_UM_OPTICAL:.0f} µm across, halo included). This gives most of the gain: on dev captures it moved F1 from {step[(0.0, 0.0)]:.3f} to {step[(0.0, 9.0)]:.3f} by itself. The threshold was tuned on these cultures (mainly HEK293T and N2a) and would reject small cells such as lymphocytes, so make it a per-cell-type setting.
-3. **Suppress ghosts by distance.** In `_nms_circles` (`detector.py:690`) and `nmsCircles` (`cv-core.js`), order by core brightness plus ring depth, then drop a weaker hit within {P['sep']} outer radii of a stronger one. Alone this reached {step[(P['sep'], 0.0)]:.3f}; on top of item 2 it adds little, so do it second.
-4. **Fix the size pre-gate.** Change `0.68` to `0.60` at `detector.py:241`, only together with items 1–2. In `cv-core.js` (`detectCells`), change `rEst < minR * 0.85` to `0.60`, also only with items 1–2: at 1.148 px/µm its smallest scale gives r = 1.20 px against a cut-off of 1.36, so that scale is always discarded. This is from reading the code; this benchmark did not run the web engine.
-5. **Add a Countess preset.** 1.148 px/µm, 0.1 mm depth, dilution 1, grid suppression and deskew off, `FREE_FOV`.
-6. **Return viability as unavailable** when the image has no colour.
-7. **Use a spatial index in NMS and in the live-circle check.** Both compare every pair in Python, the likely cause of the slowdown at high density [Inference: not profiled].
-
-## Data and method
-
-- {T['json_total']} captures found. {len(T['duplicates'])} were exact duplicates and {len(T['skipped'])} had only fluorescence results, leaving {m['n']}. No file was unreadable at run time.
-- An earlier scan the same day found only 6 of 123 images on disk, with the rest evicted to iCloud. Something outside this benchmark downloaded them in between. The script skips evicted files, so a later run may see fewer.
-- Two captures report Live and Dead instead of Brightfield; their sum was used. In four captures `GatedCount` includes cells marked invalid, and the reference follows `GatedCount`.
-- One pooled scale was used instead of one per capture, because `Size` rises with clumping and would build a density-dependent bias into the detector.
-- Tuning used {o['tuning']['n_dev']} dev captures under 1,500 cells. Default-setting results on all captures were seen before the split was used, but no parameter was chosen on held-out dates.
-- Engine source hash `{o['engine_sha256_12']}`. Per-capture results for every configuration are in [countess_comparison.json](countess_comparison.json).
+Earlier reports used `2 × mean radius / Size` = {sc['legacy_radius_over_size_px_per_um']:.3f} px/µm, refitted here on the {sc['legacy_fit_dev_captures']} dev captures only.
+It is **not the optical scale**. The Countess counting volume and field size both give {PX_PER_UM_OPTICAL} px/µm. In `FREE_FOV` mode the legacy scale
+multiplies cells/mL by {sc['engine_concentration_over_countess_volume'][LEGACY]:.2f}, against {sc['engine_concentration_over_countess_volume'][PRIMARY]:.2f} at the optical scale. Use it only to compare with older numbers.
 """
-    (OUT_DIR / "countess_benchmark_report.md").write_text(text)
+    text = f"""# CytoCount vs Countess 3 FL: agreement tables
+
+Generated by `countess_validation.py report`, engine `{o['engine_sha256_12']}`. Countess is a reference method, not ground truth: precision and recall measure agreement with it.
+
+## Held-out dates
+
+Nothing fitted or tuned in this run used these dates. They are not strictly unseen: before version 2.6, missed-cell attribution and a gate ablation
+ran on them and informed the engine's default gates, and default-setting results on all captures were seen before the split was used.
+New captures are needed for a clean test.
+
+{table("Configuration", [(label[n], v["held_out"]) for n, v in S.items()])}
+
+Paired F1 change in points (95% CI over dates): {"; ".join(f"{k} {100 * v[0]:+.1f} ({100 * v[1]:+.1f} to {100 * v[2]:+.1f})" for k, v in o["paired_f1_gain_held_out"].items())}.
+
+## All captures
+
+Includes the dev dates used for tuning, so tuned and prototype rows are optimistic here.
+
+{table("Configuration", [(label[n], v["all"]) for n, v in S.items()])}
+
+![Regression and Bland-Altman](countess_regression_bland_altman.png)
+
+## Bland-Altman assumption checks
+
+{md_table(["Configuration", "n", "Normality (Shapiro-Wilk)", "Constant spread (Breusch-Pagan)", "Proportional bias, pp per tenfold count (95% CI over dates)", "Empirical 2.5-97.5% limits"],
+          [diag_row(f"{label[n]}, {w.replace('_', '-')}", d) for n, v in o["bland_altman_diagnostics"].items() for w, d in v.items()])}
+
+A small p means the assumption fails; then rely on the empirical limits. Captures from one date are correlated, so the p-values are too small.
+{legacy_text}
+## Breakdown, primary configuration
+
+{table("Cell line", o["breakdown_primary"]["cell_line"].items())}
+
+{table("Density", o["breakdown_primary"]["density"].items())}
+
+{table("Experiment", o["breakdown_primary"]["experiment"].items())}
+
+## Design evidence, dev dates only
+
+Where {why['fn_total']:,} missed cells were lost, over {why['n_captures']} captures:
+
+{md_table(["Misses", "Stage"], [[n, f"`{k}`"] for k, n in why["why"][:8]])}
+
+{ablation}
+"""
+    (OUT_DIR / "countess_agreement_tables.md").write_text(text)
 
 
-def stage_report(caps: List[Dict], log: Dict, cache: Path) -> None:
-    OUT_DIR.mkdir(exist_ok=True)
-    A = arms(caps, cache)
+def stage_report(caps: List[Dict], log: Dict, cache: Path, legacy: bool = False) -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    A = arms(caps, cache, legacy)
     det = {n: detect(caps, kw, n, cache) for n, kw in A.items()}
     load = lambda n: json.loads(cache_path(cache, n).read_text())
     feats, proto, tuned = load("profiles"), load("prototype_params"), load("tuned_params")
-    det["prototype"] = {c["id"]: refine(det["optical_scale"][c["id"]], feats[c["id"]], **proto["best"]) for c in caps}
+    det["prototype"] = {c["id"]: refine(det[PRIMARY][c["id"]], feats[c["id"]], **proto["best"]) for c in caps}
     rows = {n: [score(c, d[c["id"]]) for c in caps] for n, d in det.items()}
     test = {n: [r for r in v if r["split"] == "test"] for n, v in rows.items()}
     S = {n: {"all": agreement(v), "held_out": agreement(test[n])} for n, v in rows.items()}
-    ci = {"all": cluster_ci(rows["as_specified"]), "held_out": {n: cluster_ci(test[n]) for n in rows}}
-    by = {k: breakdown(rows["as_specified"], k) for k in ("cell_line", "density", "experiment")}
+    diag = {n: {"all": ba_diagnostics(v), "held_out": ba_diagnostics(test[n])} for n, v in rows.items()}
+    ci = {"all": cluster_ci(rows[PRIMARY]), "held_out": {n: cluster_ci(test[n]) for n in rows}}
+    by = {k: breakdown(rows[PRIMARY], k) for k in ("cell_line", "density", "experiment")}
     by_proto = {k: breakdown(test["prototype"], k) for k in ("cell_line", "density")}
-    rt, why, abl = load("runtime"), load("attribution"), load("ablation")
+    rt, why, abl = load("runtime"), load("attribution_dev"), load("ablation_dev")
     ms = [r["ms"] for r in rt["rows"]]
     conc_ratio = {n: float(np.median([r["engine_conc_dil1"] / (r["n_det"] * 2615.8878) for r in rows[n] if r["n_det"]])) for n in A}
 
     figs = {n: OUT_DIR / f"countess_{n}.png" for n in ("regression_bland_altman", "visual_overlays", "disagreements_fp", "disagreements_fn")}
-    main_rows, m = rows["as_specified"], S["as_specified"]["all"]
-    fig_agreement(main_rows, m, ci["all"], figs["regression_bland_altman"])
-    panels = fig_overlays(caps, main_rows, det["as_specified"], figs["visual_overlays"])
+    main_rows = rows[PRIMARY]
+    fig_agreement(main_rows, S[PRIMARY]["all"], diag[PRIMARY]["all"], figs["regression_bland_altman"])
+    panels = fig_overlays(caps, main_rows, det[PRIMARY], figs["visual_overlays"])
     for k in ("fp", "fn"):
-        fig_sheet(caps, det["as_specified"], k, figs[f"disagreements_{k}"])
+        fig_sheet(dev_only(caps), det[PRIMARY], k,  # these sheets guide design, so no test dates
+                  figs[f"disagreements_{k}"])
 
     out = {
         "note": "Countess 3 FL is a reference method, not ground truth. Precision/recall mean agreement with Countess.",
-        "engine_sha256_12": engine_hash(), "arms": A, "scan": log,
-        "scale": {"radius_over_size_px_per_um": radius_scale(caps), "optical_px_per_um": PX_PER_UM_OPTICAL,
+        "engine_sha256_12": engine_hash(), "primary_arm": PRIMARY, "arms": A, "scan": log,
+        "scale": {"optical_px_per_um": PX_PER_UM_OPTICAL,
+                  **({"legacy_radius_over_size_px_per_um": radius_scale(caps), "legacy_fit_dev_captures": len(dev_only(caps)),
+                      "legacy_note": "not the optical scale; reported only for comparison with earlier runs"} if legacy else {}),
                   "counting_volume_ul": 1000 / 2615.8878, "fov_mm2": FOV_MM2,
                   "engine_concentration_over_countess_volume": conc_ratio},
         "density_cutoffs_cells_per_field": [LOW_MAX, HIGH_MIN],
-        "summary": S, "ci95_bootstrap_by_date": ci, "breakdown_as_specified": by, "breakdown_prototype_held_out": by_proto,
+        "summary": S, "bland_altman_diagnostics": diag, "ci95_bootstrap_by_date": ci, "breakdown_primary": by, "breakdown_prototype_held_out": by_proto,
         "paired_f1_gain_held_out": {f"{y} minus {x}": paired_f1_gain(test[x], test[y])
-                                    for x, y in (("as_specified", "tuned"), ("as_specified", "prototype"), ("tuned", "prototype"))},
+                                    for x, y in ((PRIMARY, "tuned"), (PRIMARY, "prototype"), ("tuned", "prototype"),
+                                                 *([(LEGACY, PRIMARY)] if legacy else []))},
         "cell_level": {n: cell_level(caps, det[n]) for n in det},
         "prototype_single_steps_dev": [g for g in proto["grid"] if g["params"]["core_min"] == 0 and
                                        (g["params"]["sep"] == 0 or g["params"]["r_min"] == 0)],
         "tuning": tuned, "prototype": {"best": proto["best"], "top5_dev": proto["grid"][:5]},
-        "fn_attribution": why, "size_gate_ablation_held_out": abl,
+        "fn_attribution_dev": why, "size_gate_ablation_dev": abl,
         "runtime": {"median_ms": float(np.median(ms)), "max_ms": max(ms), **rt}, "overlay_panels": panels,
         "samples": {n: v for n, v in rows.items()},
     }
     (OUT_DIR / "countess_comparison.json").write_text(json.dumps(rounded(out), indent=1))
-    write_markdown(out, main_rows)
+    write_markdown(out)
     for n, v in S.items():
         for w, a in v.items():
             print(n, w, {k: round(a[k], 3) for k in ("n", "pearson_r", "r2", "lin_ccc", "ba_bias_pct", "ba_loa_low_pct", "ba_loa_high_pct", "mape_pct",
@@ -1029,7 +1030,8 @@ def stage_report(caps: List[Dict], log: Dict, cache: Path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=["scan", "detect", "tune", "runtime", "attribute", "prototype", "ablate", "report"])
-    ap.add_argument("--arm", default="as_specified")
+    ap.add_argument("--arm", default=PRIMARY, choices=[PRIMARY, LEGACY, "tuned"], help="configuration for `detect`")
+    ap.add_argument("--legacy-scale", action="store_true", help="`report`: also score the older radius-derived scale")
     ap.add_argument("--part", help="k/n: run one slice of the tuning grid")
     ap.add_argument("--data", type=Path, default=DEFAULT_DATA)
     ap.add_argument("--cache", type=Path, default=Path(tempfile.gettempdir()) / "cytocount_countess_cache")
@@ -1040,12 +1042,14 @@ def main() -> None:
     if args.stage == "scan":
         for s in log["skipped"]:
             print("  skipped", s)
-        print("radius-based scale", round(radius_scale(caps), 4), "| density cut-offs", round(LOW_MAX), round(HIGH_MIN))
+        print("optical scale", PX_PER_UM_OPTICAL, "| legacy radius-based scale (dev dates)", round(radius_scale(caps), 4), "| density cut-offs", round(LOW_MAX), round(HIGH_MIN))
         for k in ("cell_line", "experiment", "density", "split", "ref_kind"):
             print(" ", k, dict(Counter(c[k] for c in caps)))
     elif args.stage == "detect":
-        s = agreement([score(c, d) for d_ in [detect(caps, arms(caps, args.cache)[args.arm], args.arm, args.cache)] for c in caps for d in [d_[c["id"]]]])
-        print(json.dumps({k: round(v, 3) for k, v in s.items()}))
+        dev = dev_only(caps)  # an interactive score invites iteration, so it never shows test dates
+        found = detect(dev, arms(caps, args.cache, args.arm == LEGACY)[args.arm], args.arm, args.cache)
+        s = agreement([score(c, found[c["id"]]) for c in dev])
+        print("dev dates only", json.dumps({k: round(v, 3) for k, v in s.items()}))
     elif args.stage == "tune":
         k, n = map(int, args.part.split("/")) if args.part else (0, 1)
         stage_tune(caps, args.cache, (k, n) if args.part else None)
@@ -1056,7 +1060,7 @@ def main() -> None:
     elif args.stage == "ablate":
         stage_ablate(caps, args.cache)
     elif args.stage == "report":
-        stage_report(caps, log, args.cache)
+        stage_report(caps, log, args.cache, args.legacy_scale)
     elif args.stage == "prototype":
         stage_prototype(caps, args.cache)
     print(f"[{time.time() - t0:.1f}s]")

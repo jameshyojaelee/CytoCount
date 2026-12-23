@@ -65,7 +65,7 @@ struct ReviewView: View {
                             Label("\(analysis.summary.includedDead)", systemImage: "circle.fill")
                                 .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                                 .foregroundColor(p.dead)
-                            Text(String(format: "%.1f%%", analysis.summary.viabilityPercent))
+                            Text(analysis.summary.viabilityAvailable ? String(format: "%.1f%%", analysis.summary.viabilityPercent) : "N/A")
                                 .font(.system(.subheadline, design: .monospaced).weight(.bold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
@@ -95,30 +95,27 @@ struct ReviewView: View {
                                 let scaleY = fit.height / max(image.size.height, 1)
 
                                 // Grid & Inclusion Boundary Overlay
-                                if showGrid && analysis.calibration.gridMode != .freeFOV {
-                                    let cal = analysis.calibration
-                                    let gx = fit.minX + cal.originX * scaleX
-                                    let gy = fit.minY + cal.originY * scaleY
-                                    let gw = cal.gridWidthPx * scaleX
-                                    let gh = cal.gridHeightPx * scaleY
+                                if showGrid {
+                                    let overlay = CountingOverlay(analysis: analysis)
+                                    let toView = CGAffineTransform(translationX: fit.minX, y: fit.minY).scaledBy(x: scaleX, y: scaleY)
+                                    func path(_ p: CGPath) -> Path { Path(p).applying(toView) }
+                                    let lw = 1.6 / zoomScale
 
-                                    // Top & Left = Solid Green (Included)
-                                    var incPath = Path()
-                                    incPath.move(to: CGPoint(x: gx, y: gy + gh))
-                                    incPath.addLine(to: CGPoint(x: gx, y: gy))
-                                    incPath.addLine(to: CGPoint(x: gx + gw, y: gy))
-                                    ctx.stroke(incPath, with: .color(p.live), lineWidth: 1.6 / zoomScale)
-
+                                    // The small-square lattice may start outside the photo.
+                                    var grid = ctx
+                                    grid.clip(to: Path(fit.insetBy(dx: -lw, dy: -lw)))
+                                    // Cut-off squares are dimmed; other uncounted squares get a thin outline.
+                                    grid.fill(path(overlay.clipped), with: .color(.black.opacity(0.45)))
+                                    grid.stroke(path(overlay.clipped), with: .color(.gray.opacity(0.6)), lineWidth: lw * 0.5)
+                                    grid.stroke(path(overlay.uncounted), with: .color(.gray.opacity(0.6)), lineWidth: lw * 0.5)
                                     // Bottom & Right = Dashed Rose (Excluded)
-                                    var excPath = Path()
-                                    excPath.move(to: CGPoint(x: gx + gw, y: gy))
-                                    excPath.addLine(to: CGPoint(x: gx + gw, y: gy + gh))
-                                    excPath.addLine(to: CGPoint(x: gx, y: gy + gh))
-                                    ctx.stroke(
-                                        excPath,
+                                    grid.stroke(
+                                        path(overlay.excluded),
                                         with: .color(p.dead),
-                                        style: StrokeStyle(lineWidth: 1.6 / zoomScale, dash: [6 / zoomScale, 4 / zoomScale])
+                                        style: StrokeStyle(lineWidth: lw, dash: [6 / zoomScale, 4 / zoomScale])
                                     )
+                                    // Top & Left = Solid Green (Included)
+                                    grid.stroke(path(overlay.included), with: .color(p.live), lineWidth: lw)
                                 }
 
                                 // Detections Overlay
@@ -177,11 +174,11 @@ struct ReviewView: View {
                                         lassoPoints.removeAll()
                                     } else if dist <= 8 {
                                         let localPt = unproject(val.location, containerSize: geo.size)
-                                        let imgPt = CGPoint(
-                                            x: (localPt.x - fit.minX) * (image.size.width / max(fit.width, 1)),
-                                            y: (localPt.y - fit.minY) * (image.size.height / max(fit.height, 1))
-                                        )
-                                        handleTap(at: imgPt, analysis: analysis)
+                                        // Taps on the black bars around the image are ignored.
+                                        if let imgPt = ImageBridge.imagePoint(fromView: localPt, fit: fit, imageSize: image.size) {
+                                            let pxPerPoint = image.size.width / max(fit.width, 1) / zoomScale
+                                            handleTap(at: imgPt, hitRadiusPx: Self.hitRadiusPoints * pxPerPoint, analysis: analysis)
+                                        }
                                     } else {
                                         lastPan = panOffset
                                     }
@@ -305,10 +302,13 @@ struct ReviewView: View {
         return CGPoint(x: x, y: y)
     }
 
-    private func handleTap(at imgPt: CGPoint, analysis: AnalysisResult) {
+    /// Half of the 44 pt minimum touch target.
+    private static let hitRadiusPoints: CGFloat = 22
+
+    private func handleTap(at imgPt: CGPoint, hitRadiusPx: CGFloat, analysis: AnalysisResult) {
         switch tool {
         case .toggle:
-            if let hit = nearestCell(to: imgPt, in: analysis.cells) {
+            if let hit = ImageBridge.nearestCell(to: imgPt, in: analysis.cells, minRadiusPx: hitRadiusPx) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 appState.toggleCell(hit.id)
             }
@@ -319,7 +319,7 @@ struct ReviewView: View {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             appState.addCell(at: imgPt, isLive: false)
         case .lasso:
-            if let hit = nearestCell(to: imgPt, in: analysis.cells) {
+            if let hit = ImageBridge.nearestCell(to: imgPt, in: analysis.cells, minRadiusPx: hitRadiusPx) {
                 appState.removeCells(ids: [hit.id])
             }
         }
@@ -340,19 +340,5 @@ struct ReviewView: View {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             appState.removeCells(ids: ids)
         }
-    }
-
-    private func nearestCell(to pt: CGPoint, in cells: [DetectedCell]) -> DetectedCell? {
-        var best: DetectedCell?
-        var bestD = Double.infinity
-        for c in cells {
-            let d = hypot(Double(pt.x) - c.x, Double(pt.y) - c.y)
-            let thresh = max(14.0, c.radiusPx * 1.45)
-            if d <= thresh && d < bestD {
-                bestD = d
-                best = c
-            }
-        }
-        return best
     }
 }

@@ -3,7 +3,7 @@ import Foundation
 import GRDB
 import UIKit
 
-public struct SampleRecord: Identifiable, Codable, FetchableRecord, PersistableRecord {
+public struct SampleRecord: Identifiable, Codable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "lab_sample"
 
     public var id: String
@@ -22,22 +22,106 @@ public struct SampleRecord: Identifiable, Codable, FetchableRecord, PersistableR
     public var meanPerSquare: Double
     public var poissonCVPercent: Double
     public var qcStatus: String
+    /// Relative to the notebook folder; records saved before 2.6 hold an absolute path. Use `thumbnailURL`.
     public var thumbnailPath: String?
+    /// Relative to the notebook folder; records saved before 2.6 hold an absolute path. Use `imageURL`.
     public var imagePath: String?
+
+    // Added in 2.6; nil in older records.
+    public var countedAreaMm2: Double?
+    public var isPartialGrid: Bool?
+    public var viabilityAvailable: Bool?
+    public var ci95Low: Double?
+    public var ci95High: Double?
+    public var cvPercent: Double?
+
+    public var thumbnailURL: URL? { NotebookFolders.standard.resolve(thumbnailPath) }
+    public var imageURL: URL? { NotebookFolders.standard.resolve(imagePath) }
+
+    /// "94.2%", or "N/A" when live and dead could not be told apart.
+    public var viabilityText: String {
+        viabilityAvailable == false ? "N/A" : String(format: "%.1f%%", viabilityPercent)
+    }
+}
+
+/// Where the notebook lives. The app container moves on every update, so only paths relative to these
+/// folders are stored and the folders are looked up again at each launch.
+public struct NotebookFolders: Sendable {
+    /// Documents/CytoCount: annotated images and thumbnails.
+    public let images: URL
+    /// Application Support/CytoCount: the database, and images saved before 2.6.
+    public let support: URL
+
+    public init(images: URL, support: URL) {
+        self.images = images
+        self.support = support
+    }
+
+    public static let standard = NotebookFolders(
+        images: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CytoCount", isDirectory: true),
+        support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CytoCount", isDirectory: true)
+    )
+
+    /// Finds an existing file for a stored path, including absolute paths into a container that has moved.
+    public func resolve(_ stored: String?) -> URL? {
+        guard let stored, !stored.isEmpty else { return nil }
+        var relative = stored
+        if stored.hasPrefix("/") {
+            if FileManager.default.fileExists(atPath: stored) { return URL(fileURLWithPath: stored) }
+            guard let marker = stored.range(of: "/CytoCount/", options: .backwards) else { return nil }
+            relative = String(stored[marker.upperBound...])
+        }
+        return [images, support]
+            .map { $0.appendingPathComponent(relative) }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// Folder of one sample, relative to `images` or `support`.
+    static func samplePath(id: String) -> String { "Samples/\(id)" }
+
+    /// Deletes the images of one sample from both locations.
+    func removeImages(sampleID: String) throws {
+        // An empty or odd id would point at the folder of all samples.
+        guard UUID(uuidString: sampleID) != nil else { return }
+        for root in [images, support] {
+            let folder = root.appendingPathComponent(Self.samplePath(id: sampleID), isDirectory: true)
+            if FileManager.default.fileExists(atPath: folder.path) {
+                try FileManager.default.removeItem(at: folder)
+            }
+        }
+    }
+}
+
+public enum StorageError: LocalizedError {
+    case imageEncodingFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .imageEncodingFailed: return "The annotated image could not be created."
+        }
+    }
 }
 
 public actor StorageService {
     public static let shared = StorageService()
 
+    private let folders: NotebookFolders
     private var dbQueue: DatabaseQueue?
 
-    public func setup() async throws {
-        guard dbQueue == nil else { return }
-        let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let dir = base.appendingPathComponent("CytoCount", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dbURL = dir.appendingPathComponent("notebook.sqlite")
-        let queue = try DatabaseQueue(path: dbURL.path)
+    public init(folders: NotebookFolders = .standard) {
+        self.folders = folders
+    }
+
+    public func setup() throws {
+        _ = try database()
+    }
+
+    private func database() throws -> DatabaseQueue {
+        if let dbQueue { return dbQueue }
+        try FileManager.default.createDirectory(at: folders.support, withIntermediateDirectories: true)
+        let queue = try DatabaseQueue(path: folders.support.appendingPathComponent("notebook.sqlite").path)
 
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v2_lab_sample") { db in
@@ -62,8 +146,19 @@ public actor StorageService {
                 t.column("imagePath", .text)
             }
         }
+        migrator.registerMigration("v3_count_details") { db in
+            try db.alter(table: "lab_sample") { t in
+                t.add(column: "countedAreaMm2", .double)
+                t.add(column: "isPartialGrid", .boolean)
+                t.add(column: "viabilityAvailable", .boolean)
+                t.add(column: "ci95Low", .double)
+                t.add(column: "ci95High", .double)
+                t.add(column: "cvPercent", .double)
+            }
+        }
         try migrator.migrate(queue)
         dbQueue = queue
+        return queue
     }
 
     public func save(
@@ -74,86 +169,89 @@ public actor StorageService {
         operatorName: String,
         notes: String
     ) async throws -> SampleRecord {
-        if dbQueue == nil { try await setup() }
-        guard let dbQueue else { throw NSError(domain: "Storage", code: -1) }
-
+        let queue = try database()
         let id = UUID().uuidString
-        let folder = try sampleFolder(id: id)
-        var thumbPath: String?
-        var imgPath: String?
-        if let image {
-            let annotated = ImageBridge.renderAnnotated(base: image, analysis: analysis)
-            if let data = annotated.jpegData(compressionQuality: 0.85) {
-                let u = folder.appendingPathComponent("annotated.jpg")
-                try? data.write(to: u)
-                imgPath = u.path
-            }
-            let thumb = ImageBridge.makeThumbnail(from: annotated, maxSide: 160)
-            if let data = thumb.jpegData(compressionQuality: 0.8) {
-                let u = folder.appendingPathComponent("thumb.jpg")
-                try? data.write(to: u)
-                thumbPath = u.path
-            }
+        do {
+            let paths = try image.map { try writeImages(of: $0, analysis: analysis, sampleID: id) }
+            let s = analysis.summary
+            let record = SampleRecord(
+                id: id,
+                createdAt: Date(),
+                name: name.isEmpty ? "Untitled Sample" : name,
+                project: project,
+                operatorName: operatorName,
+                notes: notes,
+                chamberType: s.chamberType.rawValue,
+                gridMode: s.gridMode.rawValue,
+                dilutionFactor: s.dilutionFactor,
+                liveCount: s.includedLive,
+                deadCount: s.includedDead,
+                viabilityPercent: s.viabilityPercent,
+                concentrationPerML: s.concentrationPerML,
+                meanPerSquare: s.meanPerLargeSquare,
+                poissonCVPercent: s.poissonCVPercent,
+                qcStatus: analysis.quality.status.rawValue,
+                thumbnailPath: paths?.thumbnail,
+                imagePath: paths?.annotated,
+                countedAreaMm2: s.countedAreaMm2,
+                isPartialGrid: s.isPartialGrid,
+                viabilityAvailable: s.viabilityAvailable,
+                ci95Low: s.concentrationCI95Low,
+                ci95High: s.concentrationCI95High,
+                cvPercent: s.poissonCVPercent
+            )
+            try await queue.write { db in try record.insert(db) }
+            return record
+        } catch {
+            // Do not leave images behind for a record that was never saved.
+            try? folders.removeImages(sampleID: id)
+            throw error
         }
-
-        let s = analysis.summary
-        let record = SampleRecord(
-            id: id,
-            createdAt: Date(),
-            name: name.isEmpty ? "Untitled Sample" : name,
-            project: project,
-            operatorName: operatorName,
-            notes: notes,
-            chamberType: s.chamberType.rawValue,
-            gridMode: s.gridMode.rawValue,
-            dilutionFactor: s.dilutionFactor,
-            liveCount: s.includedLive,
-            deadCount: s.includedDead,
-            viabilityPercent: s.viabilityPercent,
-            concentrationPerML: s.concentrationPerML,
-            meanPerSquare: s.meanPerLargeSquare,
-            poissonCVPercent: s.poissonCVPercent,
-            qcStatus: analysis.quality.status.rawValue,
-            thumbnailPath: thumbPath,
-            imagePath: imgPath
-        )
-
-        try await dbQueue.write { db in
-            try record.insert(db)
-        }
-        return record
     }
 
-    public func fetchAll(query: String = "") async throws -> [SampleRecord] {
-        if dbQueue == nil { try await setup() }
-        guard let dbQueue else { return [] }
-        return try await dbQueue.read { db in
-            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            if q.isEmpty {
-                return try SampleRecord.order(Column("createdAt").desc).limit(200).fetchAll(db)
-            } else {
+    /// Newest first. Pass `offset` to load further pages.
+    public func fetchAll(query: String = "", limit: Int = 100, offset: Int = 0) async throws -> [SampleRecord] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await database().read { db in
+            var request = SampleRecord.order(Column("createdAt").desc, Column("id"))
+            if !q.isEmpty {
                 let like = "%\(q)%"
-                return try SampleRecord
-                    .filter(sql: "name LIKE ? OR project LIKE ? OR operatorName LIKE ? OR notes LIKE ?", arguments: [like, like, like, like])
-                    .order(Column("createdAt").desc)
-                    .limit(200)
-                    .fetchAll(db)
+                request = request.filter(
+                    sql: "name LIKE ? OR project LIKE ? OR operatorName LIKE ? OR notes LIKE ?",
+                    arguments: [like, like, like, like]
+                )
             }
+            return try request.limit(limit, offset: offset).fetchAll(db)
         }
     }
 
+    /// Deletes the record and its images.
     public func delete(id: String) async throws {
-        if dbQueue == nil { try await setup() }
-        guard let dbQueue else { return }
-        _ = try await dbQueue.write { db in
+        _ = try await database().write { db in
             try SampleRecord.deleteOne(db, key: id)
         }
+        try folders.removeImages(sampleID: id)
     }
 
-    private func sampleFolder(id: String) throws -> URL {
-        let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let dir = base.appendingPathComponent("CytoCount/Samples/\(id)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+    /// Writes both images and returns their paths relative to `folders.images`.
+    private func writeImages(
+        of image: UIImage,
+        analysis: AnalysisResult,
+        sampleID: String
+    ) throws -> (annotated: String, thumbnail: String) {
+        let folder = NotebookFolders.samplePath(id: sampleID)
+        try FileManager.default.createDirectory(
+            at: folders.images.appendingPathComponent(folder, isDirectory: true), withIntermediateDirectories: true
+        )
+        let annotated = ImageBridge.renderAnnotated(base: image, analysis: analysis)
+        let thumbnail = ImageBridge.makeThumbnail(from: annotated, maxSide: 160)
+        guard let annotatedData = annotated.jpegData(compressionQuality: 0.85),
+              let thumbnailData = thumbnail.jpegData(compressionQuality: 0.8)
+        else { throw StorageError.imageEncodingFailed }
+
+        let paths = (annotated: "\(folder)/annotated.jpg", thumbnail: "\(folder)/thumb.jpg")
+        try annotatedData.write(to: folders.images.appendingPathComponent(paths.annotated), options: .atomic)
+        try thumbnailData.write(to: folders.images.appendingPathComponent(paths.thumbnail), options: .atomic)
+        return paths
     }
 }

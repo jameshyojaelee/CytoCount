@@ -3,17 +3,20 @@ import UIKit
 
 public enum PDFReportExporter {
     /// Generates a clean, watermark-free laboratory PDF report in the temporary directory.
+    /// Slow for full-resolution photos; call it off the main thread.
+    ///
+    /// - Parameter warnings: Warnings to print; nil prints the count warnings of `analysis`.
     public static func export(
         analysis: AnalysisResult,
         image: UIImage?,
+        warnings: [String]? = nil,
         sampleName: String,
         project: String = "",
         operatorName: String = "",
         notes: String = ""
     ) throws -> URL {
         let pageRect = CGRect(x: 0, y: 0, width: 612, height: 792)
-        let safeName = sampleName.replacingOccurrences(of: " ", with: "_")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(safeName)_report.pdf")
+        let url = ExportFiles.temporaryURL(sampleName: sampleName, suffix: "_report.pdf")
         let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
 
         let s = analysis.summary
@@ -39,9 +42,9 @@ public enum PDFReportExporter {
                 .foregroundColor: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 1),
             ]
 
-            "CytoCount — \(sampleName)".draw(at: CGPoint(x: 40, y: 36), withAttributes: titleAttrs)
+            "CytoCount: \(sampleName)".draw(at: CGPoint(x: 40, y: 36), withAttributes: titleAttrs)
             let iso = ISO8601DateFormatter().string(from: Date())
-            "Timestamp: \(iso)  •  Project: \(project.isEmpty ? "—" : project)  •  Operator: \(operatorName.isEmpty ? "—" : operatorName)  •  QC: \(q.status.rawValue.uppercased())"
+            "Timestamp: \(iso)  •  Project: \(project.isEmpty ? "n/a" : project)  •  Operator: \(operatorName.isEmpty ? "n/a" : operatorName)  •  QC: \(q.status.rawValue.uppercased())"
                 .draw(in: CGRect(x: 40, y: 64, width: 532, height: 28), withAttributes: subAttrs)
 
             // Metric strip
@@ -49,8 +52,10 @@ public enum PDFReportExporter {
             let cardW: CGFloat = 128
             let metrics: [(String, String)] = [
                 ("CONCENTRATION", "\(ScientificFormatter.concentration(s.concentrationPerML)) /mL"),
-                ("VIABILITY", String(format: "%.1f%%", s.viabilityPercent)),
-                ("LIVE / DEAD", "\(s.includedLive) / \(s.includedDead)"),
+                ("VIABILITY", analysis.viabilityText),
+                s.viabilityAvailable
+                    ? ("LIVE / DEAD", "\(s.includedLive) / \(s.includedDead)")
+                    : ("CELLS COUNTED", "\(s.includedTotal)"),
                 ("POISSON CV", String(format: "±%.1f%%", s.poissonCVPercent)),
             ]
             for (i, item) in metrics.enumerated() {
@@ -63,20 +68,47 @@ public enum PDFReportExporter {
                 item.1.draw(in: CGRect(x: r.minX + 8, y: r.minY + 26, width: r.width - 14, height: 22), withAttributes: monoBold)
             }
 
-            var curY: CGFloat = 168
+            var curY: CGFloat = 162
+            let footer = "Research use only. Not validated as a medical diagnostic device."
+            func drawFooter() { footer.draw(at: CGPoint(x: 40, y: 748), withAttributes: subAttrs) }
+
+            /// Draws wrapped text at `curY`, on a new page when it would run into the footer.
+            func drawBlock(_ text: String, _ attributes: [NSAttributedString.Key: Any], keepWithNext: CGFloat = 0) {
+                let height = ceil(text.boundingRect(
+                    with: CGSize(width: 532, height: CGFloat.greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin], attributes: attributes, context: nil
+                ).height)
+                if curY + height + keepWithNext > 736, curY > 40 {
+                    drawFooter()
+                    ctx.beginPage()
+                    curY = 40
+                }
+                text.draw(
+                    with: CGRect(x: 40, y: curY, width: 532, height: height),
+                    options: [.usesLineFragmentOrigin], attributes: attributes, context: nil
+                )
+                curY += height + 4
+            }
+
             let ciText = String(
-                format: "95%% Poisson CI: [%@ – %@] cells/mL  •  Chamber: %@  •  Dilution: %.1f×  •  Scale: %.4f px/µm",
+                format: "95%% Poisson CI: [%@ to %@] cells/mL  •  Chamber: %@  •  Depth used: %.3g mm  •  Dilution: %.1f×  •  Counted area: %.3f mm²  •  Scale: %.4f px/µm (%@)",
                 ScientificFormatter.concentration(s.concentrationCI95Low),
                 ScientificFormatter.concentration(s.concentrationCI95High),
                 s.chamberType.displayName,
+                analysis.params.effectiveDepthMm,
                 s.dilutionFactor,
-                cal.pxPerMicron
+                s.countedAreaMm2,
+                cal.pxPerMicron,
+                analysis.scaleSourceText
             )
-            ciText.draw(in: CGRect(x: 40, y: curY, width: 532, height: 32), withAttributes: subAttrs)
-            curY += 38
+            drawBlock(ciText, subAttrs)
+            curY += 6
 
             if let image {
-                "Annotated Micrograph (Emerald = Live, Rose = Dead)".draw(at: CGPoint(x: 40, y: curY), withAttributes: headerAttrs)
+                (s.viabilityAvailable
+                    ? "Annotated Micrograph (Emerald = Live, Rose = Dead)"
+                    : "Annotated Micrograph (live/dead not available)")
+                    .draw(at: CGPoint(x: 40, y: curY), withAttributes: headerAttrs)
                 curY += 20
                 let annotated = ImageBridge.renderAnnotated(base: image, analysis: analysis)
                 let fit = ImageBridge.aspectFitRect(imageSize: annotated.size, in: CGRect(x: 0, y: 0, width: 532, height: 340).size)
@@ -84,19 +116,23 @@ public enum PDFReportExporter {
                 curY += 352
             }
 
-            "Quality Control & Methodology".draw(at: CGPoint(x: 40, y: curY), withAttributes: headerAttrs)
-            curY += 18
-            let methodText = String(
-                format: "Focus Sharpness: %.1f  •  Glare: %.2f%%  •  Uniformity: %.0f%%\nFormula: Mean cells per 1×1 mm square × chamber factor × dilution. Top & left borders included; bottom & right excluded.\n%@",
+            drawBlock("Quality Control & Methodology", headerAttrs, keepWithNext: 40)
+            drawBlock(String(
+                format: "QC status: %@  •  Focus Sharpness: %.1f  •  Glare: %.2f%%  •  Uniformity: %.0f%%",
+                q.status.rawValue.uppercased(),
                 q.focusScore,
                 q.glareRatio * 100.0,
-                q.illuminationUniformity * 100.0,
-                notes.isEmpty ? "" : "Notes: \(notes)"
-            )
-            methodText.draw(in: CGRect(x: 40, y: curY, width: 532, height: 100), withAttributes: subAttrs)
+                q.illuminationUniformity * 100.0
+            ), subAttrs)
+            drawBlock(analysis.formulaText, subAttrs)
 
-            "Research use only. Not validated as a medical diagnostic device."
-                .draw(at: CGPoint(x: 40, y: 748), withAttributes: subAttrs)
+            let warnings = warnings ?? s.warnings
+            if !warnings.isEmpty {
+                drawBlock("Warnings", headerAttrs, keepWithNext: 16)
+                for warning in warnings { drawBlock("•  \(warning)", subAttrs) }
+            }
+            if !notes.isEmpty { drawBlock("Notes: \(notes)", subAttrs) }
+            drawFooter()
         }
         return url
     }

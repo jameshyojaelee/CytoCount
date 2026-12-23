@@ -1,8 +1,10 @@
 {
   "name": "CytoCount",
   "short_name": "CytoCount",
-  "description": "Offline hemocytometer cell counter and Trypan Blue viability analyzer.",
+  "description": "Offline hemocytometer cell counter for Trypan Blue viability and fluorescence.",
+  "lang": "en",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#1c1c1e",
   "theme_color": "#1c1c1e",

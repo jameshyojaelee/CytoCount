@@ -2,6 +2,7 @@
  * CytoCount Bench Assist
  * - Glove-friendly spoken audio readout for hands-free TC hood operation
  * - One-tap microscope color profile calibrator (warm halogen vs. cool LED Trypan Blue)
+ * - Cell-constellation fingerprints that recognize the same square photographed twice
  *
  * Pure ES module, zero external dependencies, offline-first.
  */
@@ -226,6 +227,7 @@ export function createSpeechAnnouncer(options = {}) {
   };
 
   let lastSpoken = "";
+  let unlocked = false;
 
   function stop() {
     const synth = getSynth();
@@ -263,7 +265,37 @@ export function createSpeechAnnouncer(options = {}) {
     }
   }
 
+  /**
+   * iOS WebKit mutes speech until one utterance is spoken inside a user gesture, so call this directly
+   * from a tap handler, with no await before it. Says "Voice on", or a silent "." with { silent: true };
+   * the text is never empty because WebKit ignores empty utterances. Works while disabled, and does
+   * nothing once unlocked.
+   */
+  function unlock({ silent = false } = {}) {
+    if (unlocked) return true;
+    const synth = getSynth();
+    if (!synth || typeof synth.speak !== "function") return false;
+    try {
+      const text = silent ? "." : "Voice on";
+      const UtteranceCtor = getUtteranceCtor();
+      const utterance = typeof UtteranceCtor === "function" ? new UtteranceCtor(text) : { text };
+      utterance.rate = silent ? 2 : rate;
+      utterance.pitch = pitch;
+      utterance.volume = silent ? 0 : volume * 0.5;
+      utterance.lang = lang;
+      synth.speak(utterance);
+      unlocked = true;
+    } catch {
+      // Stay locked so that the next tap tries again.
+    }
+    return unlocked;
+  }
+
   return {
+    get unlocked() {
+      return unlocked;
+    },
+    unlock,
     get enabled() {
       return enabled;
     },
@@ -488,9 +520,107 @@ function isSameCell(a, b) {
   return false;
 }
 
+// cv-core.js divides each channel by the local background and converts 0.80 times that to LAB, so
+// calibrated thresholds only mean something in that space.
+const FLAT_LAB_SCALE = 0.8;
+const NO_BLUE_CELL = "Tap a blue-stained dead cell (no blue cell found at tap).";
+const TOO_PALE = "This cell is too pale to calibrate from. Tap a darker blue dead cell.";
+const DARK_CONTRAST = -0.04; // same darkness test as cv-core.js
+const MIN_DEAD_TO_LIVE = 1.5; // b* units
+const LAB_B_LIMITS = [-11.0, -2.5];
+const BLUE_EXCESS_LIMITS = [0.015, 0.12];
+const DEFAULT_LAB_B = -4.5; // cv-core.js default threshold
+
+/** Inverse of rgbToLabSample for LAB values inside the sRGB gamut. Returns [r, g, b] in 0..1. */
+function labToRgb(l, a, b) {
+  const fy = (l + 16) / 116;
+  const finv = (t) => (t ** 3 > 0.008856 ? t ** 3 : (116 * t - 16) / 903.3);
+  const x = finv(fy + a / 500) * 0.95047;
+  const y = finv(fy);
+  const z = finv(fy - b / 200) * 1.08883;
+  const gamma = (v) => clamp(v > 0.0031308 ? 1.055 * Math.pow(v, 1 / 2.4) - 0.055 : 12.92 * v, 0, 1);
+  return [
+    gamma(3.2404542 * x - 1.5371385 * y - 0.4985314 * z),
+    gamma(-0.969266 * x + 1.8760108 * y + 0.041556 * z),
+    gamma(0.0556434 * x - 0.2040259 * y + 1.0572252 * z),
+  ];
+}
+
+function flatRgbFeatures([r, g, b]) {
+  const [labL, labA, labB] = rgbToLabSample(...[r, g, b].map((v) => clamp(v * FLAT_LAB_SCALE, 0, 1)));
+  return { lab_l: labL, lab_a: labA, lab_b: labB, blue_excess: b - r };
+}
+
+/** Core color of a spot relative to the glass around it, as cv-core.js sees it after flat-fielding. */
+function sampleFlatCellCore(rgba, width, height, cell) {
+  const cx = Number(cell.x);
+  const cy = Number(cell.y);
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+  const radius = Number(cell.radius_px) > 0 ? Number(cell.radius_px) : 6;
+  const coreR = Math.max(1.5, radius * 0.55);
+  const ringIn = Math.max(coreR + 2, radius * 1.6);
+  const ringOut = Math.max(ringIn + 3, radius * 2.8);
+
+  const core = [0, 0, 0];
+  let coreCount = 0;
+  const ring = [[], [], []];
+  for (let y = Math.max(0, Math.floor(cy - ringOut)); y <= Math.min(height - 1, Math.ceil(cy + ringOut)); y++) {
+    for (let x = Math.max(0, Math.floor(cx - ringOut)); x <= Math.min(width - 1, Math.ceil(cx + ringOut)); x++) {
+      const d = Math.hypot(x - cx, y - cy);
+      const p = (y * width + x) * 4;
+      if (d <= coreR) {
+        coreCount++;
+        for (let c = 0; c < 3; c++) core[c] += rgba[p + c];
+      } else if (d >= ringIn && d <= ringOut) {
+        for (let c = 0; c < 3; c++) ring[c].push(rgba[p + c]);
+      }
+    }
+  }
+  if (!coreCount || ring[0].length < 8) return null;
+  const flat = core.map((sum, c) => sum / coreCount / Math.max(medianNumber(ring[c]), 12));
+  const luma = 0.2126 * flat[0] + 0.7152 * flat[1] + 0.0722 * flat[2];
+  return { ...flatRgbFeatures(flat), contrast: luma - 1 };
+}
+
+const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
+
+/**
+ * Color features of a cell in the space cv-core.js compares its thresholds in. Uses, in order, the
+ * cell's `flatRGB` (background = 1), the `lab_b` that cv-core.js measured, and the image pixels.
+ * `contrast` is null when neither the cell nor the image tells how dark the core is.
+ */
+function calibrationFeatures(cell, image) {
+  const sampled = image ? sampleFlatCellCore(image.rgba, image.width, image.height, cell) : null;
+  const contrast = isNumber(cell.core_contrast) && !cell.is_manual
+    ? cell.core_contrast
+    : sampled ? sampled.contrast : null;
+
+  const flat = cell.flatRGB;
+  if (flat && flat.length >= 3 && isNumber(flat[0]) && isNumber(flat[1]) && isNumber(flat[2])) {
+    return { ...flatRgbFeatures(flat), contrast };
+  }
+  // Cells added by hand carry placeholder colors.
+  if (isNumber(cell.lab_b) && !cell.is_manual) {
+    let blueExcess = -cell.lab_b * 0.01;
+    if (isNumber(cell.blue_excess)) {
+      blueExcess = cell.blue_excess;
+    } else if (isNumber(cell.lab_l) && isNumber(cell.lab_a)) {
+      const [r, , b] = labToRgb(cell.lab_l, cell.lab_a, cell.lab_b);
+      blueExcess = (b - r) / FLAT_LAB_SCALE;
+    }
+    return { lab_b: cell.lab_b, blue_excess: blueExcess, contrast };
+  }
+  return sampled;
+}
+
 /**
  * Calibrate a reusable microscope Trypan Blue color profile from one user tap
  * on a known dead (Trypan Blue stained) cell.
+ *
+ * Returns `{ valid: true, ...profile }`, or `{ valid: false, warning }` when the tapped spot is not a
+ * usable blue-stained cell. The tapped cell may be one that cv-core.js called live, because fixing that
+ * is what calibration is for. `flatRGB` (or `tappedCell.flatRGB`) optionally gives the tapped core color
+ * relative to the background; see calibrationFeatures for the other color sources.
  */
 export function calibrateMicroscopeProfile({
   name,
@@ -498,6 +628,7 @@ export function calibrateMicroscopeProfile({
   width,
   height,
   tappedCell,
+  flatRGB,
   cells = [],
 } = {}) {
   if (!tappedCell || typeof tappedCell !== "object") {
@@ -505,6 +636,7 @@ export function calibrateMicroscopeProfile({
   }
 
   const hasImage = Boolean(rgba && width > 0 && height > 0 && rgba.length >= width * height * 4);
+  const image = hasImage ? { rgba, width, height } : null;
   const illuminant = hasImage
     ? estimateBackgroundIlluminant(rgba, width, height)
     : {
@@ -515,84 +647,63 @@ export function calibrateMicroscopeProfile({
         sampleCount: 0,
       };
 
-  const sampledDead = hasImage
-    ? sampleWhiteBalancedCellCore(rgba, width, height, tappedCell, illuminant.wbGains)
-    : null;
-
-  const deadLabB = sampledDead
-    ? sampledDead.lab_b
-    : Number.isFinite(Number(tappedCell.lab_b))
-      ? Number(tappedCell.lab_b)
-      : -8.0;
-
-  const deadBlueExcess = sampledDead
-    ? sampledDead.blue_excess
-    : Number.isFinite(Number(tappedCell.blue_excess))
-      ? Number(tappedCell.blue_excess)
-      : Math.max(0.02, -deadLabB * 0.012);
-
-  // Sample other detected cells to locate the unstained/live median after white balance.
-  const otherSamples = [];
-  for (const cell of cells || []) {
-    if (!cell || isSameCell(cell, tappedCell)) continue;
-    const sampled = hasImage
-      ? sampleWhiteBalancedCellCore(rgba, width, height, cell, illuminant.wbGains)
-      : null;
-    if (sampled) {
-      otherSamples.push(sampled);
-    } else if (Number.isFinite(Number(cell.lab_b))) {
-      otherSamples.push({
-        lab_b: Number(cell.lab_b),
-        blue_excess: Number.isFinite(Number(cell.blue_excess))
-          ? Number(cell.blue_excess)
-          : Math.max(-0.05, -Number(cell.lab_b) * 0.012),
-      });
-    }
+  const dead = calibrationFeatures(flatRGB ? { ...tappedCell, flatRGB } : tappedCell, image);
+  const isDark = (f) => f.contrast === null || f.contrast < DARK_CONTRAST;
+  if (!dead || !isDark(dead) || dead.lab_b >= -2.0 || dead.blue_excess <= 0.015) {
+    return { valid: false, warning: NO_BLUE_CELL };
   }
 
-  let liveLabB = 0.0;
-  let liveBlueExcess = 0.0;
+  const others = (cells || [])
+    .filter((cell) => cell && !isSameCell(cell, tappedCell))
+    .map((cell) => calibrationFeatures(cell, image))
+    .filter(Boolean);
 
-  if (otherSamples.length > 0) {
-    // Anchor the live cluster near the upper (least-blue) 85th percentile so even
-    // low-viability slides exclude other Trypan Blue dead cells cleanly.
-    const sortedB = otherSamples.map((s) => s.lab_b).sort((a, b) => a - b);
-    const upperRef = percentileSorted(sortedB, 85);
-    const minSeparation = Math.max(1.2, Math.abs(upperRef - deadLabB) * 0.45);
-    const blueCut = deadLabB + minSeparation;
-
-    const liveCandidates = otherSamples.filter(
-      (s) => s.lab_b > blueCut && s.lab_b > deadLabB + 1.0
-    );
-
-    if (liveCandidates.length > 0) {
-      liveLabB = medianNumber(liveCandidates.map((s) => s.lab_b));
-      liveBlueExcess = medianNumber(liveCandidates.map((s) => s.blue_excess));
-    } else {
-      // Fallback: if all other cells look unstained relative to a very weak tap, keep those warmer than deadLabB.
-      const warmer = otherSamples.filter((s) => s.lab_b > deadLabB);
-      if (warmer.length > 0) {
-        liveLabB = medianNumber(warmer.map((s) => s.lab_b));
-        liveBlueExcess = medianNumber(warmer.map((s) => s.blue_excess));
-      }
+  // Anchor the live cluster near the upper (least-blue) 85th percentile so even
+  // low-viability slides exclude other Trypan Blue dead cells cleanly.
+  let live = { lab_b: 0, blue_excess: 0 };
+  if (others.length > 0) {
+    const upperRef = percentileSorted(others.map((s) => s.lab_b).sort((a, b) => a - b), 85);
+    const cut = dead.lab_b + Math.max(1.2, Math.abs(upperRef - dead.lab_b) * 0.45);
+    // A bright core is a live cell even when the whole field has a blue haze.
+    const liveCells = others.filter((s) => s.lab_b > cut || (s.contrast !== null && s.contrast > 0));
+    // With nothing but dead cells around, unstained cells are assumed to look like the glass.
+    if (liveCells.length > 0) {
+      live = {
+        lab_b: medianNumber(liveCells.map((s) => s.lab_b)),
+        blue_excess: medianNumber(liveCells.map((s) => s.blue_excess)),
+      };
     }
   }
+  if (live.lab_b - dead.lab_b < MIN_DEAD_TO_LIVE) return { valid: false, warning: NO_BLUE_CELL };
 
-  // Place calibrated thresholds ~45% of the way from the tapped dead cell toward the live median.
-  const rawLabThresh = deadLabB + 0.45 * (liveLabB - deadLabB);
-  const blueLabBThreshold = roundTo(clamp(rawLabThresh, -18.0, -1.0), 2);
+  // 45% of the way from the tapped cell to the live median, but not so strict that paler dead cells on
+  // the same slide are lost. Those never pull the threshold past the cv-core.js default.
+  let labB = dead.lab_b + 0.45 * (live.lab_b - dead.lab_b);
+  const paleDead = others.filter((s) => isDark(s) && s.blue_excess > 0.015 && s.lab_b < live.lab_b - 3);
+  if (paleDead.length > 0) {
+    const palest = Math.max(...paleDead.map((s) => s.lab_b));
+    labB = Math.max(labB, Math.min(DEFAULT_LAB_B, palest + 0.3 * (live.lab_b - palest)));
+  }
+  const blueLabBThreshold = roundTo(clamp(labB, ...LAB_B_LIMITS), 2);
+  // The same relative position on the blue-excess axis, so both tests draw the line at the same cell.
+  const position = clamp((blueLabBThreshold - dead.lab_b) / (live.lab_b - dead.lab_b), 0, 1);
+  const excess = dead.blue_excess + position * (live.blue_excess - dead.blue_excess);
+  const blueExcessThreshold = roundTo(clamp(excess, ...BLUE_EXCESS_LIMITS), 4);
 
-  const rawExcessThresh = deadBlueExcess + 0.45 * (liveBlueExcess - deadBlueExcess);
-  const blueExcessThreshold = roundTo(clamp(rawExcessThresh, 0.01, 0.25), 4);
+  // A profile must call its own dead cell dead and the typical live cell live.
+  if (dead.lab_b > blueLabBThreshold || dead.blue_excess < blueExcessThreshold || live.lab_b <= blueLabBThreshold) {
+    return { valid: false, warning: TOO_PALE };
+  }
 
   const cleanName = sanitizeSpokenText(name) || `${illuminant.lampType} profile`;
-  const deadLabBRounded = roundTo(deadLabB, 2);
-  const liveLabBRounded = roundTo(liveLabB, 2);
+  const deadLabBRounded = roundTo(dead.lab_b, 2);
+  const liveLabBRounded = roundTo(live.lab_b, 2);
   const summaryText =
     `${illuminant.lampType} calibrated. Dead b* ${deadLabBRounded}, live b* ${liveLabBRounded}, ` +
     `threshold ${blueLabBThreshold}.`;
 
   return {
+    valid: true,
     id: makeProfileId(),
     name: cleanName,
     created_at: new Date().toISOString(),
@@ -649,6 +760,10 @@ export function saveMicroscopeProfile(profile, storage) {
   if (!profile || typeof profile !== "object") {
     throw new Error("Cannot save an invalid microscope profile.");
   }
+  // A rejected calibration tap has no thresholds; storing it would break every later count.
+  if (profile.valid === false) {
+    throw new Error(profile.warning || "Cannot save an invalid microscope profile.");
+  }
   const normalized = {
     ...profile,
     id: typeof profile.id === "string" && profile.id.trim() ? profile.id.trim() : makeProfileId(),
@@ -685,4 +800,160 @@ export function deleteMicroscopeProfile(id, storage) {
     }
   }
   return updated;
+}
+
+// ---------- 4. Duplicate Square Detector (Cell Constellations) ----------
+
+const CONSTELLATION_MIN_CELLS = 5;
+const CONSTELLATION_MAX_CELLS = 400;
+const VOTE_SEEDS = 40;
+const VOTE_BIN_UM = 8;
+const VOTE_ANGLES_DEG = [0, -1.3, 1.3, -2.6, 2.6, -3.9, 3.9];
+const MATCH_RADIUS_UM = 8;
+const MAX_TILT_DEG = 6;
+const MAX_SCALE_ERROR = 0.04;
+const MIN_MATCHED = 4;
+const MIN_MATCHED_FRACTION = 0.5;
+
+/**
+ * Fingerprint of a photo for compareConstellations: the detected cell centers in um, highest contrast
+ * first. It depends only on where the cells are relative to each other, not on light, vignette, or the
+ * detected grid origin (which can jump by a whole sub-square). Plain JSON, so it can be stored.
+ */
+export function computeConstellationFingerprint(cells, calibration) {
+  const pxPerUm = Number(calibration?.px_per_micron) > 0 ? Number(calibration.px_per_micron) : 1;
+  const strength = (c) => Math.abs(Number(c.core_contrast) || 0);
+  const points = (cells || [])
+    .filter((c) => c && Number.isFinite(c.x) && Number.isFinite(c.y))
+    .sort((a, b) => strength(b) - strength(a))
+    .slice(0, CONSTELLATION_MAX_CELLS)
+    .map((c) => [roundTo(c.x / pxPerUm, 1), roundTo(c.y / pxPerUm, 1)]);
+  return { version: 1, count: points.length, points };
+}
+
+/** Offsets (b - a) that many point pairs share, best first, for a set of small rotations. */
+function voteForOffsets(a, b) {
+  const votes = new Map();
+  const candidates = [];
+  const key = (ix, iy) => (ix + 4096) * 8192 + iy + 4096;
+  // With enough seeds, a real match always has a bin with several votes, so single votes are skipped.
+  const minCenter = a.length >= 20 ? 2 : 1;
+  for (const deg of VOTE_ANGLES_DEG) {
+    const cos = Math.cos((deg * Math.PI) / 180);
+    const sin = Math.sin((deg * Math.PI) / 180);
+    votes.clear();
+    for (const [ax, ay] of a.slice(0, VOTE_SEEDS)) {
+      const rx = cos * ax - sin * ay;
+      const ry = sin * ax + cos * ay;
+      for (const [bx, by] of b) {
+        const k = key(Math.round((bx - rx) / VOTE_BIN_UM), Math.round((by - ry) / VOTE_BIN_UM));
+        votes.set(k, (votes.get(k) || 0) + 1);
+      }
+    }
+    let best = { score: 0 };
+    for (const [k, center] of votes) {
+      if (center < minCenter) continue;
+      let score = 0;
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) score += votes.get(k + dx * 8192 + dy) || 0;
+      }
+      // The center bin breaks ties between neighboring windows that hold the same votes.
+      score += center * 0.01;
+      if (score > best.score) best = { score, k };
+    }
+    if (!best.score) continue;
+    const ix = Math.floor(best.k / 8192) - 4096;
+    const iy = (best.k % 8192) - 4096;
+    candidates.push({ score: best.score, m: [cos, sin, ix * VOTE_BIN_UM, iy * VOTE_BIN_UM] });
+  }
+  return candidates.sort((p, q) => q.score - p.score);
+}
+
+/** One-to-one pairs of a (moved by m) and b that lie within `radius`, closest first. */
+function matchPoints(a, b, [c, s, tx, ty], radius) {
+  const pairs = [];
+  for (let i = 0; i < a.length; i++) {
+    const x = c * a[i][0] - s * a[i][1] + tx;
+    const y = s * a[i][0] + c * a[i][1] + ty;
+    for (let j = 0; j < b.length; j++) {
+      const d = (b[j][0] - x) ** 2 + (b[j][1] - y) ** 2;
+      if (d <= radius * radius) pairs.push([d, i, j]);
+    }
+  }
+  pairs.sort((p, q) => p[0] - q[0]);
+  const usedA = new Set();
+  const usedB = new Set();
+  const matched = [];
+  for (const [, i, j] of pairs) {
+    if (usedA.has(i) || usedB.has(j)) continue;
+    usedA.add(i);
+    usedB.add(j);
+    matched.push([a[i], b[j]]);
+  }
+  return matched;
+}
+
+/** Least-squares rotation, scale, and shift that carries the first point of each pair to the second. */
+function fitSimilarity(pairs) {
+  const mean = (k, axis) => pairs.reduce((sum, p) => sum + p[k][axis], 0) / pairs.length;
+  const [ax, ay, bx, by] = [mean(0, 0), mean(0, 1), mean(1, 0), mean(1, 1)];
+  let dot = 0;
+  let cross = 0;
+  let norm = 0;
+  for (const [p, q] of pairs) {
+    const [ux, uy, vx, vy] = [p[0] - ax, p[1] - ay, q[0] - bx, q[1] - by];
+    dot += ux * vx + uy * vy;
+    cross += ux * vy - uy * vx;
+    norm += ux * ux + uy * uy;
+  }
+  const c = norm > 0 ? dot / norm : 1;
+  const s = norm > 0 ? cross / norm : 0;
+  return [c, s, bx - c * ax + s * ay, by - s * ax - c * ay];
+}
+
+/**
+ * Decide whether two fingerprints show the same square. Looks for one small rotation and shift that
+ * puts at least half of the cells of the sparser photo onto cells of the other one. Distance histograms
+ * are not used: random squares of the same density have nearly identical ones.
+ *
+ * Fewer than 5 cells in either photo is too little evidence and never counts as a duplicate.
+ */
+export function compareConstellations(fpA, fpB) {
+  const a = fpA?.points || [];
+  const b = fpB?.points || [];
+  const result = { isDuplicate: false, score: 0, matched: 0, shift_um: null, rotation_deg: null };
+  const smaller = Math.min(a.length, b.length);
+  if (smaller < CONSTELLATION_MIN_CELLS) return result;
+
+  // Rotate about the middle of photo A, so that a small angle error only moves cells a little.
+  const cx = medianNumber(a.map((p) => p[0]));
+  const cy = medianNumber(a.map((p) => p[1]));
+  const centered = (pts) => pts.map(([x, y]) => [x - cx, y - cy]);
+  const pa = centered(a);
+  const pb = centered(b);
+
+  for (const { m: start } of voteForOffsets(pa, pb).slice(0, 3)) {
+    let m = start;
+    let pairs = matchPoints(pa, pb, m, MATCH_RADIUS_UM * 2);
+    for (const radius of [MATCH_RADIUS_UM * 1.5, MATCH_RADIUS_UM, MATCH_RADIUS_UM]) {
+      if (pairs.length < 3) break;
+      m = fitSimilarity(pairs);
+      pairs = matchPoints(pa, pb, m, radius);
+    }
+    const tilt = (Math.atan2(m[1], m[0]) * 180) / Math.PI;
+    if (Math.abs(Math.hypot(m[0], m[1]) - 1) > MAX_SCALE_ERROR || Math.abs(tilt) > MAX_TILT_DEG) continue;
+    if (pairs.length > result.matched) {
+      result.matched = pairs.length;
+      result.score = roundTo(pairs.length / smaller, 3);
+      result.shift_um = [roundTo(m[2], 1), roundTo(m[3], 1)];
+      result.rotation_deg = roundTo(tilt, 2);
+    }
+  }
+
+  // In very dense photos some cells land on each other by chance alone, so ask for more agreement.
+  const spread = (axis) => Math.max(...b.map((p) => p[axis])) - Math.min(...b.map((p) => p[axis]));
+  const chance = (b.length * Math.PI * MATCH_RADIUS_UM ** 2) / Math.max(1, spread(0) * spread(1));
+  const minFraction = clamp(2 * chance, MIN_MATCHED_FRACTION, 0.75);
+  result.isDuplicate = result.matched >= MIN_MATCHED && result.score >= minFraction;
+  return result;
 }

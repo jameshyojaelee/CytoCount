@@ -4,6 +4,7 @@ public enum CountingEngine {
     /// Map a cell centroid to its counting square index with top/left inclusion and bottom/right exclusion.
     public static func mapToSquare(xPx: Double, yPx: Double, calibration: GridCalibration) -> Int? {
         if calibration.gridMode == .freeFOV { return 0 }
+        let (xPx, yPx) = calibration.gridPoint(imageX: xPx, y: yPx)
 
         if calibration.isPartialGrid {
             guard calibration.subSquareStepX > 0, calibration.subSquareStepY > 0 else { return nil }
@@ -33,14 +34,22 @@ public enum CountingEngine {
         return row * nSquares + col
     }
 
-    public static func robustInliers(_ values: [Double], threshold: Double = 2.8) -> [Bool] {
+    /// 95% upper limit for the true number of cells when none was counted (exact two-sided Poisson).
+    static let zeroCountUpperLimit = 3.688879454
+
+    /// False for values far from the median, compared with the median absolute deviation. Needs four values.
+    ///
+    /// `noiseFloor` is the spread expected from counting alone. It keeps close values from being flagged when the
+    /// others happen to agree, and finds an outlier even when all others are equal.
+    public static func robustInliers(_ values: [Double], threshold: Double = 2.8, noiseFloor: Double = 0) -> [Bool] {
         let n = values.count
         guard n > 0 else { return [] }
         guard n >= 4 else { return Array(repeating: true, count: n) }
         let med = median(values)
         let mad = median(values.map { abs($0 - med) })
-        guard mad > 1e-9 else { return Array(repeating: true, count: n) }
-        return values.map { abs(0.6745 * ($0 - med) / mad) <= threshold }
+        let spread = max(mad / 0.6745, noiseFloor)
+        guard spread > 1e-9 else { return Array(repeating: true, count: n) }
+        return values.map { abs($0 - med) <= threshold * spread }
     }
 
     /// Squares that will be counted for a requested selection.
@@ -74,13 +83,23 @@ public enum CountingEngine {
         return corners.count >= 2 ? selected.intersection(intact) : intact
     }
 
+    /// True if every detected cell was measured and none has any color.
+    static func areColorless(_ cells: [DetectedCell]) -> Bool {
+        let measured = cells.filter { !$0.isManual }
+        return !measured.isEmpty && measured.allSatisfy { $0.value > 0 && $0.saturation < 0.005 }
+    }
+
+    /// Counts cells per square and derives concentration, viability and 95% interval, all from the same squares.
+    ///
+    /// Leave `viabilityAvailable` nil to infer it from the color of the cells, for a recount without the photo.
     public static func summarize(
         cells: inout [DetectedCell],
         calibration: GridCalibration,
         params: DetectionParams,
         imageSize: (width: Int, height: Int),
-        viabilityAvailable: Bool = true
+        viabilityAvailable: Bool? = nil
     ) -> CountSummary {
+        let viabilityAvailable = viabilityAvailable ?? !areColorless(cells)
         let isPartial = calibration.isPartialGrid
         let nCols = isPartial ? calibration.subGridCols : calibration.gridMode.squaresPerSide
         let nRows = isPartial ? calibration.subGridRows : calibration.gridMode.squaresPerSide
@@ -90,8 +109,8 @@ public enum CountingEngine {
             calibration.squareCoverages.indices.contains(idx) ? calibration.squareCoverages[idx] : 1.0
         }
         func isClipped(_ idx: Int) -> Bool { coverage(idx) < GridCalibration.minCompleteCoverage }
-        /// Whole squares of visible area: a clipped square that has to be counted adds only what is visible.
-        func weight(_ idx: Int) -> Double { isClipped(idx) ? max(coverage(idx), 0.05) : 1.0 }
+        /// Visible part of a square. The floor keeps a sliver from blowing up the concentration.
+        func weight(_ idx: Int) -> Double { min(1.0, max(coverage(idx), 0.05)) }
         let intact = Set((0 ..< totalSquares).filter { !isClipped($0) })
 
         let requestedSet = resolveSelection(params.selectedSquares, gridMode: calibration.gridMode)
@@ -118,9 +137,10 @@ public enum CountingEngine {
         let selectedIndices = selectedSet.sorted()
         let selectedTotals = selectedIndices.map { Double(liveBySq[$0] + deadBySq[$0]) / weight($0) }
         // Partial-grid squares hold too few cells for the outlier test, which would often fire by chance.
+        // Outliers are flagged for the user but stay in every number below.
         let inlierMask = isPartial
             ? Array(repeating: true, count: selectedTotals.count)
-            : robustInliers(selectedTotals, threshold: 2.8)
+            : robustInliers(selectedTotals, noiseFloor: median(selectedTotals).squareRoot())
         var outlierSet = Set<Int>()
         for (idx, ok) in zip(selectedIndices, inlierMask) where !ok {
             outlierSet.insert(idx)
@@ -151,44 +171,28 @@ public enum CountingEngine {
         let includedDead = selectedIndices.reduce(0) { $0 + deadBySq[$1] }
         let includedTotal = includedLive + includedDead
 
-        let meanPerSq: Double
+        let isPerMm2 = isPartial || calibration.gridMode == .freeFOV
+        let squareArea = isPerMm2 ? 1.0 : calibration.gridMode.squareAreaMm2
         let squaresCounted: Int
         let countedAreaMm2: Double
-        if isPartial {
-            // Normalized to 1 mm², so the density range and depth factor below apply unchanged.
-            squaresCounted = selectedIndices.count
-            countedAreaMm2 = Double(squaresCounted) * calibration.subSquareAreaMm2
-            meanPerSq = countedAreaMm2 > 0 ? Double(includedTotal) / countedAreaMm2 : 0
-        } else if calibration.gridMode == .freeFOV {
+        if calibration.gridMode == .freeFOV {
             let ppm = max(calibration.pxPerMicron, 1e-6)
             let frameMM2 = (Double(imageSize.width) / (ppm * 1000.0)) * (Double(imageSize.height) / (ppm * 1000.0))
             // Dark eyepiece corners hold no visible cells, so they must not add to the area.
             countedAreaMm2 = max(frameMM2 * max(calibration.fovAreaFraction, 0.1), 1e-4)
-            meanPerSq = Double(includedTotal) / countedAreaMm2
             squaresCounted = 1
-        } else if calibration.gridMode == .center5x5Subsquares {
-            // Flag outliers for user warning, but keep all selected 0.2 mm squares in the mean
-            // (matches Python and Web engines so sum * 5e4 * dilution stays exact without Poisson bias).
-            let visibleSquares = selectedIndices.reduce(0) { $0 + weight($1) }
-            meanPerSq = Double(includedTotal) / visibleSquares
-            squaresCounted = selectedIndices.count
-            countedAreaMm2 = visibleSquares * calibration.gridMode.squareAreaMm2
         } else {
-            let inliers = selectedIndices.filter { !outlierSet.contains($0) }
-            let used = inliers.count >= 2 ? inliers : selectedIndices
-            let visibleSquares = used.reduce(0) { $0 + weight($1) }
-            meanPerSq = Double(used.reduce(0) { $0 + liveBySq[$1] + deadBySq[$1] }) / visibleSquares
-            squaresCounted = used.count
-            countedAreaMm2 = visibleSquares * calibration.gridMode.squareAreaMm2
+            let visibleSquares = selectedIndices.reduce(0) { $0 + weight($1) }
+            countedAreaMm2 = visibleSquares * (isPartial ? calibration.subSquareAreaMm2 : squareArea)
+            squaresCounted = selectedIndices.count
         }
+        // Per counting square, or per mm² for partial grids and free FOV.
+        let meanPerSq = countedAreaMm2 > 0 ? Double(includedTotal) / (countedAreaMm2 / squareArea) : 0
 
-        let squareArea = calibration.gridMode.squareAreaMm2 // 1 for partial grids and free FOV
         let depthFactor = ChamberType.volumeFactorPerML(depthMm: params.effectiveDepthMm)
-        let conc = meanPerSq / squareArea * depthFactor * params.dilutionFactor
-        let vLive = includedTotal > 0 ? includedLive : totalLive
-        let vDead = includedTotal > 0 ? includedDead : totalDead
-        let vTot = vLive + vDead
-        let viability = vTot > 0 ? (100.0 * Double(vLive) / Double(vTot)) : 0.0
+        let concPerCell = countedAreaMm2 > 0 ? depthFactor * params.dilutionFactor / countedAreaMm2 : 0
+        let conc = Double(includedTotal) * concPerCell
+        let viability = includedTotal > 0 ? 100.0 * Double(includedLive) / Double(includedTotal) : 0.0
 
         let cvPct: Double
         let ciLow: Double
@@ -200,15 +204,22 @@ public enum CountingEngine {
             ciLow = max(0.0, conc - 1.96 * se)
             ciHigh = conc + 1.96 * se
         } else {
-            cvPct = 0; ciLow = 0; ciHigh = 0
+            cvPct = 0
+            ciLow = 0
+            ciHigh = zeroCountUpperLimit * concPerCell
         }
 
         // 5×5 mode is for small, dense cells, so its working range is set per 0.2 mm square.
-        let (low, high, ideal) = calibration.gridMode == .center5x5Subsquares
-            ? (5.0, 100.0, "10–80")
+        let (low, high, ideal) = calibration.gridMode == .center5x5Subsquares && !isPartial
+            ? (5.0, 150.0, "10–120")
             : (20.0, 200.0, "25–150")
-        let unit = isPartial ? "mm²" : "sq"
+        let unit = isPerMm2 ? "mm²" : "sq"
         var warnings: [String] = []
+        if calibration.scaleEstimated {
+            warnings.append(calibration.gridMode == .freeFOV
+                ? "No scale was entered and no grid was found, so the concentration is only a guess. Enter the scale."
+                : "Grid lines not detected; the scale is estimated. Confirm the scale or switch to Calibrated FOV.")
+        }
         let clippedCounted = selectedIndices.filter(isClipped).count
         if isPartial {
             warnings.append(String(
@@ -240,6 +251,9 @@ public enum CountingEngine {
         }
         if !outlierSet.isEmpty {
             warnings.append("Uneven square distribution detected; gently resuspend before loading.")
+        }
+        if !viabilityAvailable {
+            warnings.append("Viability unavailable: the photo has no color, so Trypan Blue staining cannot be seen.")
         }
 
         return CountSummary(
@@ -279,28 +293,44 @@ public enum CountingEngine {
             : nil
         let cv = sd.flatMap { mean > 0 ? 100.0 * $0 / mean : nil }
 
-        // Var(cᵢ) = cᵢ²/Nᵢ for a Poisson count Nᵢ, so photos may differ in dilution, depth or area.
+        // Var(cᵢ) = cᵢ²/Nᵢ for a Poisson count Nᵢ, so photos may differ in dilution, depth or area. A photo without
+        // cells counts as one cell here; its concentration per cell follows from its upper limit.
+        let pooledCount = replicates.reduce(0) { $0 + $1.includedTotal }
         let variance = replicates.reduce(0.0) { acc, r in
-            r.includedTotal > 0 ? acc + r.concentrationPerML * r.concentrationPerML / Double(r.includedTotal) : acc
+            if r.includedTotal > 0 { return acc + r.concentrationPerML * r.concentrationPerML / Double(r.includedTotal) }
+            return acc + pow(r.concentrationCI95High / zeroCountUpperLimit, 2)
         }
-        let halfWidth = n > 0 ? 1.96 * sqrt(variance) / Double(n) : 0
+        let ciLow: Double
+        let ciHigh: Double
+        if n > 0, pooledCount == 0 {
+            ciLow = 0
+            // No cells in n equal volumes: the limit for one photo, over n times the volume.
+            ciHigh = replicates.reduce(0) { $0 + $1.concentrationCI95High } / Double(n * n)
+        } else {
+            let counting = n > 0 ? 1.96 * sqrt(variance) / Double(n) : 0
+            let betweenPhotos = sd.map { studentT95(degreesOfFreedom: n - 1) * $0 / Double(n).squareRoot() } ?? 0
+            let halfWidth = max(counting, betweenPhotos)
+            ciLow = max(0, mean - halfWidth)
+            ciHigh = mean + halfWidth
+        }
 
         let scored = replicates.filter(\.viabilityAvailable)
         let scoredLive = scored.reduce(0) { $0 + $1.includedLive }
         let scoredTotal = scored.reduce(0) { $0 + $1.includedTotal }
         let viability: Double? = scoredTotal > 0 ? 100.0 * Double(scoredLive) / Double(scoredTotal) : nil
-        let inliers = robustInliers(concs)
+        let typicalCount = max(1, median(replicates.map { Double($0.includedTotal) }))
+        let inliers = robustInliers(concs, noiseFloor: median(concs) / typicalCount.squareRoot())
 
         return PooledReplicateSummary(
             replicateCount: n,
             meanConcentrationPerML: (mean * 10).rounded() / 10,
             sdConcentrationPerML: sd.map { ($0 * 10).rounded() / 10 },
             cvPercent: cv.map { ($0 * 100).rounded() / 100 },
-            concentrationCI95Low: (max(0, mean - halfWidth) * 10).rounded() / 10,
-            concentrationCI95High: ((mean + halfWidth) * 10).rounded() / 10,
+            concentrationCI95Low: (ciLow * 10).rounded() / 10,
+            concentrationCI95High: (ciHigh * 10).rounded() / 10,
             pooledLive: replicates.reduce(0) { $0 + $1.includedLive },
             pooledDead: replicates.reduce(0) { $0 + $1.includedDead },
-            pooledTotal: replicates.reduce(0) { $0 + $1.includedTotal },
+            pooledTotal: pooledCount,
             viabilityPercent: viability.map { ($0 * 100).rounded() / 100 },
             viabilityAvailable: !scored.isEmpty,
             outlierIndices: inliers.indices.filter { !inliers[$0] }
@@ -360,6 +390,16 @@ public enum CountingEngine {
             feasible: feasible,
             guidance: guidance
         )
+    }
+
+    /// Two-sided 95% Student t.
+    private static func studentT95(degreesOfFreedom df: Int) -> Double {
+        let table = [
+            12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+            2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+            2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+        ]
+        return df <= table.count ? table[max(df, 1) - 1] : 1.96 + 2.4 / Double(df)
     }
 
     private static func median(_ xs: [Double]) -> Double {

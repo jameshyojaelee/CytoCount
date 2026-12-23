@@ -14,6 +14,7 @@ struct CaptureView: View {
     @State private var showReticle = true
     @State private var focusPoint: CGPoint?
     @State private var goToCalibrate = false
+    @State private var showCameraNotReady = false
 
     var body: some View {
         let p = theme.palette
@@ -105,7 +106,7 @@ struct CaptureView: View {
                                     HUDChip(
                                         icon: "camera.metering.center.weighted",
                                         text: String(format: "Sharp %.0f", camera.focusScore),
-                                        tint: camera.focusScore >= 12 ? p.live : p.warn
+                                        tint: camera.focusScore >= CameraController.sharpFocusScore ? p.live : p.warn
                                     )
                                 }
                                 Spacer()
@@ -161,13 +162,16 @@ struct CaptureView: View {
                         .onChange(of: photoItem) { newItem in
                             guard let newItem else { return }
                             Task {
-                                if let data = try? await newItem.loadTransferable(type: Data.self),
-                                   let img = UIImage(data: data) {
-                                    await MainActor.run {
-                                        appState.setCapturedImage(img, name: "Imported-\(Int(Date().timeIntervalSince1970 % 10000))")
-                                        goToCalibrate = true
-                                    }
+                                let data = try? await newItem.loadTransferable(type: Data.self)
+                                // Ignore a slow download that finishes after another photo was picked.
+                                guard photoItem == newItem else { return }
+                                photoItem = nil // so the same photo can be picked again
+                                guard let img = data.flatMap({ UIImage(data: $0) }) else {
+                                    appState.errorMessage = "This photo could not be loaded. Check your connection if it is stored in iCloud."
+                                    return
                                 }
+                                appState.setCapturedImage(img, name: "Imported-\(Self.timeSuffix())")
+                                goToCalibrate = true
                             }
                         }
 
@@ -176,12 +180,15 @@ struct CaptureView: View {
                             if camera.isReady {
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 camera.captureStill { img in
-                                    guard let img else { return }
-                                    appState.setCapturedImage(img, name: "Capture-\(Int(Date().timeIntervalSince1970 % 10000))")
+                                    guard let img else {
+                                        appState.errorMessage = "The camera did not return a photo. Try again."
+                                        return
+                                    }
+                                    appState.setCapturedImage(img, name: "Capture-\(Self.timeSuffix())")
                                     goToCalibrate = true
                                 }
                             } else {
-                                appState.loadDemoSlide()
+                                showCameraNotReady = true
                             }
                         } label: {
                             ZStack {
@@ -189,16 +196,16 @@ struct CaptureView: View {
                                     .stroke(p.accent, lineWidth: 3)
                                     .frame(width: 76, height: 76)
                                 Circle()
-                                    .fill(camera.isReady ? p.textPrimary : p.accent)
+                                    .fill(camera.isReady ? p.textPrimary : p.textSecondary.opacity(0.4))
                                     .frame(width: 62, height: 62)
                                 if !camera.isReady {
-                                    Image(systemName: "sparkles")
+                                    Image(systemName: "camera.fill")
                                         .font(.title2.weight(.semibold))
-                                        .foregroundColor(p.accentContrast)
+                                        .foregroundColor(p.textPrimary)
                                 }
                             }
                         }
-                        .accessibilityLabel(camera.isReady ? "Capture Micrograph" : "Load Demo Micrograph")
+                        .accessibilityLabel(camera.isReady ? "Capture Micrograph" : "Camera Not Ready")
 
                         // Appearance Toggle Button
                         Button {
@@ -227,8 +234,18 @@ struct CaptureView: View {
         .navigationDestination(isPresented: $goToCalibrate) {
             CalibrateView()
         }
+        .alert("Camera Not Ready", isPresented: $showCameraNotReady) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("\(camera.statusText)\n\nNo photo was taken. You can import a photo or load a demo slide instead.")
+        }
         .onAppear { camera.start() }
         .onDisappear { camera.stop() }
+    }
+
+    /// Last four digits of the current time in seconds, to tell sample names apart.
+    private static func timeSuffix() -> Int {
+        Int(Date().timeIntervalSince1970) % 10000
     }
 }
 

@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark" data-mode="brightfield">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="CytoCount" />
@@ -30,11 +30,11 @@
           <button class="seg-btn active" data-mode-set="brightfield" role="radio" aria-checked="true">Brightfield</button>
           <button class="seg-btn" data-mode-set="fluorescence" role="radio" aria-checked="false">Fluorescence</button>
         </div>
-        <label class="btn btn-primary" for="fileInput">
+        <label class="btn btn-primary" for="fileInput" tabindex="0" role="button" data-open-files>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span>Open</span>
         </label>
-        <input id="fileInput" type="file" accept="image/*,.tif,.tiff" multiple hidden />
+        <input id="fileInput" class="sr-only" type="file" accept="image/*,.tif,.tiff" multiple aria-label="Open images" />
         <input id="channelFileInput" type="file" accept="image/*,.tif,.tiff" hidden />
         <input id="nativeCameraInput" type="file" accept="image/*" capture="environment" hidden />
 
@@ -44,7 +44,7 @@
         </button>
 
         <div class="dropdown" id="demoDropdown">
-          <button id="demoMenuBtn" class="btn btn-secondary">
+          <button id="demoMenuBtn" class="btn btn-secondary" aria-haspopup="menu" aria-expanded="false">
             <span>Samples</span>
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
@@ -54,8 +54,8 @@
 
       <div class="topbar-right">
         <div class="segmented" role="radiogroup" aria-label="Appearance">
-          <button class="seg-btn" data-theme-set="light">Light</button>
-          <button class="seg-btn active" data-theme-set="dark">Dark</button>
+          <button class="seg-btn" data-theme-set="light" role="radio" aria-checked="false">Light</button>
+          <button class="seg-btn active" data-theme-set="dark" role="radio" aria-checked="true">Dark</button>
         </div>
 
         <button id="historyBtn" class="btn btn-secondary">
@@ -64,7 +64,7 @@
         </button>
 
         <div class="dropdown" id="exportDropdown">
-          <button id="exportMenuBtn" class="btn btn-secondary" disabled>
+          <button id="exportMenuBtn" class="btn btn-secondary" aria-haspopup="menu" aria-expanded="false" disabled>
             <span>Export</span>
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
@@ -94,7 +94,7 @@
             <h1>Open a fluorescence set</h1>
             <p>Drop brightfield and GFP, RFP or CFP images together.</p>
             <div class="empty-actions">
-              <label class="btn btn-primary btn-lg" for="fileInput">Open images</label>
+              <label class="btn btn-primary btn-lg" for="fileInput" tabindex="0" role="button" data-open-files>Open images</label>
               <button class="btn btn-secondary btn-lg" id="loadFluorDemoBtn">Try GFP + RFP</button>
             </div>
           </div>
@@ -106,7 +106,7 @@
             <h1>Open a slide photo</h1>
             <p>Drop an image here or use your camera.</p>
             <div class="empty-actions">
-              <label class="btn btn-primary btn-lg" for="fileInput">Open image</label>
+              <label class="btn btn-primary btn-lg" for="fileInput" tabindex="0" role="button" data-open-files>Open image</label>
               <button class="btn btn-secondary btn-lg" id="loadDefaultDemoBtn">Try 10×</button>
               <button class="btn btn-ghost btn-lg" id="loadClumpDemoBtn">Try clumps</button>
             </div>
@@ -125,14 +125,14 @@
 
           <div class="stage-hud-tr">
             <div class="zoom-group">
-              <button class="icon-btn" id="zoomOutBtn" title="Zoom out">−</button>
+              <button class="icon-btn" id="zoomOutBtn" title="Zoom out" aria-label="Zoom out">−</button>
               <span class="zoom-label mono" id="zoomLabel">100%</span>
-              <button class="icon-btn" id="zoomInBtn" title="Zoom in">+</button>
-              <button class="icon-btn fit-btn" id="zoomFitBtn" title="Fit">Fit</button>
+              <button class="icon-btn" id="zoomInBtn" title="Zoom in" aria-label="Zoom in">+</button>
+              <button class="icon-btn fit-btn" id="zoomFitBtn" title="Fit" aria-label="Fit image to view">Fit</button>
             </div>
 
             <div class="dropdown" id="layerDropdown">
-              <button class="btn btn-floating" id="layerMenuBtn">
+              <button class="btn btn-floating" id="layerMenuBtn" aria-haspopup="menu" aria-expanded="false">
                 <span>View</span>
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
               </button>
@@ -161,7 +161,7 @@
           <div class="cursor-pill mono" id="cursorPill">0, 0 px</div>
 
           <div class="tool-dock" role="toolbar" aria-label="Tools">
-            <button class="tool-btn active" data-tool="toggle" title="Click cell to switch live/dead (1)"><span class="bf-only">Toggle</span><span class="fl-only">Select</span></button>
+            <button class="tool-btn active" data-tool="toggle" title="Click cell to switch live/dead (1)"><span class="bf-only">Toggle</span><span class="fl-only">Pan</span></button>
             <button class="tool-btn" data-tool="add_live" title="Add live cell (2)">
               <span class="tool-dot live bf-only"></span><span class="bf-only">Add Live</span><span class="fl-only">Add</span>
             </button>
@@ -171,10 +171,10 @@
             <button class="tool-btn" data-tool="lasso" title="Click or draw loop to remove (4)">Erase</button>
             <button class="tool-btn bf-only" data-tool="calibrate" title="Adjust counting box (5)">Grid</button>
             <div class="dock-sep"></div>
-            <button class="tool-btn icon-only" id="undoBtn" disabled title="Undo (Cmd+Z)">
+            <button class="tool-btn icon-only" id="undoBtn" disabled title="Undo (Cmd+Z)" aria-label="Undo">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
             </button>
-            <button class="tool-btn icon-only" id="redoBtn" disabled title="Redo (Cmd+Shift+Z)">
+            <button class="tool-btn icon-only" id="redoBtn" disabled title="Redo (Cmd+Shift+Z)" aria-label="Redo">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>
             </button>
           </div>
@@ -188,17 +188,17 @@
       </section>
 
       <aside class="inspector-pane">
-        <div class="inspector-tabs" role="tablist">
-          <button class="tab-btn active" data-tab="results">Count</button>
-          <button class="tab-btn" data-tab="params">Settings</button>
-          <button class="tab-btn" data-tab="seeding">Seeding</button>
+        <div class="inspector-tabs" role="tablist" aria-label="Inspector">
+          <button class="tab-btn active" data-tab="results" role="tab" aria-selected="true" aria-controls="tab-results">Count</button>
+          <button class="tab-btn" data-tab="params" role="tab" aria-selected="false" aria-controls="tab-params">Settings</button>
+          <button class="tab-btn" data-tab="seeding" role="tab" aria-selected="false" aria-controls="tab-seeding">Seeding</button>
         </div>
 
-        <div class="tab-panel active" id="tab-results">
+        <div class="tab-panel active" id="tab-results" role="tabpanel" aria-label="Count">
           <div class="summary-block">
             <div class="summary-top">
               <div>
-                <div class="field-caption">Concentration <span class="conc-unit">· cells/mL</span></div>
+                <div class="field-caption">Concentration <span class="conc-unit">· cells/mL</span> <span id="dilutionHeroBadge" class="metric-pill" title="Active dilution factor">2×</span></div>
                 <div class="conc-line">
                   <span class="conc-value mono" id="concValue">--</span>
                 </div>
@@ -318,7 +318,7 @@
             <summary>
               <span>Auto-save</span>
               <span class="fold-meta" id="nextName"></span>
-              <input id="autoSaveToggle" class="switch" type="checkbox" role="switch" aria-label="Auto-save" />
+              <label class="switch-label"><input id="autoSaveToggle" class="switch" type="checkbox" role="switch" aria-label="Auto-save" /></label>
             </summary>
             <div class="batch-row">
               <input id="prefixInput" class="text-input" type="text" placeholder="Prefix" aria-label="Name prefix" autocomplete="off" autocapitalize="off" spellcheck="false" />
@@ -376,10 +376,17 @@
               <span class="fold-meta">Added</span>
             </summary>
             <div class="form-grid-2">
+              <label class="field-label sr-only" for="projectInput">Project</label>
               <input id="projectInput" class="text-input" type="text" placeholder="Project" />
+              <label class="field-label sr-only" for="operatorInput">Operator initials</label>
               <input id="operatorInput" class="text-input" type="text" placeholder="Initials" />
             </div>
+            <label class="field-label sr-only" for="notesInput">Notes</label>
             <textarea id="notesInput" class="text-input" rows="2" placeholder="Notes"></textarea>
+            <div class="inline-field">
+              <label class="field-label" for="splitRatioInput">Split ratio (1:N)</label>
+              <input id="splitRatioInput" class="text-input mono" type="number" inputmode="decimal" min="1" step="any" placeholder="e.g. 4" />
+            </div>
           </details>
         </div>
         <div class="save-bar">
@@ -387,7 +394,7 @@
           <button id="saveSampleBtn" class="btn btn-primary" disabled>Save</button>
         </div>
 
-        <div class="tab-panel" id="tab-params">
+        <div class="tab-panel" id="tab-params" role="tabpanel" aria-label="Settings">
           <div class="section-block bf-only">
             <div class="section-title">Presets</div>
             <div class="preset-grid">
@@ -420,7 +427,7 @@
 
           <div class="section-block">
             <div class="section-title">Chamber</div>
-            <label class="field-label">Type</label>
+            <label class="field-label" for="chamberSelect">Type</label>
             <select id="chamberSelect" class="select-input">
               <option value="neubauer_improved">Neubauer Improved (0.1 mm)</option>
               <option value="burker">Bürker (0.1 mm)</option>
@@ -435,36 +442,38 @@
             <label class="field-label" for="depthInput">Depth override (mm)</label>
             <input id="depthInput" class="text-input mono" type="number" min="0.001" max="5" step="any" placeholder="Default" />
 
-            <label class="field-label">Field of view</label>
-            <select id="gridModeSelect" class="select-input">
-              <option value="single_square_1mm">Single 1×1 mm square</option>
-              <option value="full_grid_3mm">Full 3×3 mm grid</option>
-              <option value="center_5x5_1mm">Center 5×5 (0.2 mm squares)</option>
-              <option value="free_fov">Free FOV</option>
-            </select>
+            <div class="bf-only">
+              <label class="field-label" for="gridModeSelect">Field of view</label>
+              <select id="gridModeSelect" class="select-input">
+                <option value="single_square_1mm">Single 1×1 mm square</option>
+                <option value="full_grid_3mm">Full 3×3 mm grid</option>
+                <option value="center_5x5_1mm">Center 5×5 (0.2 mm squares)</option>
+                <option value="free_fov">Free FOV</option>
+              </select>
+            </div>
           </div>
 
           <div class="section-block">
             <div class="section-title">Detection</div>
 
             <div class="slider-field">
-              <div class="slider-head"><span>Sensitivity</span><span class="mono" id="sensVal">0.55</span></div>
+              <div class="slider-head"><label class="field-label" for="sensSlider">Sensitivity</label><span class="mono" id="sensVal">0.55</span></div>
               <input id="sensSlider" type="range" min="0.15" max="0.90" step="0.05" value="0.55" />
             </div>
 
             <div class="form-grid-2">
               <div>
-                <label class="field-label">Min Ø (µm)</label>
+                <label class="field-label" for="minDiamInput">Min Ø (µm)</label>
                 <input id="minDiamInput" class="text-input mono" type="number" min="2" max="50" step="1" value="6" />
               </div>
               <div>
-                <label class="field-label">Max Ø (µm)</label>
+                <label class="field-label" for="maxDiamInput">Max Ø (µm)</label>
                 <input id="maxDiamInput" class="text-input mono" type="number" min="8" max="120" step="1" value="34" />
               </div>
             </div>
 
             <div class="slider-field bf-only">
-              <div class="slider-head"><span>Trypan blue cutoff (b*)</span><span class="mono" id="blueLabVal">-4.5</span></div>
+              <div class="slider-head"><label class="field-label" for="blueLabSlider">Trypan blue cutoff (b*)</label><span class="mono" id="blueLabVal">-4.5</span></div>
               <input id="blueLabSlider" type="range" min="-18" max="-1" step="0.5" value="-4.5" />
             </div>
 
@@ -486,7 +495,7 @@
           </div>
         </div>
 
-        <div class="tab-panel" id="tab-seeding">
+        <div class="tab-panel" id="tab-seeding" role="tabpanel" aria-label="Seeding">
           <div class="subtab-bar">
             <div class="segmented segmented-full" role="tablist" aria-label="Calculator">
               <button class="seg-btn active" data-calc-tab="plating" role="tab" aria-selected="true">Plating</button>
@@ -505,23 +514,23 @@
                 <button class="chip-btn" data-plate="96,0.1,10000">96-well</button>
               </div>
 
-              <label class="field-label">Cells per well</label>
+              <label class="field-label" for="seedTargetInput">Cells per well</label>
               <input id="seedTargetInput" class="text-input mono" type="number" value="200000" min="100" step="10000" />
 
               <div class="form-grid-2">
                 <div>
-                  <label class="field-label">Wells</label>
+                  <label class="field-label" for="seedWellsInput">Wells</label>
                   <input id="seedWellsInput" class="text-input mono" type="number" value="6" min="1" max="384" />
                 </div>
                 <div>
-                  <label class="field-label">Volume / well (mL)</label>
+                  <label class="field-label" for="seedVolInput">Volume / well (mL)</label>
                   <input id="seedVolInput" class="text-input mono" type="number" value="2.0" min="0.02" step="0.1" />
                 </div>
               </div>
 
               <div class="form-grid-2">
                 <div>
-                  <label class="field-label">Extra (%)</label>
+                  <label class="field-label" for="seedOverageInput">Extra (%)</label>
                   <input id="seedOverageInput" class="text-input mono" type="number" value="10" min="0" max="50" step="5" />
                 </div>
                 <div class="bf-only" style="display:flex;align-items:flex-end;padding-bottom:6px;">
@@ -570,6 +579,10 @@
               </div>
               <label class="field-label" for="resuspTargetInput">Target conc (cells/mL)</label>
               <input id="resuspTargetInput" class="text-input mono" type="number" value="1000000" min="1000" step="100000" />
+              <div class="inline-field">
+                <label class="field-label" for="resuspDeadVolInput">Pellet dead volume (µL)</label>
+                <input id="resuspDeadVolInput" class="text-input mono" type="number" value="0" min="0" step="5" />
+              </div>
               <div class="bf-only" style="margin-top:6px;">
                 <label class="toggle-row"><input id="resuspLiveOnly" type="checkbox" checked /><span>Use live only</span></label>
               </div>
@@ -624,6 +637,10 @@
                   <input id="chromiumCurrentVolInput" class="text-input mono" type="number" value="1.0" min="0.05" step="0.1" />
                 </div>
               </div>
+              <div class="inline-field">
+                <label class="field-label" for="chromiumDeadVolInput">Pellet dead volume (µL)</label>
+                <input id="chromiumDeadVolInput" class="text-input mono" type="number" value="0" min="0" step="5" />
+              </div>
               <div class="bf-only">
                 <label class="toggle-row"><input id="chromiumLiveOnly" type="checkbox" checked /><span>Use live only</span></label>
               </div>
@@ -659,46 +676,49 @@
   </div>
 
   <div class="drawer-backdrop hidden" id="historyBackdrop"></div>
-  <aside class="drawer hidden" id="historyDrawer" aria-label="History">
+  <aside class="drawer hidden" id="historyDrawer" role="dialog" aria-modal="true" aria-label="History">
     <div class="drawer-header">
       <h2>History</h2>
       <div class="drawer-actions">
         <button class="btn btn-secondary" id="exportHistoryBtn" disabled>Export CSV</button>
-        <button class="icon-btn" id="closeHistoryBtn" aria-label="Close">✕</button>
+        <button class="icon-btn" id="closeHistoryBtn" aria-label="Close history">✕</button>
       </div>
     </div>
     <div class="drawer-search">
+      <label class="field-label sr-only" for="historySearchInput">Filter history</label>
       <input id="historySearchInput" class="text-input" type="search" placeholder="Filter by name or prefix…" />
       <div class="select-bar">
         <label class="toggle-row"><input type="checkbox" id="selectAllHistory" /><span id="selectAllLabel">Select all</span></label>
         <button class="btn btn-secondary hidden" id="poolSelectedBtn">Pool selected</button>
       </div>
-      <div class="pool-banner hidden" id="historyPool"></div>
     </div>
-    <details class="fold-block growth-fold" id="growthFold">
-      <summary>
-        <span>Growth &amp; doubling time</span>
-        <span class="fold-meta mono" id="growthMeta">--</span>
-      </summary>
-      <div class="growth-controls hidden" id="growthSeriesRow">
-        <label class="muted" for="growthSeriesSelect">Line</label>
-        <select id="growthSeriesSelect" class="select-input select-sm"></select>
-      </div>
-      <div class="kv-list growth-stats">
-        <div class="kv-row"><span>Median Td</span><span class="mono" id="growthMedianTd">--</span></div>
-        <div class="kv-row"><span>Mean viability</span><span class="mono" id="growthMeanViab">--</span></div>
-        <div class="kv-row"><span>Points / span</span><span class="mono" id="growthSpan">--</span></div>
-      </div>
-      <div class="growth-svg-wrap" id="growthSvgWrap"></div>
-    </details>
-    <div class="drawer-list" id="historyList"></div>
+    <div id="drawerBody" class="drawer-body">
+      <div class="pool-banner hidden" id="historyPool"></div>
+      <details class="fold-block growth-fold" id="growthFold">
+        <summary>
+          <span>Growth &amp; doubling time</span>
+          <span class="fold-meta mono" id="growthMeta">--</span>
+        </summary>
+        <div class="growth-controls hidden" id="growthSeriesRow">
+          <label class="muted" for="growthSeriesSelect">Line</label>
+          <select id="growthSeriesSelect" class="select-input select-sm"></select>
+        </div>
+        <div class="kv-list growth-stats">
+          <div class="kv-row"><span>Median Td</span><span class="mono" id="growthMedianTd">--</span></div>
+          <div class="kv-row"><span>Mean viability</span><span class="mono" id="growthMeanViab">--</span></div>
+          <div class="kv-row"><span>Points / span</span><span class="mono" id="growthSpan">--</span></div>
+        </div>
+        <div class="growth-svg-wrap" id="growthSvgWrap"></div>
+      </details>
+      <div class="drawer-list" id="historyList"></div>
+    </div>
   </aside>
 
   <div class="modal-backdrop hidden" id="cameraModal">
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-label="Camera">
       <div class="drawer-header">
         <h2>Camera</h2>
-        <button class="icon-btn" id="closeCameraBtn" aria-label="Close">✕</button>
+        <button class="icon-btn" id="closeCameraBtn" aria-label="Close camera">✕</button>
       </div>
       <div class="camera-stage">
         <video id="cameraVideo" autoplay playsinline></video>
@@ -727,7 +747,7 @@
     </div>
   </div>
 
-  <div class="toast-stack" id="toastStack"></div>
+  <div class="toast-stack" id="toastStack" role="status" aria-live="polite"></div>
 
   <script type="module" src="./app.js"></script>
 </body>

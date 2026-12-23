@@ -1,19 +1,24 @@
 /**
- * CytoCount — Zero-dependency TIFF decoder (browser, Web Worker, and Node.js).
+ * CytoCount: zero-dependency TIFF decoder (browser, Web Worker, and Node.js).
  *
  * Supports II/MM byte order, 8/16-bit grayscale (PhotometricInterpretation 0/1) and RGB(A) (2),
  * single- and multi-strip, chunky or planar, with compression none (1), LZW (5) or PackBits (32773)
  * and the horizontal predictor (2). Countess 3 exports are 8-bit LZW + predictor 2.
+ * One 2-D image per file: stacks and multi-channel files are rejected, never silently cut to plane 1.
  */
 
 const TAG = {
-  WIDTH: 256, HEIGHT: 257, BITS: 258, COMPRESSION: 259, PHOTOMETRIC: 262,
-  STRIP_OFFSETS: 273, SPP: 277, ROWS_PER_STRIP: 278, STRIP_COUNTS: 279,
-  PLANAR: 284, SOFTWARE: 305, PREDICTOR: 317, TILE_WIDTH: 322, SAMPLE_FORMAT: 339,
+  SUBFILE: 254, OLD_SUBFILE: 255, WIDTH: 256, HEIGHT: 257, BITS: 258, COMPRESSION: 259, PHOTOMETRIC: 262,
+  DESCRIPTION: 270, STRIP_OFFSETS: 273, SPP: 277, ROWS_PER_STRIP: 278, STRIP_COUNTS: 279,
+  PLANAR: 284, SOFTWARE: 305, PREDICTOR: 317, TILE_WIDTH: 322, EXTRA_SAMPLES: 338, SAMPLE_FORMAT: 339,
 };
 const TYPE_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8 };
 const COMPRESSION_NAMES = { 2: "CCITT", 3: "CCITT G3", 4: "CCITT G4", 6: "JPEG", 7: "JPEG", 8: "Deflate", 32946: "Deflate", 50000: "Zstandard" };
-const MAX_PIXELS = 120e6;
+const MAX_PIXELS = 50e6;
+const MAX_BYTES = 256 * 1024 * 1024; // everything decoding allocates: samples, unpacking buffer, and RGBA
+// Most output bytes one packed byte can produce (LZW: a 12-bit code for a string of at most 4096 bytes).
+const MAX_EXPANSION = { 1: 1, 5: 2731, 32773: 64 };
+const WHITE_LEVELS = [1023, 4095, 16383, 65535]; // 10, 12, 14 and 16-bit cameras
 
 function toBytes(input) {
   if (input instanceof Uint8Array) return input;
@@ -21,16 +26,18 @@ function toBytes(input) {
   return new Uint8Array(input);
 }
 
-/** True when the first bytes are a classic TIFF header. File names and MIME types are unreliable. */
+/**
+ * True when the first bytes are a TIFF header. File names and MIME types are unreliable. BigTIFF counts
+ * too, so that it reaches decodeTIFF and its error message instead of the browser's image decoder.
+ */
 export function isTIFF(input) {
   const b = toBytes(input);
   if (b.length < 8) return false;
-  return (b[0] === 0x49 && b[1] === 0x49 && b[2] === 42 && b[3] === 0) ||
-         (b[0] === 0x4d && b[1] === 0x4d && b[2] === 0 && b[3] === 42);
+  const version = b[0] === 0x49 && b[1] === 0x49 ? b[2] | (b[3] << 8) : b[0] === 0x4d && b[1] === 0x4d ? (b[2] << 8) | b[3] : 0;
+  return version === 42 || version === 43;
 }
 
-function readIFD(view, le) {
-  const start = view.getUint32(4, le);
+function readIFD(view, le, start) {
   if (start + 2 > view.byteLength) throw new Error("TIFF directory is missing or truncated");
   const n = view.getUint16(start, le);
   if (start + 2 + n * 12 > view.byteLength) throw new Error("TIFF directory is truncated");
@@ -44,7 +51,26 @@ function readIFD(view, le) {
     const at = size * count <= 4 ? p + 8 : view.getUint32(p + 8, le);
     tags.set(view.getUint16(p, le), { type, count, at, size });
   }
-  return tags;
+  const end = start + 2 + n * 12;
+  return { tags, next: end + 4 <= view.byteLength ? view.getUint32(end, le) : 0 };
+}
+
+/** Tags of every full image in the file. Thumbnails, pyramid levels, and masks are not extra planes. */
+function readPages(view, le) {
+  const start = view.getUint32(4, le);
+  const first = readIFD(view, le, start);
+  const pages = [];
+  const seen = new Set([start]);
+  for (let ifd = first; ;) {
+    const [subfile] = tagValues(view, le, ifd.tags.get(TAG.SUBFILE)) || [0];
+    const [oldSubfile] = tagValues(view, le, ifd.tags.get(TAG.OLD_SUBFILE)) || [0];
+    if (!(subfile & 5) && oldSubfile !== 2) pages.push(ifd.tags);
+    // Some writers leave a stray value here, so an offset outside the file ends the list.
+    if (ifd.next < 8 || ifd.next + 2 > view.byteLength || seen.has(ifd.next)) break;
+    seen.add(ifd.next);
+    ifd = readIFD(view, le, ifd.next);
+  }
+  return pages.length ? pages : [first.tags];
 }
 
 function tagValues(view, le, tag) {
@@ -59,6 +85,34 @@ function tagValues(view, le, tag) {
     else out[i] = view.getUint8(p);
   }
   return out;
+}
+
+function tagText(bytes, tag, max) {
+  if (!tag || tag.at + tag.count > bytes.length) return "";
+  return String.fromCharCode(...bytes.subarray(tag.at, tag.at + Math.min(tag.count, max))).replace(/\0.*$/s, "");
+}
+
+/**
+ * Display range and white level of 16-bit samples, ignoring a handful of hot or dead pixels.
+ *
+ * The range is the 0.1 to 99.9 percentile, widened toward the extremes by at most three times its own
+ * width: a few cells in an empty field are under 0.1% of the pixels and must not be stretched away into
+ * noise, while a hot pixel or bright debris must not flatten the cells.
+ */
+function levels16(samples) {
+  const hist = new Uint32Array(65536);
+  for (let i = 0; i < samples.length; i++) hist[samples[i]]++;
+  const stray = Math.max(4, Math.floor(samples.length * 1e-5));
+  const above = (n) => { let v = 65535; for (let k = hist[v]; k <= n && v > 0;) k += hist[--v]; return v; };
+  const below = (n) => { let v = 0; for (let k = hist[v]; k <= n && v < 65535;) k += hist[++v]; return v; };
+  const tail = samples.length * 0.001;
+  let lo = below(tail), hi = above(tail);
+  const room = 3 * (hi - lo);
+  lo = Math.max(Math.min(lo, below(stray)), lo - room);
+  hi = Math.min(Math.max(hi, above(stray)), hi + room);
+  if (hi <= lo) { lo = below(0); hi = above(0); } // nearly constant image: plain min to max
+  const top = above(stray);
+  return { lo, hi, white: WHITE_LEVELS.find((v) => top <= v) };
 }
 
 function unpackBits(src, out) {
@@ -136,27 +190,28 @@ function unpackLZW(src, out) {
 }
 
 /**
- * Decode the first image of a TIFF.
+ * Decode a single-image TIFF.
  * @returns {{width:number, height:number, rgba:Uint8ClampedArray, samples:Uint8Array|Uint16Array,
- *            channels:number, bitDepth:number, displayMin:number, displayMax:number, software:string}}
+ *            channels:number, bitDepth:number, whiteLevel:number, pageCount:number,
+ *            displayMin:number, displayMax:number, software:string}}
  * `samples` holds the untouched pixel values (interleaved; WhiteIsZero already inverted) and is what
- * measurements should use. 16-bit `rgba` is stretched min to max for display only.
+ * measurements should use. 16-bit `rgba` is stretched from `displayMin` to `displayMax`, a robust range.
+ * `whiteLevel` is the value a saturated pixel has: 255, or the camera's 10/12/14/16-bit full scale.
  */
 export function decodeTIFF(input) {
   const bytes = toBytes(input);
-  if (!isTIFF(bytes)) {
-    if (bytes.length > 4 && (bytes[2] === 43 || bytes[3] === 43)) throw new Error("BigTIFF is not supported");
-    throw new Error("Not a TIFF file");
-  }
+  if (!isTIFF(bytes)) throw new Error("Not a TIFF file");
+  if (bytes[2] === 43 || bytes[3] === 43) throw new Error("BigTIFF files are not supported");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const le = bytes[0] === 0x49;
-  const tags = readIFD(view, le);
+  const pages = readPages(view, le);
+  const tags = pages[0];
   const get = (id, fallback) => tagValues(view, le, tags.get(id)) || fallback;
 
   const [width] = get(TAG.WIDTH, [0]);
   const [height] = get(TAG.HEIGHT, [0]);
   if (!width || !height) throw new Error("TIFF has no image size");
-  if (width * height > MAX_PIXELS) throw new Error(`TIFF is too large (${width} × ${height})`);
+  if (width * height > MAX_PIXELS) throw new Error(`TIFF is too large (${width} × ${height}; the limit is ${MAX_PIXELS / 1e6} megapixels)`);
 
   const bits = get(TAG.BITS, [1]);
   const [compression] = get(TAG.COMPRESSION, [1]);
@@ -167,11 +222,21 @@ export function decodeTIFF(input) {
   const [sampleFormat] = get(TAG.SAMPLE_FORMAT, [1]);
   const bitDepth = bits[0];
 
+  // ImageJ can keep a whole stack behind one directory and note its size in the description only.
+  const description = tagText(bytes, tags.get(TAG.DESCRIPTION), 2048);
+  const stack = description.startsWith("ImageJ=") ? Number(/^images=(\d+)/m.exec(description)?.[1] || 1) : 1;
+  const extra = get(TAG.EXTRA_SAMPLES, []);
+  const grayAlpha = spp === 2 && (extra[0] === 1 || extra[0] === 2);
+  const samplePlanes = photometric < 2 && !grayAlpha ? spp : 1;
+  const planeCount = Math.max(pages.length, stack, samplePlanes);
+  if (planeCount > 1) throw new Error(`Multi-page TIFF (${planeCount} planes) is not supported yet; export single-channel 2D TIFFs`);
+
   if (tags.has(TAG.TILE_WIDTH)) throw new Error("Tiled TIFF is not supported");
   if ((bitDepth !== 8 && bitDepth !== 16) || bits.some((b) => b !== bitDepth)) throw new Error(`${bits.join("/")}-bit TIFF is not supported (use 8 or 16-bit)`);
   if (sampleFormat !== 1) throw new Error("Signed or floating-point TIFF is not supported");
   if (photometric > 2) throw new Error("Only grayscale and RGB TIFFs are supported");
   if (photometric === 2 && spp < 3) throw new Error("RGB TIFF has fewer than 3 channels");
+  if (spp > 4) throw new Error(`TIFF with ${spp} channels is not supported; export single-channel 2D TIFFs`);
   if (![1, 5, 32773].includes(compression)) throw new Error(`${COMPRESSION_NAMES[compression] || `Type ${compression}`} TIFF compression is not supported`);
   if (predictor !== 1 && predictor !== 2) throw new Error("TIFF predictor is not supported");
 
@@ -191,8 +256,19 @@ export function decodeTIFF(input) {
 
   const channels = photometric === 2 ? 3 : 1;
   const SampleArray = bitDepth === 16 ? Uint16Array : Uint8Array;
+
+  // A damaged header can claim any size, so check it against the limits and the file before allocating.
+  const scratchBytes = compression === 1 ? 0 : rowBytes * rowsPerStrip;
+  const totalBytes = width * height * (channels * bytesPer + 4) + scratchBytes;
+  if (totalBytes > MAX_BYTES) throw new Error(`TIFF is too large (${width} × ${height} needs ${Math.round(totalBytes / 2 ** 20)} MB; the limit is ${MAX_BYTES / 2 ** 20} MB)`);
+  for (let k = 0; k < stripsPerPlane * planes; k++) {
+    const need = Math.min(rowsPerStrip, height - (k % stripsPerPlane) * rowsPerStrip) * rowBytes;
+    const len = counts ? counts[k] : need;
+    if (!(offsets[k] + len <= bytes.length) || len * MAX_EXPANSION[compression] < need) throw new Error("TIFF is truncated");
+  }
+
   const samples = new SampleArray(width * height * channels);
-  const scratch = new Uint8Array(rowBytes * rowsPerStrip);
+  const scratch = new Uint8Array(scratchBytes);
   const row = new SampleArray(rowSamples);
 
   for (let plane = 0; plane < planes; plane++) {
@@ -204,7 +280,6 @@ export function decodeTIFF(input) {
       const need = nRows * rowBytes;
       const at = offsets[k];
       const len = counts ? counts[k] : need;
-      if (at + len > bytes.length) throw new Error("TIFF is truncated");
       const packed = bytes.subarray(at, at + len);
 
       let data = scratch.subarray(0, need);
@@ -241,16 +316,8 @@ export function decodeTIFF(input) {
   const full = bitDepth === 16 ? 65535 : 255;
   if (photometric === 0) for (let i = 0; i < samples.length; i++) samples[i] = full - samples[i];
 
-  let displayMin = 0, displayMax = 255;
-  if (bitDepth === 16) {
-    // 12/14-bit cameras store small numbers in 16-bit files, so a plain >> 8 would look black.
-    displayMin = full; displayMax = 0;
-    for (let i = 0; i < samples.length; i++) {
-      const v = samples[i];
-      if (v < displayMin) displayMin = v;
-      if (v > displayMax) displayMax = v;
-    }
-  }
+  // 12/14-bit cameras store small numbers in 16-bit files, so a plain >> 8 would look black.
+  const { lo: displayMin, hi: displayMax, white: whiteLevel } = bitDepth === 16 ? levels16(samples) : { lo: 0, hi: 255, white: 255 };
   const gain = 255 / Math.max(1, displayMax - displayMin);
   const rgba = new Uint8ClampedArray(width * height * 4);
   for (let i = 0, p = 0, q = 0; i < width * height; i++, p += channels, q += 4) {
@@ -260,10 +327,6 @@ export function decodeTIFF(input) {
     rgba[q + 3] = 255;
   }
 
-  let software = "";
-  const sw = tags.get(TAG.SOFTWARE);
-  if (sw && sw.at + sw.count <= bytes.length) {
-    software = String.fromCharCode(...bytes.subarray(sw.at, sw.at + Math.min(sw.count, 128))).replace(/\0.*$/s, "");
-  }
-  return { width, height, rgba, samples, channels, bitDepth, displayMin, displayMax, software };
+  const software = tagText(bytes, tags.get(TAG.SOFTWARE), 128);
+  return { width, height, rgba, samples, channels, bitDepth, whiteLevel, pageCount: 1, displayMin, displayMax, software };
 }

@@ -1,5 +1,9 @@
 .PHONY: setup web web-api benchmark test-python test-swift test-js test ios-generate ios-open
 
+# API server address. The API has no login, so expose it only on a trusted network: make web-api HOST=0.0.0.0
+HOST ?= 127.0.0.1
+PORT ?= 8765
+
 setup:
 	uv venv && uv pip install -e ".[dev]"
 
@@ -7,7 +11,7 @@ web:
 	python3 -m http.server 8765 --bind 0.0.0.0 --directory web
 
 web-api:
-	PYTHONPATH=engine .venv/bin/uvicorn server.app:app --host 0.0.0.0 --port 8765 --reload
+	PYTHONPATH=engine .venv/bin/uvicorn server.app:app --host $(HOST) --port $(PORT) --reload
 
 benchmark:
 	PYTHONPATH=engine .venv/bin/python engine/benchmarks/run_benchmark.py
@@ -17,9 +21,15 @@ test-python:
 
 test-swift:
 	cd Packages/CytoCountCore && swift run -c release CytoCountSelfTest
+	cd Packages/CytoCountCore && swift test -c release
 
 test-js:
+	@for f in web/*.js web/engine/*.js web/engine/*.mjs; do node --check "$$f" || exit 1; done; echo "JS syntax OK"
 	node --input-type=module -e "import { DEMO_PRESETS, generateSyntheticSlide, analyzeRGBA } from './web/engine/cv-core.js'; const s = generateSyntheticSlide(DEMO_PRESETS[0]); const r = analyzeRGBA(s.rgba, s.width, s.height, {}, false); console.log('JS OK:', r.cells.length, 'cells in', Math.round(r.timings_ms.total), 'ms'); if (r.cells.length < 45) process.exit(1);"
+	node web/engine/test_focus_stack.mjs
+	node web/engine/test_fl_compensation.mjs
+	node web/engine/test_lab_math.mjs
+	node web/engine/test_bench_assist.mjs
 
 test: test-python test-swift test-js
 

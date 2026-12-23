@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import sys
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
@@ -226,6 +227,133 @@ def test_no_cells_gives_zeros():
     json.dumps(r.to_api_dict())
 
 
+# ---- Detector radius contract, crowded fields & noise floor ----
+
+
+def crowded_field(
+    coverage: float, positive_fraction: float, detector_radii: bool = False, seed: int = 0
+) -> Tuple[np.ndarray, List[DetectedCell], np.ndarray]:
+    """Jittered hexagonal lattice of cells covering about ``coverage`` of a 500x500 field."""
+    rng = np.random.default_rng(seed)
+    size, radius = 500, 8.5
+    pitch = np.sqrt(2 * np.pi * radius**2 / (np.sqrt(3) * coverage))
+    yy, xx = np.mgrid[0:size, 0:size].astype(float)
+    image = np.full((size, size), 45.0)
+    cells, truth = [], []
+    for row, y0 in enumerate(np.arange(0.6 * pitch, size - 0.4 * pitch, pitch * np.sqrt(3) / 2)):
+        for x0 in np.arange(pitch * (0.6 + 0.5 * (row % 2)), size - 0.4 * pitch, pitch):
+            x, y = x0 + rng.normal(scale=0.5), y0 + rng.normal(scale=0.5)
+            positive = rng.random() < positive_fraction
+            level = np.exp(rng.uniform(np.log(25), np.log(140))) if positive else 2.5
+            window = np.s_[max(0, int(y) - 24) : int(y) + 25, max(0, int(x) - 24) : int(x) + 25]
+            distance = np.hypot(xx[window] - x, yy[window] - y)
+            image[window] += level / (1.0 + np.exp((distance - radius) / 1.1))
+            cell = DetectedCell(len(cells) + 1, x, y, radius, 15.0, np.pi * radius**2, 1.0, 1.0, True, 1.0)
+            if detector_radii:  # what CellDetector stores for live cells
+                cell.radius_px, cell.outer_radius_px = 0.43 * radius, radius / 0.84
+            cells.append(cell)
+            truth.append(positive)
+    image += rng.normal(size=image.shape) * 0.38 * np.sqrt(image)
+    return np.clip(np.round(image), 0, 255).astype(np.uint8), cells, np.array(truth)
+
+
+def test_background_ring_uses_outer_radius():
+    """The detector reports the bright core as radius_px; the ring must still clear the whole cell."""
+    s = generate_synthetic_fluorescence(("GFP",), {("GFP",): 30, (): 10}, clump_pairs=0, shading=0.0)
+    full = s.detected_cells()
+    core = s.detected_cells()
+    for c in core:
+        c.radius_px, c.outer_radius_px = 0.43 * c.radius_px, c.radius_px
+
+    def measure(cells):
+        result = analyze_brightfield_fluorescence(None, s.channels, cells=cells)
+        return [r.channels["GFP"] for r in result.cell_results], result
+
+    expected, _ = measure(full)
+    got, result = measure(core)
+    assert got == expected
+    assert max(abs(m.ring_background - 45.0) for m in got) < 3.0
+    assert result.cell_results[0].radius_px == core[0].radius_px  # the reported radius is unchanged
+
+    # Not measured (0 or None), or no larger than radius_px: radius_px is used
+    for outer in (0.0, None, "same"):
+        cells = s.detected_cells()
+        for c in cells:
+            c.outer_radius_px = c.radius_px if outer == "same" else outer
+        assert measure(cells)[0] == expected
+
+
+def test_detected_cells_have_clean_background_rings():
+    s = generate_synthetic_fluorescence(("GFP",), {("GFP",): 40}, clump_pairs=0, shading=0.0)
+    params = DetectionParams(
+        grid_mode=GridMode.FREE_FOV, manual_px_per_micron=s.px_per_micron, enable_grid_suppression=False
+    )
+    r = analyze_brightfield_fluorescence(s.brightfield, s.channels, params=params)
+    assert len(r.cells) >= 36
+    assert np.median([c.channels["GFP"].ring_background for c in r.cell_results]) == pytest.approx(45.0, abs=3.0)
+
+
+@pytest.mark.parametrize("detector_radii", [False, True])
+@pytest.mark.parametrize("coverage", [0.7, 0.8, 0.88])
+def test_crowded_positive_field_keeps_its_positives(coverage, detector_radii):
+    image, cells, truth = crowded_field(coverage, 0.95, detector_radii)
+    r = analyze_brightfield_fluorescence(None, {"GFP": image}, cells=cells)
+    gfp = r.summary.channels["GFP"]
+    assert gfp.positive_percent == pytest.approx(100.0 * truth.mean(), abs=3.0)
+    assert gfp.noise_sigma < 4.5  # true noise is 2.5; glow from neighbors is not noise
+    assert any("Crowded field" in w for w in r.summary.warnings)
+
+
+@pytest.mark.parametrize("detector_radii", [False, True])
+@pytest.mark.parametrize("positive_fraction", [0.0, 0.5])
+def test_crowded_field_does_not_invent_positives(positive_fraction, detector_radii):
+    image, cells, truth = crowded_field(0.8, positive_fraction, detector_radii)
+    r = analyze_brightfield_fluorescence(None, {"GFP": image}, cells=cells)
+    calls = np.array([c.channels["GFP"].is_positive for c in r.cell_results])
+    assert calls[~truth].mean() <= 0.02
+    assert calls[truth].sum() >= 0.97 * truth.sum()
+    assert r.summary.channels["GFP"].noise_sigma == pytest.approx(2.55, rel=0.15)
+
+
+def test_sparse_field_has_no_crowding_warning():
+    s = generate_synthetic_fluorescence(("GFP",), {("GFP",): 30, (): 30})
+    r = analyze_brightfield_fluorescence(None, s.channels, cells=s.detected_cells())
+    assert r.summary.warnings == []
+
+
+def test_nonpositive_auto_threshold_warns():
+    s = generate_synthetic_fluorescence(("GFP",), {(): 20})
+    spec = FluorescenceChannelSpec("GFP", "#22c55e", auto_threshold_sigma=0.0, min_snr=0.0)
+    r = analyze_brightfield_fluorescence(None, [(spec, s.channels["GFP"])], cells=s.detected_cells())
+    assert any("auto threshold is 0" in w for w in r.summary.warnings)
+
+
+def test_noise_free_images_do_not_call_unstained_cells_positive():
+    s = generate_synthetic_fluorescence(
+        ("GFP",), {("GFP",): 15, (): 25}, clump_pairs=0, bit_depth=16,
+        noise_scale=0.0, autofluorescence=1.0, shading=0.0, num_debris=0,
+    )  # fmt: skip
+    image = s.channels["GFP"]
+    # Same picture as 16-bit, 12-bit data in uint16, 8-bit and float
+    for version in (image, image >> 4, (image / 257).round().astype(np.uint8), image / 65535.0):
+        r = analyze_brightfield_fluorescence(None, {"GFP": version}, cells=s.detected_cells())
+        assert phenotype_errors(r, s) == 0
+
+
+def test_noise_floor_does_not_hide_dim_cells_of_a_16_bit_camera():
+    """Background 400 and noise 5 counts: 60 counts is a 12 sigma cell, though only 0.2 on an 8-bit scale."""
+    rng = np.random.default_rng(3)
+    yy, xx = np.mgrid[0:300, 0:300]
+    image = 400.0 + rng.normal(size=xx.shape) * 5.0
+    cells = []
+    for i, (x, y) in enumerate((x, y) for y in range(40, 280, 55) for x in range(40, 280, 55)):
+        image[np.hypot(xx - x, yy - y) <= 9] += 8000.0 if i == 0 else 60.0 * (i % 2)
+        cells.append(DetectedCell(i, x, y, 9.0, 15.0, 254.0, 1.0, 1.0, True, 1.0))
+    r = analyze_brightfield_fluorescence(None, {"GFP": image.round().astype(np.uint16)}, cells=cells)
+    assert r.summary.channels["GFP"].noise_sigma == pytest.approx(5.0, rel=0.15)
+    assert [c.channels["GFP"].is_positive for c in r.cell_results] == [i == 0 or i % 2 == 1 for i in range(len(cells))]
+
+
 # ---- Mode B: fluorescence only ----
 
 
@@ -300,6 +428,30 @@ def test_image_loading_keeps_bit_depth():
     rgb = np.zeros((64, 64, 3), np.uint8)
     rgb[..., 1] = 77  # pseudo-colored green export
     assert load_fluorescence_image(Image.fromarray(rgb)).max() == 77
+
+
+def white_is_zero_tiff(displayed: np.ndarray) -> bytes:
+    """Little-endian grayscale TIFF with PhotometricInterpretation 0; Pillow cannot write 16-bit ones."""
+    top = np.iinfo(displayed.dtype).max
+    data = (top - displayed).astype(displayed.dtype.newbyteorder("<")).tobytes()
+    height, width = displayed.shape
+    tags = [(256, width), (257, height), (258, 8 * displayed.dtype.itemsize), (259, 1), (262, 0),
+            (273, 0), (277, 1), (278, height), (279, len(data))]  # fmt: skip
+    offset = 8 + 2 + 12 * len(tags) + 4
+    ifd = b"".join(struct.pack("<HHII", t, 4, 1, offset if t == 273 else v) for t, v in tags)
+    return struct.pack("<2sHI", b"II", 42, 8) + struct.pack("<H", len(tags)) + ifd + struct.pack("<I", 0) + data
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_white_is_zero_tiff_is_inverted_once(dtype):
+    displayed = (np.arange(64 * 64) * 15 % (np.iinfo(dtype).max + 1)).reshape(64, 64).astype(dtype)
+    tiff = white_is_zero_tiff(displayed)
+    with Image.open(io.BytesIO(tiff)) as img:
+        assert img.tag_v2[262] == 0
+        np.testing.assert_array_equal(load_fluorescence_image(img), displayed)
+    loaded = load_fluorescence_image(tiff)
+    assert loaded.dtype == dtype
+    np.testing.assert_array_equal(loaded, displayed)
 
 
 def test_presets_and_invalid_input():

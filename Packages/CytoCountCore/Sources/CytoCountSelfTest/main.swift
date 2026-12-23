@@ -1,3 +1,4 @@
+import CytoCountAudit
 import CytoCountCore
 import Foundation
 
@@ -334,10 +335,10 @@ do {
         three.replicateCount == 3 && near(three.meanConcentrationPerML, 3e6) && near(three.sdConcentrationPerML, 5e5) && near(three.cvPercent, 16.67, 0.01),
         "Mean, between-photo SD and CV"
     )
-    // 180 cells of equal volume: mean +/- 1.96 x mean / sqrt(180)
+    // Three photos with SD 5e5: mean +/- 4.303 x 5e5 / sqrt(3), wider than the counting error of 180 cells
     check(
-        near(three.concentrationCI95Low, 3e6 * (1 - 1.96 / 180.0.squareRoot())) && near(three.concentrationCI95High, 3e6 * (1 + 1.96 / 180.0.squareRoot())),
-        "Poisson 95% interval matches the pooled count"
+        near(three.concentrationCI95Low, 3e6 - 4.303 * 5e5 / 3.0.squareRoot()) && near(three.concentrationCI95High, 3e6 + 4.303 * 5e5 / 3.0.squareRoot()),
+        "The 95% interval follows the spread between photos"
     )
     check(
         three.pooledLive == 150 && three.pooledDead == 30 && three.pooledTotal == 180 && near(three.viabilityPercent, 83.33, 0.01) && three.outlierIndices.isEmpty,
@@ -386,15 +387,15 @@ do {
         "Commas, quotes and line breaks are escaped"
     )
     check(
-        csv.contains(",9,1,10,90.00,") && csv.contains(",0.1000,true\r\n"),
+        csv.contains(",9,1,10,90.00,") && csv.contains(",0.1000,,true\r\n"),
         "Color record has viability and nominal depth"
     )
     check(
-        csv.contains(",10,0,10,,") && csv.hasSuffix(",0.0500,false\r\n"),
-        "Grayscale record has blank viability and custom depth"
+        csv.contains(",false,,,10,,") && csv.hasSuffix(",0.0500,,false\r\n"),
+        "Grayscale record has blank live, dead and viability, and custom depth"
     )
     check(
-        single.contains(",10,0,10,,"),
+        single.contains(",false,,,10,,"),
         "Single export also leaves viability blank"
     )
     check(
@@ -501,10 +502,10 @@ do {
         "A fully visible 1x1 mm square is counted as before"
     )
     check(
-        rim.calibration.vLinePositions.first.map { $0 < 40 } == true && !rim.calibration.isPartialGrid
+        rim.calibration.vLinePositions.count == 5 && !rim.calibration.isPartialGrid
             && near(rim.calibration.originX, 67.2, 2) && near(rim.calibration.originY, 67.2, 2) && rim.calibration.squareCoverages[0] >= 0.92
-            && rim.summary.countedAreaMm2 == 1 && !rim.summary.warnings.contains { $0.contains("cut off") },
-        "A false line at the eyepiece rim does not make a visible 1x1 mm square look cut off"
+            && rim.summary.countedAreaMm2 == rim.calibration.squareCoverages[0] && !rim.summary.warnings.contains { $0.contains("cut off") },
+        "The eyepiece rim is not taken for a line, and a visible 1x1 mm square is not cut off"
     )
     check(
         !unruled.isPartialGrid && unruled.squareCoverages[0] < 0.92,
@@ -636,6 +637,11 @@ do {
         column.map { rows[1][$0] } == "0.2500" && rows[0].count == rows[1].count,
         "CSV has the counted area"
     )
+}
+
+// 16. Engine audit
+for scenario in AuditScenario.allCases {
+    for (passed, message) in scenario.run() { check(passed, "\(scenario.rawValue): \(message)") }
 }
 
 if failures == 0 {

@@ -15,6 +15,13 @@ function finiteNumber(value, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/** Percent clamped to 0-100, or null when missing. Number(null) is 0, so null must be caught first. */
+function optionalPercent(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? clamp(n, 0, 100) : null;
+}
+
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
@@ -66,11 +73,11 @@ function escapeXml(str) {
  * @param {object} input
  * @param {number} input.concentration_per_ml - Measured stock concentration (cells/mL).
  * @param {number} input.current_volume_ml - Current suspension volume (mL).
- * @param {number} [input.viability_percent=100] - Sample viability (0 to 100%).
+ * @param {number} [input.viability_percent=100] - Sample viability (0 to 100%), or null when unknown.
  * @param {boolean} [input.use_live_only=true] - Scale concentration by viability when true.
  * @param {number} [input.target_concentration_per_ml=1e6] - Target concentration (cells/mL).
  * @param {number} [input.vial_volume_ml=1.0] - Volume per aliquot or cryovial (mL).
- * @param {number} [input.pellet_dead_volume_ul=0] - Residual pellet + supernatant volume (uL).
+ * @param {number} [input.pellet_dead_volume_ul=0] - Residual pellet + supernatant volume (µL).
  */
 export function computeResuspensionPlan({
   concentration_per_ml,
@@ -83,15 +90,18 @@ export function computeResuspensionPlan({
 } = {}) {
   const rawConc = Math.max(0, finiteNumber(concentration_per_ml, 0));
   const currentVolMl = Math.max(0, finiteNumber(current_volume_ml, 0));
-  const viability = clamp(finiteNumber(viability_percent, 100), 0, 100);
+  const viability = optionalPercent(viability_percent);
   const targetConc = finiteNumber(target_concentration_per_ml, 1e6);
   const vialVolMl = Math.max(0, finiteNumber(vial_volume_ml, 1.0));
   const deadVolUl = Math.max(0, finiteNumber(pellet_dead_volume_ul, 0));
 
-  const effectiveConc = rawConc * (use_live_only ? viability / 100 : 1);
+  const effectiveConc = rawConc * (use_live_only && viability !== null ? viability / 100 : 1);
   const totalCells = effectiveConc * currentVolMl;
   const warnings = [];
 
+  if (use_live_only && viability === null) {
+    warnings.push("Viability unknown; volumes use total cells.");
+  }
   if (targetConc <= 0) {
     warnings.push("Target concentration must be greater than 0 cells/mL.");
   }
@@ -104,8 +114,11 @@ export function computeResuspensionPlan({
 
   if (effectiveConc <= 0 || currentVolMl <= 0 || targetConc <= 0) {
     return {
+      feasible: false,
+      achievable_concentration_per_ml: 0,
       effective_concentration_per_ml: round(effectiveConc, 4),
       total_cells: round(totalCells, 2),
+      target_resuspension_ul: 0,
       resuspend_volume_ml: 0,
       resuspend_volume_ul: 0,
       buffer_to_add_ul: 0,
@@ -120,27 +133,31 @@ export function computeResuspensionPlan({
     };
   }
 
-  const resuspendVolMl = totalCells / targetConc;
-  const resuspendVolUl = resuspendVolMl * 1000;
+  const targetVolUl = (totalCells / targetConc) * 1000;
+  // The tube already holds the dead volume, so the final volume cannot be smaller than that.
+  const feasible = deadVolUl <= targetVolUl * (1 + 1e-9);
+  const resuspendVolUl = feasible ? targetVolUl : deadVolUl;
+  const resuspendVolMl = resuspendVolUl / 1000;
+  const achievableConc = feasible ? targetConc : totalCells / resuspendVolMl;
   const bufferToAddUl = Math.max(0, resuspendVolUl - deadVolUl);
   const vialCountExact = vialVolMl > 0 ? resuspendVolMl / vialVolMl : 0;
   const fullVials = vialVolMl > 0 ? Math.floor(vialCountExact + 1e-12) : 0;
-  const cellsPerVial = vialVolMl > 0 ? targetConc * vialVolMl : 0;
+  const cellsPerVial = vialVolMl > 0 ? achievableConc * vialVolMl : 0;
 
   const canDiluteDirectly = effectiveConc >= targetConc;
-  const directAddMediaMl = canDiluteDirectly ? Math.max(0, resuspendVolMl - currentVolMl) : 0;
+  const directAddMediaMl = canDiluteDirectly ? Math.max(0, targetVolUl / 1000 - currentVolMl) : 0;
 
-  if (resuspendVolUl < 50) {
+  if (targetVolUl < 50) {
     warnings.push(
-      `Low pellet resuspension volume (${round(resuspendVolUl, 1)} uL < 50 uL). Pipetting loss and residual supernatant may skew final concentration.`
+      `Low pellet resuspension volume (${round(targetVolUl, 1)} µL < 50 µL). Pipetting loss and residual supernatant may skew final concentration.`
     );
   }
-  if (deadVolUl > 0 && resuspendVolUl <= deadVolUl) {
+  if (!feasible) {
     warnings.push(
-      `Target resuspension volume (${round(resuspendVolUl, 1)} uL) does not exceed pellet dead volume (${round(deadVolUl, 1)} uL); final concentration will be lower than target.`
+      `Pellet dead volume (${round(deadVolUl, 1)} µL) exceeds the target resuspension volume (${round(targetVolUl, 1)} µL); the highest reachable concentration is ${formatConcShort(achievableConc)} cells/mL.`
     );
   }
-  if (use_live_only && viability < 70) {
+  if (use_live_only && viability !== null && viability < 70) {
     warnings.push(
       `Viability is below 70% (${round(viability, 1)}%). Consider dead-cell removal before freezing or downstream prep.`
     );
@@ -152,19 +169,24 @@ export function computeResuspensionPlan({
   }
 
   let guidance;
-  if (canDiluteDirectly) {
+  if (!feasible) {
+    guidance = `Target not reachable by spin-down: ${round(deadVolUl, 1)} µL already remains with the pellet, giving ${formatConcShort(achievableConc)} cells/mL with no buffer added (target ${formatConcShort(targetConc)}). Remove more supernatant, start with more cells, or lower the target.`;
+  } else if (canDiluteDirectly) {
     if (directAddMediaMl < 1e-6) {
       guidance = `Suspension is already at target (${formatConcShort(targetConc)} cells/mL, ${round(resuspendVolMl, 3)} mL total).`;
     } else {
-      guidance = `No spin-down required: add ${round(directAddMediaMl, 3)} mL media/buffer directly to reach ${round(resuspendVolMl, 3)} mL (${fullVials} full vials), or spin down and add ${round(bufferToAddUl, 1)} uL fresh buffer.`;
+      guidance = `No spin-down required: add ${round(directAddMediaMl, 3)} mL media/buffer directly to reach ${round(resuspendVolMl, 3)} mL (${fullVials} full vials), or spin down and add ${round(bufferToAddUl, 1)} µL fresh buffer.`;
     }
   } else {
-    guidance = `Spin down ${round(currentVolMl, 3)} mL and resuspend pellet with ${round(bufferToAddUl, 1)} uL buffer (final ${round(resuspendVolMl, 3)} mL, ${fullVials} full vials).`;
+    guidance = `Spin down ${round(currentVolMl, 3)} mL and resuspend pellet with ${round(bufferToAddUl, 1)} µL buffer (final ${round(resuspendVolMl, 3)} mL, ${fullVials} full vials).`;
   }
 
   return {
+    feasible,
+    achievable_concentration_per_ml: round(achievableConc, 4),
     effective_concentration_per_ml: round(effectiveConc, 4),
     total_cells: round(totalCells, 2),
+    target_resuspension_ul: round(targetVolUl, 3),
     resuspend_volume_ml: round(resuspendVolMl, 4),
     resuspend_volume_ul: round(resuspendVolUl, 3),
     buffer_to_add_ul: round(bufferToAddUl, 3),
@@ -181,61 +203,111 @@ export function computeResuspensionPlan({
 
 // ---------- 2. 10x Genomics Chromium Single-Cell Loading Calculator ----------
 
+// Buffer for diluting or resuspending the cell stock itself. Never water: hypotonic shock lyses cells.
+const CELL_STOCK_BUFFER = "PBS + 0.04% BSA";
+// Below this transfer volume the 10x tables flag higher cell load variability.
+const LOW_TRANSFER_VOLUME_UL = 2.0;
+// Cells to start with per cell needed when a spin is required (typical pellet loss allowance).
+const SPIN_LOSS_FACTOR = 1.25;
+
+// Constants from the 10x Genomics user guides: CG000315 Rev E (3' v3.1) and CG000731 Rev B (GEM-X 3' v4).
 export const CHROMIUM_PRESETS = Object.freeze({
   "3p_v3.1": Object.freeze({
     id: "3p_v3.1",
     name: "Chromium Next GEM 3' v3.1",
     capture_efficiency: 1 / 1.65,
+    load_factor: 1.65,
     load_multiplier: 1.65,
+    max_cell_plus_diluent_ul: 43.2,
     max_sample_volume_ul: 43.2,
+    diluent: "Nuclease-free water",
     min_pipette_volume_ul: 1.0,
     optimal_min_cells_per_ul: 700,
     optimal_max_cells_per_ul: 1200,
     optimal_target_cells_per_ul: 1000,
+    high_recovery_window: null,
     multiplet_pct_per_1k: 0.8,
     max_recommended_recovery: 10000,
     notes:
-      "Standard 10x Genomics 3' v3.1 loading: ~1.65x target cell recovery (capture efficiency ~60.6%), max 43.2 uL combined cell suspension + water, optimal stock 700 to 1,200 cells/uL, ~0.8% multiplet rate per 1,000 recovered cells.",
+      "10x Genomics CG000315 Rev E: load ~1.65x target cell recovery (~61% capture), 43.2 µL combined cell suspension + nuclease-free water added to Master Mix, optimal stock 700 to 1,200 cells/µL, ~0.8% multiplet rate per 1,000 recovered cells.",
   }),
   gem_x_v4: Object.freeze({
     id: "gem_x_v4",
     name: "Chromium GEM-X 3' v4",
-    capture_efficiency: 0.8,
-    load_multiplier: 1.25,
-    max_sample_volume_ul: 46.6,
+    capture_efficiency: 1 / 1.45,
+    load_factor: 1.45,
+    load_multiplier: 1.45,
+    max_cell_plus_diluent_ul: 36.6, // 65 µL total - 28.4 µL Master Mix
+    max_sample_volume_ul: 36.6,
+    diluent: "PBS",
     min_pipette_volume_ul: 1.0,
     optimal_min_cells_per_ul: 700,
     optimal_max_cells_per_ul: 1200,
     optimal_target_cells_per_ul: 1000,
+    high_recovery_window: Object.freeze({ from_recovery: 10000, min: 1300, max: 1600, target: 1500 }),
     multiplet_pct_per_1k: 0.4,
     max_recommended_recovery: 20000,
     notes:
-      "10x Genomics GEM-X 3' v4 loading: ~80% capture efficiency (~1.25x load factor), max 46.6 uL combined cell suspension + water, optimal stock 700 to 1,200 cells/uL, ~0.4% multiplet rate per 1,000 recovered cells.",
+      "10x Genomics CG000731 Rev B: load ~1.45x target cell recovery (~69% capture), 36.6 µL combined cell suspension + PBS added to Master Mix, optimal stock 700 to 1,200 cells/µL (500 to 10,000 recovered) or 1,300 to 1,600 cells/µL (10,000 to 20,000 recovered), ~0.4% multiplet rate per 1,000 recovered cells.",
   }),
 });
 
+/** Optimal stock window. The GEM-X guide lists exactly 10,000 under both windows, so either is accepted there. */
+function chromiumWindow(presetCfg, targetRecovery) {
+  const base = {
+    min: presetCfg.optimal_min_cells_per_ul,
+    max: presetCfg.optimal_max_cells_per_ul,
+    target: presetCfg.optimal_target_cells_per_ul,
+  };
+  const high = presetCfg.high_recovery_window;
+  if (!high || targetRecovery < high.from_recovery) return base;
+  if (targetRecovery === high.from_recovery) return { min: base.min, max: high.max, target: high.target };
+  return { min: high.min, max: high.max, target: high.target };
+}
+
+/** First supplied stock volume, in µL. Unusable values become 0 so they fail the sufficiency check. */
+function resolveStockVolumeUl(stockUl, sampleMl, currentMl) {
+  if (stockUl !== undefined && stockUl !== null) return Math.max(0, finiteNumber(stockUl, 0));
+  if (sampleMl !== undefined && sampleMl !== null) return Math.max(0, finiteNumber(sampleMl, 0) * 1000);
+  if (currentMl !== undefined && currentMl !== null) return Math.max(0, finiteNumber(currentMl, 0) * 1000);
+  return 1000;
+}
+
+const formatCount = (n) => Math.round(n).toLocaleString("en-US");
+
 /**
- * Computes exact 10x Genomics Chromium cell suspension + water volumes and prep recommendations.
+ * Computes 10x Genomics Chromium cell suspension + diluent volumes and prep recommendations.
+ *
+ * `cell_suspension_ul`, `diluent_ul` and `water_ul` (alias of `diluent_ul`) are only set when the stock can be
+ * loaded as is. When it must be diluted or concentrated first they are null, `needs_adjustment` is true, and the
+ * `adjusted_*` fields hold the volumes for the adjusted stock. All volumes are rounded to 0.1 µL, and cells and
+ * diluent are rounded independently, as in the 10x tables.
  *
  * @param {object} input
  * @param {number} input.concentration_per_ml - Measured concentration (cells/mL).
- * @param {number} [input.viability_percent=100] - Sample viability (0 to 100%).
- * @param {boolean} [input.use_live_only=true] - Use viable concentration when true.
+ * @param {number|null} [input.viability_percent=null] - Viability (0 to 100%), or null when unknown (grayscale image).
+ * @param {boolean} [input.use_live_only=true] - Use viable concentration when viability is known.
  * @param {number} [input.target_recovery=10000] - Target recovered cells.
- * @param {number} [input.capture_efficiency] - Override preset capture efficiency (default 1/1.65 for 3' v3.1).
- * @param {number} [input.max_sample_volume_ul] - Override max cell + water volume in uL (default 43.2).
+ * @param {number} [input.capture_efficiency] - Override preset capture efficiency.
+ * @param {number} [input.max_sample_volume_ul] - Override max cell + diluent volume (µL).
  * @param {string} [input.preset="3p_v3.1"] - Preset key from CHROMIUM_PRESETS ("3p_v3.1" or "gem_x_v4").
- * @param {number} [input.current_volume_ml=1.0] - Current sample volume (mL) for spin-down resuspension estimate.
+ * @param {number} [input.stock_volume_ul] - Stock volume available (µL). Takes precedence over the mL inputs.
+ * @param {number} [input.sample_volume_ml] - Stock volume available (mL).
+ * @param {number} [input.current_volume_ml] - Stock volume available (mL). 1.0 mL when no volume is given.
+ * @param {number} [input.pellet_dead_volume_ul=0] - Residual volume left on the pellet after a spin (µL).
  */
 export function computeSingleCellLoading({
   concentration_per_ml,
-  viability_percent = 100,
+  viability_percent = null,
   use_live_only = true,
   target_recovery = 10000,
   capture_efficiency,
   max_sample_volume_ul,
   preset = "3p_v3.1",
-  current_volume_ml = 1.0,
+  stock_volume_ul,
+  sample_volume_ml,
+  current_volume_ml,
+  pellet_dead_volume_ul = 0,
 } = {}) {
   const presetCfg = CHROMIUM_PRESETS[preset] || CHROMIUM_PRESETS["3p_v3.1"];
   const eff =
@@ -244,157 +316,257 @@ export function computeSingleCellLoading({
       : presetCfg.capture_efficiency;
   const maxVolUl =
     max_sample_volume_ul !== undefined && max_sample_volume_ul !== null
-      ? finiteNumber(max_sample_volume_ul, presetCfg.max_sample_volume_ul)
-      : presetCfg.max_sample_volume_ul;
+      ? finiteNumber(max_sample_volume_ul, presetCfg.max_cell_plus_diluent_ul)
+      : presetCfg.max_cell_plus_diluent_ul;
   const minPipetteUl = presetCfg.min_pipette_volume_ul;
-  const optMin = presetCfg.optimal_min_cells_per_ul;
-  const optMax = presetCfg.optimal_max_cells_per_ul;
-  const optTarget = presetCfg.optimal_target_cells_per_ul;
 
   const rawConc = Math.max(0, finiteNumber(concentration_per_ml, 0));
-  const viability = clamp(finiteNumber(viability_percent, 100), 0, 100);
+  const viability = optionalPercent(viability_percent);
+  const liveBasis = Boolean(use_live_only) && viability !== null;
   const targetRecovery = Math.max(0, finiteNumber(target_recovery, 10000));
-  const currentVolMl = Math.max(0.05, finiteNumber(current_volume_ml, 1.0));
+  const stockVolUl = resolveStockVolumeUl(stock_volume_ul, sample_volume_ml, current_volume_ml);
+  const deadVolUl = Math.max(0, finiteNumber(pellet_dead_volume_ul, 0));
 
-  const effectiveConcPerMl = rawConc * (use_live_only ? viability / 100 : 1);
+  const effectiveConcPerMl = rawConc * (liveBasis ? viability / 100 : 1);
   const cellsPerUl = effectiveConcPerMl / 1000;
   const cellsToLoad = eff > 0 ? Math.round(targetRecovery / eff) : 0;
-  const estimatedMultipletPct = round((targetRecovery / 1000) * presetCfg.multiplet_pct_per_1k, 2);
+  const availableCells = cellsPerUl * stockVolUl;
+  // Dead cells ride along when the volume is set by viable cells; otherwise every counted cell is in cellsToLoad.
+  const totalPerCounted = liveBasis ? (viability > 0 ? 100 / viability : null) : 1;
+  const totalCellsToLoad = totalPerCounted === null ? null : Math.round(cellsToLoad * totalPerCounted);
+  const multipletPct = (targetRecovery / 1000) * presetCfg.multiplet_pct_per_1k;
+  const win = chromiumWindow(presetCfg, targetRecovery);
+  const windowLabel = `${formatCount(win.min)} to ${formatCount(win.max)} cells/µL`;
+  const cellWord = liveBasis ? "viable cells" : "cells";
 
   const warnings = [];
-  if (viability < 70) {
+  if (viability === null) {
     warnings.push(
-      `Viability is ${round(viability, 1)}% (< 70% threshold). Low viability elevates ambient RNA and degrades 10x single-cell library quality.`
+      "Viability unknown (grayscale image); verify >=70% viability before loading 10x Chromium."
     );
+  } else {
+    if (viability < 70) {
+      warnings.push(
+        `Critical: viability is ${round(viability, 1)}% (< 70% threshold). Low viability elevates ambient RNA and degrades 10x single-cell library quality; remove dead cells before loading.`
+      );
+    }
+    if (viability < 90 && viability > 0) {
+      warnings.push(
+        liveBasis
+          ? `Viability is ${round(viability, 1)}% (< 90%): dead cells raise the total loaded to ${formatCount(totalCellsToLoad)}, so the actual multiplet rate can reach ~${round(multipletPct * totalPerCounted, 1)}% instead of ~${round(multipletPct, 1)}%.`
+          : `Viability is ${round(viability, 1)}% (< 90%): only ~${formatCount((cellsToLoad * viability) / 100)} of ${formatCount(cellsToLoad)} loaded cells are viable. Dead cells still form multiplets, so loading more to compensate increases the actual multiplet rate.`
+      );
+    }
   }
   if (targetRecovery > presetCfg.max_recommended_recovery) {
     warnings.push(
-      `Target recovery (${Math.round(targetRecovery).toLocaleString("en-US")}) exceeds standard ${presetCfg.name} guideline (${presetCfg.max_recommended_recovery.toLocaleString("en-US")}).`
+      `Target recovery (${formatCount(targetRecovery)}) exceeds standard ${presetCfg.name} guideline (${formatCount(presetCfg.max_recommended_recovery)}).`
     );
   }
 
-  if (cellsPerUl <= 0 || eff <= 0 || maxVolUl <= 0 || cellsToLoad <= 0) {
-    if (cellsPerUl <= 0) warnings.push("Effective cell concentration is 0 cells/uL.");
-    if (eff <= 0) warnings.push("Capture efficiency must be greater than 0.");
-    if (maxVolUl <= 0) warnings.push("Max sample volume must be greater than 0 uL.");
+  const result = (fields) => {
+    const { text, ...rest } = fields;
     return {
       preset: presetCfg.id,
       preset_name: presetCfg.name,
+      diluent: presetCfg.diluent,
       cells_per_ul: round(cellsPerUl, 3),
       cells_to_load: cellsToLoad,
-      cell_suspension_ul: 0,
-      water_ul: round(Math.max(0, maxVolUl), 3),
+      total_cells_to_load: totalCellsToLoad,
+      available_cells: Math.round(availableCells),
+      stock_volume_ul: round(stockVolUl, 3),
+      cell_suspension_ul: null,
+      diluent_ul: null,
+      water_ul: null,
       max_sample_volume_ul: round(maxVolUl, 3),
+      max_cell_plus_diluent_ul: round(maxVolUl, 3),
       feasible: false,
-      recommended_action: "concentrate",
-      recommended_dilution_factor: null,
-      recommended_concentration_factor: null,
-      recommended_resuspend_volume_ul: 0,
-      optimal_window_cells_per_ul: [optMin, optMax],
-      estimated_multiplet_pct: estimatedMultipletPct,
+      recommended_action: "insufficient",
+      needs_adjustment: false,
+      adjusted_concentration_cells_per_ul: null,
+      adjusted_cell_suspension_ul: null,
+      adjusted_diluent_ul: null,
+      recommended_dilution_factor: 1,
+      recommended_concentration_factor: 1,
+      recommended_resuspend_volume_ul: null,
+      recommended_buffer_to_add_ul: null,
+      optimal_window_cells_per_ul: [win.min, win.max],
+      estimated_multiplet_pct: round(multipletPct, 2),
+      ...rest,
       warnings,
-      recommendation_text: "Cannot load 0 cells/uL. Recount or concentrate the suspension.",
+      guidance: text,
+      recommendation_text: text,
     };
-  }
-
-  const rawCellVolUl = cellsToLoad / cellsPerUl;
-  const cellVolUl = round(rawCellVolUl, 3);
-  const feasible = rawCellVolUl <= maxVolUl + 1e-9 && rawCellVolUl >= minPipetteUl - 1e-9;
-  const waterUl = rawCellVolUl <= maxVolUl ? round(Math.max(0, maxVolUl - rawCellVolUl), 3) : 0;
-
-  let recommendedAction = "ready";
-  let dilutionFactor = 1;
-  let concentrationFactor = 1;
-  let resuspendVolumeUl = null;
-  let recommendationText = "";
-
-  if (rawCellVolUl > maxVolUl + 1e-9 || cellsPerUl < optMin) {
-    recommendedAction = "concentrate";
-    const neededConcPerUl = Math.max(optTarget, Math.ceil(cellsToLoad / maxVolUl));
-    concentrationFactor = round(neededConcPerUl / cellsPerUl, 2);
-    // Resuspend total cells in current_volume_ml to reach neededConcPerUl
-    const totalCellsInSample = effectiveConcPerMl * currentVolMl;
-    resuspendVolumeUl = round(totalCellsInSample / neededConcPerUl, 2);
-
-    if (rawCellVolUl > maxVolUl + 1e-9) {
-      warnings.push(
-        `Required cell suspension (${round(rawCellVolUl, 1)} uL) exceeds max sample volume (${round(maxVolUl, 1)} uL).`
-      );
-    }
-    if (cellsPerUl < optMin) {
-      warnings.push(
-        `Stock concentration (${round(cellsPerUl, 1)} cells/uL) is below the optimal ${optMin} to ${optMax.toLocaleString("en-US")} cells/uL window.`
-      );
-    }
-    recommendationText = `Concentrate ${concentrationFactor}x: spin down ${round(currentVolMl, 2)} mL and resuspend pellet in ${resuspendVolumeUl} uL to reach ${neededConcPerUl.toLocaleString("en-US")} cells/uL.`;
-  } else if (rawCellVolUl < minPipetteUl - 1e-9 || cellsPerUl > optMax) {
-    recommendedAction = "dilute";
-    const targetConcPerUl = Math.min(optTarget, Math.floor(cellsToLoad / minPipetteUl));
-    const safeTarget = Math.max(100, targetConcPerUl);
-    dilutionFactor = round(cellsPerUl / safeTarget, 2);
-
-    if (rawCellVolUl < minPipetteUl - 1e-9) {
-      warnings.push(
-        `Required cell suspension (${round(rawCellVolUl, 2)} uL) is below the ${minPipetteUl.toFixed(1)} uL minimum accurate pipetting volume.`
-      );
-    }
-    if (cellsPerUl > optMax) {
-      warnings.push(
-        `Stock concentration (${round(cellsPerUl, 1)} cells/uL) exceeds the optimal ${optMin} to ${optMax.toLocaleString("en-US")} cells/uL window.`
-      );
-    }
-    const bufferParts = round(Math.max(0, dilutionFactor - 1), 2);
-    recommendationText = `Dilute ${dilutionFactor}x (1 part cells + ${bufferParts} parts buffer/media) to bring stock near ${safeTarget.toLocaleString("en-US")} cells/uL.`;
-  } else {
-    recommendedAction = "ready";
-    recommendationText = `Ready to load: mix ${round(cellVolUl, 1)} uL cell suspension + ${round(waterUl, 1)} uL water (${cellsToLoad.toLocaleString("en-US")} cells loaded).`;
-  }
-
-  return {
-    preset: presetCfg.id,
-    preset_name: presetCfg.name,
-    cells_per_ul: round(cellsPerUl, 3),
-    cells_to_load: cellsToLoad,
-    cell_suspension_ul: cellVolUl,
-    water_ul: waterUl,
-    max_sample_volume_ul: round(maxVolUl, 3),
-    feasible,
-    recommended_action: recommendedAction,
-    recommended_dilution_factor: recommendedAction === "dilute" ? dilutionFactor : 1,
-    recommended_concentration_factor: recommendedAction === "concentrate" ? concentrationFactor : 1,
-    recommended_resuspend_volume_ul: resuspendVolumeUl,
-    optimal_window_cells_per_ul: [optMin, optMax],
-    estimated_multiplet_pct: estimatedMultipletPct,
-    warnings,
-    recommendation_text: recommendationText,
   };
+
+  const inputProblems = [];
+  if (cellsPerUl <= 0) inputProblems.push("Effective cell concentration is 0 cells/µL.");
+  if (eff <= 0) inputProblems.push("Capture efficiency must be greater than 0.");
+  if (maxVolUl <= 0) inputProblems.push("Max sample volume must be greater than 0 µL.");
+  if (eff > 0 && cellsToLoad <= 0) inputProblems.push("Target recovery must be greater than 0 cells.");
+  if (stockVolUl <= 0) inputProblems.push("Stock volume must be greater than 0 µL.");
+  if (inputProblems.length) {
+    warnings.push(...inputProblems);
+    return result({ text: `Cannot calculate loading: ${inputProblems[0]}` });
+  }
+
+  // Volumes for one reaction from a stock at the given concentration.
+  const volumesAt = (concPerUl) => {
+    const raw = cellsToLoad / concPerUl;
+    return { raw, cells: round(raw, 1), diluent: round(Math.max(0, maxVolUl - raw), 1) };
+  };
+  const diluentInline = presetCfg.diluent === "PBS" ? "PBS" : "nuclease-free water";
+  const waterCaution = presetCfg.diluent === "PBS" ? "" : " DO NOT add water directly to cells.";
+  const warnLowTransfer = (rawUl) => {
+    if (rawUl < LOW_TRANSFER_VOLUME_UL - 1e-9) {
+      warnings.push(
+        `Cell suspension transfer (${round(rawUl, 2)} µL) is below ${LOW_TRANSFER_VOLUME_UL.toFixed(1)} µL; pipetting variability may shift the number of cells loaded.`
+      );
+    }
+  };
+
+  const stock = volumesAt(cellsPerUl);
+
+  if (availableCells < cellsToLoad * (1 - 1e-9)) {
+    const maxRecovery = Math.floor(availableCells * eff);
+    warnings.push(
+      `Insufficient cells: ${formatCount(availableCells)} ${cellWord} in ${round(stockVolUl, 1)} µL stock, ${formatCount(cellsToLoad)} needed (${round(stock.raw, 1)} µL at the current concentration).`
+    );
+    return result({
+      text: `Insufficient cells: the stock holds ${formatCount(availableCells)} ${cellWord} but ${formatCount(cellsToLoad)} are needed. Lower target recovery to ${formatCount(maxRecovery)} or less, or collect more cells.`,
+    });
+  }
+
+  // The fewest cells/µL that still fits the reaction; only matters above the window for very high targets.
+  const minLoadableConc = Math.ceil(cellsToLoad / maxVolUl - 1e-9);
+  // One goal for both directions: the window target, eased toward the window minimum when that keeps the transfer
+  // above the pipetting minimum. Never outside the window just to gain volume.
+  const goalConc = Math.max(win.min, minLoadableConc, Math.min(win.target, Math.floor(cellsToLoad / minPipetteUl)));
+  const upperConc = Math.max(win.max, minLoadableConc);
+  const exceedsVolume = stock.raw > maxVolUl + 1e-9;
+
+  if (exceedsVolume || cellsPerUl < win.min) {
+    if (exceedsVolume) {
+      warnings.push(
+        `Required cell suspension (${round(stock.raw, 1)} µL) exceeds max sample volume (${round(maxVolUl, 1)} µL).`
+      );
+    }
+    if (cellsPerUl < win.min) {
+      warnings.push(`Stock concentration (${round(cellsPerUl, 1)} cells/µL) is below the optimal ${windowLabel} window.`);
+    }
+
+    // The pellet cannot be resuspended in less than its own dead volume.
+    const resuspendUl = Math.max(availableCells / goalConc, deadVolUl);
+    const reachableConc = availableCells / resuspendUl;
+    if (reachableConc < minLoadableConc || reachableConc <= cellsPerUl) {
+      warnings.push(
+        `Pellet dead volume (${round(deadVolUl, 1)} µL) limits the resuspended stock to ${round(reachableConc, 1)} cells/µL.`
+      );
+      return result({
+        text: `Insufficient cells to concentrate: ${formatCount(availableCells)} ${cellWord} in ${round(deadVolUl, 1)} µL pellet dead volume reach only ${formatCount(reachableConc)} cells/µL. Collect more cells, reduce residual supernatant, or lower target recovery.`,
+      });
+    }
+    if (reachableConc < win.min) {
+      warnings.push(
+        `Pellet dead volume (${round(deadVolUl, 1)} µL) limits the resuspended stock to ${round(reachableConc, 1)} cells/µL, below the optimal window.`
+      );
+    }
+    if (availableCells < cellsToLoad * SPIN_LOSS_FACTOR) {
+      warnings.push(
+        `Spin loss risk: ${formatCount(availableCells)} ${cellWord} is less than ${SPIN_LOSS_FACTOR}x the ${formatCount(cellsToLoad)} needed; losses during centrifugation may leave too few cells.`
+      );
+    }
+
+    const adjusted = volumesAt(reachableConc);
+    warnLowTransfer(adjusted.raw);
+    const factor = round(reachableConc / cellsPerUl, 2);
+    const bufferUl = round(resuspendUl - deadVolUl, 1);
+    const pelletStep =
+      deadVolUl > 0
+        ? `add ${bufferUl.toFixed(1)} µL ${CELL_STOCK_BUFFER} to the pellet (${round(deadVolUl, 1)} µL residual, ${round(resuspendUl, 1)} µL final)`
+        : `resuspend pellet in ${bufferUl.toFixed(1)} µL ${CELL_STOCK_BUFFER}`;
+    return result({
+      feasible: !exceedsVolume,
+      recommended_action: "concentrate",
+      needs_adjustment: true,
+      adjusted_concentration_cells_per_ul: round(reachableConc, 1),
+      adjusted_cell_suspension_ul: adjusted.cells,
+      adjusted_diluent_ul: adjusted.diluent,
+      recommended_concentration_factor: factor,
+      recommended_resuspend_volume_ul: round(resuspendUl, 2),
+      recommended_buffer_to_add_ul: bufferUl,
+      text: `Concentrate ${factor}x: spin down ${round(stockVolUl / 1000, 3)} mL and ${pelletStep}. After concentrating to ${formatCount(reachableConc)} cells/µL (recount to confirm): add ${adjusted.diluent.toFixed(1)} µL ${diluentInline} to Master Mix, then add ${adjusted.cells.toFixed(1)} µL cells.${waterCaution}`,
+    });
+  }
+
+  const belowPipette = stock.raw < minPipetteUl - 1e-9 && cellsPerUl > goalConc;
+
+  if (belowPipette || cellsPerUl > upperConc) {
+    if (belowPipette) {
+      warnings.push(
+        `Required cell suspension (${round(stock.raw, 2)} µL) is below the ${minPipetteUl.toFixed(1)} µL minimum accurate pipetting volume.`
+      );
+    }
+    if (cellsPerUl > upperConc) {
+      warnings.push(`Stock concentration (${round(cellsPerUl, 1)} cells/µL) exceeds the optimal ${windowLabel} window.`);
+    }
+    const adjusted = volumesAt(goalConc);
+    warnLowTransfer(adjusted.raw);
+    const factor = round(cellsPerUl / goalConc, 2);
+    return result({
+      feasible: !belowPipette,
+      recommended_action: "dilute",
+      needs_adjustment: true,
+      adjusted_concentration_cells_per_ul: goalConc,
+      adjusted_cell_suspension_ul: adjusted.cells,
+      adjusted_diluent_ul: adjusted.diluent,
+      recommended_dilution_factor: factor,
+      text: `Dilute ${factor}x with ${CELL_STOCK_BUFFER} (1 part cells + ${round(factor - 1, 2)} parts buffer). After diluting to ${formatCount(goalConc)} cells/µL (recount to confirm): add ${adjusted.diluent.toFixed(1)} µL ${diluentInline} to Master Mix, then add ${adjusted.cells.toFixed(1)} µL cells.${waterCaution}`,
+    });
+  }
+
+  warnLowTransfer(stock.raw);
+  return result({
+    cell_suspension_ul: stock.cells,
+    diluent_ul: stock.diluent,
+    water_ul: stock.diluent,
+    feasible: true,
+    recommended_action: "ready",
+    text: `Add ${stock.diluent.toFixed(1)} µL ${diluentInline} to Master Mix${waterCaution ? " first" : ""}, then add ${stock.cells.toFixed(1)} µL cell suspension.${waterCaution} Loads ${formatCount(cellsToLoad)} ${cellWord}.`,
+  });
 }
 
 // ---------- 3. Automatic Passage Doubling Time (Td) & Growth Curves ----------
 
+// Only explicitly labelled tokens are stripped. Bare numbers and single letters are part of many cell line
+// names (MCF-7, PC-3, T24, Schneider S2) and must keep lines apart.
+const ISO_DATE = "(?:19|20)\\d{2}[-_]?(?:0[1-9]|1[0-2])[-_]?(?:0[1-9]|[12]\\d|3[01])";
+const LABELLED_TOKEN = `(?:(?!p53$|p53\\))(?:p|pass|passage)\\s*#?\\d+|(?:rep|replicate)\\s*#?\\d+|day\\s*#?\\d+|\\d+\\s*(?:h|hr|hrs)|${ISO_DATE})`;
 const TRAILING_TOKEN_PATTERNS = [
-  // Parenthetical suffixes: "(P4)", "(Day 2)", "(rep 1)", "(48h)", "(01)"
-  /\s*\((?:(?:p|pass|passage|d|day|t|rep|r|sample|s)\s*#?\s*\d+|\d+\s*(?:h|hr|hrs|d)|\d+)\s*\)$/i,
-  // ISO or compact date suffixes: "_2026-12-22", "_20261222"
-  /[\s_\-.]+(?:\d{4}[-_]?\d{2}[-_]?\d{2})$/,
-  // Passage suffixes: "_P4", "-p12", " pass 3", "_passage2"
-  /[\s_\-.]+(?:p|pass|passage)\s*#?\d+$/i,
-  // Day / timepoint suffixes: "_D2", "_Day3", "_T24", "_48h", "_24hr"
-  /[\s_\-.]+(?:(?:d|day|t)\s*\d+|\d+\s*(?:h|hr|hrs))$/i,
-  // Replicate / flask / well suffixes: "_rep1", "_R2", "_flask3", "_well2"
-  /[\s_\-.]+(?:rep|replicate|r|sample|s|flask|well|plate)\s*#?\d+$/i,
-  // Trailing numeric index: "_01", "-2", " #3"
-  /[\s_\-.#]+\d+$/,
+  // Parenthetical: "(P4)", "(Day 2)", "(rep 1)", "(48h)"
+  new RegExp(`\\s*\\(${LABELLED_TOKEN}\\)$`, "i"),
+  // Delimited: "_P12", " rep2", "_Day3", "_48h", "_2026-12-22"
+  new RegExp(`[\\s_\\-.]+${LABELLED_TOKEN}$`, "i"),
 ];
+// Zero-padded photo index: "_01" to "_09". "_10" is left alone because it could be MCF_10.
+const PADDED_INDEX = /_0\d$/;
+// "Clone_01" and "Clone_02" are different biology, not repeat counts.
+const IDENTITY_STEM = /(?:^|[\s_\-.])(?:clone|donor|patient|subject|mouse|animal|line|sample|well|plate|flask|tube|condition|group)$/i;
+// Names assigned by the app or a camera say nothing about which culture was counted.
+const AUTO_NAME = /^(?:(?:capture|photo|sample)(?:[\s_\-]*\d.*|_.*)?|(?:img|image|dsc|dscn|pxl)[\s_\-]*\d.*|untitled)$/i;
+
+const REPLICATE_WINDOW_HOURS = 1;
+const SPLIT_RATIO_NOTE = "Enter split ratio to compute doubling time across passages";
 
 /**
- * Strips trailing passage, day, timepoint, replicate, date, or numeric index suffixes
+ * Strips trailing labelled passage, replicate, day, hour or date tokens, and a zero-padded "_01" index,
  * to group longitudinal counts belonging to the same cell line.
  *
  * Examples:
- * - "HEK293_01" -> "HEK293"
- * - "HeLa_P4_rep2" -> "HeLa"
- * - "CHO-K1_Day3" -> "CHO-K1"
+ * - "HEK293_01" → "HEK293"
+ * - "HeLa_P4_rep2" → "HeLa"
+ * - "CHO-K1_Day3" → "CHO-K1"
+ * - "MCF-7", "MCF-10", "Clone_1" and "Donor 2" are unchanged
  */
 export function normalizeCellLinePrefix(name) {
   const raw = String(name ?? "").trim();
@@ -411,69 +583,141 @@ export function normalizeCellLinePrefix(name) {
         changed = true;
       }
     }
+    const stem = current.replace(PADDED_INDEX, "").trim();
+    if (stem && stem !== current && !IDENTITY_STEM.test(stem)) {
+      current = stem;
+      changed = true;
+    }
   }
-  return current || raw;
+  return current;
 }
 
-function extractRecordMetrics(record, useLiveOnly) {
+function passageNumber(name) {
+  const m = /(?:^|[\s_\-.(])(?:p|pass|passage)\s*#?(\d+)(?=$|[\s_\-.)])/i.exec(name);
+  return m ? Number(m[1]) : null;
+}
+
+function firstPositive(...values) {
+  for (const v of values) {
+    if (v !== undefined && v !== null) return finiteNumber(v, 0) > 0 ? Number(v) : null;
+  }
+  return null;
+}
+
+function extractRecordMetrics(record) {
   const summary = record?.analysis?.summary || record?.summary || {};
-  const rawConc = finiteNumber(
-    summary.concentration_per_ml !== undefined ? summary.concentration_per_ml : record?.concentration_per_ml,
-    NaN
-  );
-  const viabilityAvailable =
-    summary.viability_available !== undefined
-      ? Boolean(summary.viability_available)
-      : summary.viability_percent !== undefined || record?.viability_percent !== undefined;
-  const rawViab = finiteNumber(
-    summary.viability_percent !== undefined ? summary.viability_percent : record?.viability_percent,
-    NaN
-  );
-  const viability = viabilityAvailable && Number.isFinite(rawViab) ? clamp(rawViab, 0, 100) : null;
+  const totalConc = finiteNumber(summary.concentration_per_ml ?? record?.concentration_per_ml ?? NaN, NaN);
+  const viability =
+    summary.fluorescence || summary.viability_available === false
+      ? null
+      : optionalPercent(summary.viability_percent ?? record?.viability_percent);
+  const sources = [record, record?.metadata, record?.analysis, summary];
 
-  const conc =
-    Number.isFinite(rawConc) && rawConc > 0
-      ? useLiveOnly && viability !== null
-        ? rawConc * (viability / 100)
-        : rawConc
-      : NaN;
+  return {
+    totalConc,
+    viability,
+    // null means "not recorded", which is different from an explicit 1 ("not split")
+    splitRatio: firstPositive(...sources.map((s) => s?.split_ratio)),
+    seededConc: firstPositive(...sources.map((s) => s?.seeded_concentration_per_ml)),
+  };
+}
 
-  const splitRaw =
-    record?.split_ratio ??
-    record?.metadata?.split_ratio ??
-    record?.analysis?.split_ratio ??
-    summary.split_ratio ??
-    null;
-  const splitRatio = splitRaw !== null && finiteNumber(splitRaw, 0) > 0 ? finiteNumber(splitRaw, 1) : 1;
+const mean = (values) => values.reduce((acc, v) => acc + v, 0) / values.length;
+const compatible = (a, b) => a === null || b === null || a === b;
 
-  const seededRaw =
-    record?.seeded_concentration_per_ml ??
-    record?.metadata?.seeded_concentration_per_ml ??
-    record?.analysis?.seeded_concentration_per_ml ??
-    summary.seeded_concentration_per_ml ??
-    null;
-  const seededConc = seededRaw !== null && finiteNumber(seededRaw, 0) > 0 ? finiteNumber(seededRaw, 0) : null;
+/**
+ * Averages counts taken less than `windowHours` after the first one into a single timepoint. Counts that record
+ * a different passage, split or seeding density are kept apart: they are not replicates.
+ */
+function mergeReplicates(items, windowHours) {
+  const clusters = [];
+  for (const item of items) {
+    const c = clusters[clusters.length - 1];
+    if (
+      c &&
+      (item.ts - c.items[0].ts) / 3600000 < windowHours &&
+      compatible(c.passage, item.passage) &&
+      compatible(c.splitRatio, item.splitRatio) &&
+      compatible(c.seededConc, item.seededConc)
+    ) {
+      c.items.push(item);
+      c.passage ??= item.passage;
+      c.splitRatio ??= item.splitRatio;
+      c.seededConc ??= item.seededConc;
+    } else {
+      clusters.push({
+        items: [item],
+        passage: item.passage,
+        splitRatio: item.splitRatio,
+        seededConc: item.seededConc,
+      });
+    }
+  }
+  return clusters.map((c) => {
+    const first = c.items[0];
+    const viabs = c.items.map((i) => i.viability).filter((v) => v !== null);
+    const ts = mean(c.items.map((i) => i.ts));
+    return {
+      ...c,
+      ids: c.items.map((i) => i.rec.id ?? null),
+      displayName: first.displayName,
+      ts,
+      createdAt: c.items.length === 1 ? first.rec.created_at : new Date(ts).toISOString(),
+      conc: mean(c.items.map((i) => i.conc)),
+      viability: viabs.length ? mean(viabs) : null,
+    };
+  });
+}
 
-  return { conc, viability, splitRatio, seededConc };
+/**
+ * True when counts go up and down in a way that only unrecorded passaging explains: a rise after a drop, a drop
+ * of 2x or more, or a culture hovering within one doubling. A growth curve with a small lag-phase dip or a
+ * plateau is not flagged.
+ */
+function looksPassaged(timepoints) {
+  let rose = false;
+  let dropped = false;
+  let realDrop = false;
+  let sawtooth = false;
+  let bigDrop = false;
+  for (let i = 1; i < timepoints.length; i++) {
+    if (timepoints[i].splitRatio !== null || timepoints[i].seededConc !== null) continue;
+    const ratio = timepoints[i].conc / timepoints[i - 1].conc;
+    if (ratio > 1) {
+      rose = true;
+      if (realDrop) sawtooth = true;
+    } else if (ratio < 1) {
+      dropped = true;
+      if (rose || ratio < 0.8) realDrop = true;
+      if (ratio <= 0.5) bigDrop = true;
+    }
+  }
+  if (!rose || !dropped) return false;
+  const concs = timepoints.map((t) => t.conc);
+  return sawtooth || bigDrop || Math.max(...concs) / Math.min(...concs) < 2;
 }
 
 /**
  * Turns saved CytoCount History records into grouped growth curves, doubling times (Td),
  * and cumulative population doublings (PD).
  *
+ * Counts within 1 h are averaged into one timepoint, so `count` is timepoints and `record_count` is records.
+ * Td is null when there is no net growth or when an unrecorded split makes it unknowable; `notes` says why.
+ *
  * @param {Array<object>} historyRecords - Saved CytoCount sample records.
  * @param {object} [options]
  * @param {string} [options.prefix=""] - Optional cell-line prefix filter.
  * @param {number} [options.min_interval_hours=1] - Minimum interval (hours) for Td calculation.
- * @param {boolean} [options.use_live_only=false] - Multiply concentration by viability when true.
+ * @param {boolean} [options.use_live_only=true] - Use viable concentration when every count in a series has viability.
  */
 export function computeGrowthAnalytics(historyRecords, options = {}) {
   const records = Array.isArray(historyRecords) ? historyRecords : [];
   const prefixFilter = String(options.prefix || "").trim().toLowerCase();
   const minIntervalHours = Math.max(0, finiteNumber(options.min_interval_hours, 1));
-  const useLiveOnly = Boolean(options.use_live_only);
+  const useLiveOnly = options.use_live_only !== false;
 
   const grouped = new Map();
+  let autoNamedCount = 0;
 
   for (let idx = 0; idx < records.length; idx++) {
     const rec = records[idx];
@@ -481,10 +725,14 @@ export function computeGrowthAnalytics(historyRecords, options = {}) {
     const ts = Date.parse(rec.created_at);
     if (!Number.isFinite(ts)) continue;
 
-    const metrics = extractRecordMetrics(rec, useLiveOnly);
-    if (!Number.isFinite(metrics.conc) || metrics.conc <= 0) continue;
+    const metrics = extractRecordMetrics(rec);
+    if (!Number.isFinite(metrics.totalConc) || metrics.totalConc <= 0) continue;
 
     const displayName = String(rec.name || "Untitled").trim() || "Untitled";
+    if (AUTO_NAME.test(displayName)) {
+      autoNamedCount += 1;
+      continue;
+    }
     const normPrefix = normalizeCellLinePrefix(displayName);
     const key = normPrefix.toLowerCase();
 
@@ -503,6 +751,7 @@ export function computeGrowthAnalytics(historyRecords, options = {}) {
       ts,
       idx,
       displayName,
+      passage: passageNumber(displayName),
       ...metrics,
     });
   }
@@ -512,16 +761,36 @@ export function computeGrowthAnalytics(historyRecords, options = {}) {
   const seriesList = [];
 
   for (const group of grouped.values()) {
-    group.items.sort((a, b) => a.ts - b.ts || a.idx - b.idx);
-    const t0 = group.items[0].ts;
+    const notes = [];
+
+    // One basis per series: comparing a viable count with a total count would fake growth.
+    const withViability = group.items.filter((i) => i.viability !== null).length;
+    const liveBasis = useLiveOnly && withViability === group.items.length;
+    if (useLiveOnly && withViability > 0 && !liveBasis) {
+      notes.push("Some counts have no viability; growth uses total cells");
+    }
+    const items = group.items
+      .map((i) => ({ ...i, conc: liveBasis ? (i.totalConc * i.viability) / 100 : i.totalConc }))
+      .filter((i) => i.conc > 0)
+      .sort((a, b) => a.ts - b.ts || a.idx - b.idx);
+    if (items.length < group.items.length) {
+      notes.push(`${group.items.length - items.length} count(s) with 0 viable cells left out`);
+    }
+    if (!items.length) continue;
+
+    const timepoints = mergeReplicates(items, REPLICATE_WINDOW_HOURS);
+    const passaged = looksPassaged(timepoints);
+    const t0 = timepoints[0].ts;
     const points = [];
     const intervals = [];
     const seriesTds = [];
     const seriesViabs = [];
     let cumulativePd = 0;
+    let needsSplit = false;
+    let noGrowth = false;
 
-    for (let i = 0; i < group.items.length; i++) {
-      const item = group.items[i];
+    for (let i = 0; i < timepoints.length; i++) {
+      const item = timepoints[i];
       const tHours = (item.ts - t0) / 3600000;
       const log10Conc = Math.log10(item.conc);
 
@@ -531,34 +800,40 @@ export function computeGrowthAnalytics(historyRecords, options = {}) {
       let pd = 0;
 
       if (i > 0) {
-        const prev = group.items[i - 1];
+        const prev = timepoints[i - 1];
         dtHours = (item.ts - prev.ts) / 3600000;
 
         if (dtHours >= minIntervalHours) {
-          if (item.seededConc && item.seededConc > 0) {
-            fold = item.conc / item.seededConc;
-          } else {
-            fold = (item.conc / prev.conc) * (item.splitRatio || 1);
-          }
+          const recorded = item.splitRatio !== null || item.seededConc !== null;
+          const newPassage = prev.passage !== null && item.passage !== null && item.passage > prev.passage;
+          fold = item.seededConc !== null ? item.conc / item.seededConc : (item.conc / prev.conc) * (item.splitRatio ?? 1);
 
-          if (fold > 1) {
-            tdHours = (dtHours * Math.LN2) / Math.log(fold);
-            seriesTds.push(tdHours);
-            allTds.push(tdHours);
+          if (!recorded && (passaged || (newPassage && fold < 2))) {
+            // The dilution between these counts is unknown, so neither Td nor PD can be derived.
+            needsSplit = true;
+            fold = null;
+            pd = null;
+          } else {
+            if (fold > 1) {
+              tdHours = (dtHours * Math.LN2) / Math.log(fold);
+              seriesTds.push(tdHours);
+            } else {
+              noGrowth = true;
+            }
+            pd = Math.log2(fold);
+            cumulativePd += pd;
           }
-          pd = fold > 0 ? Math.log2(fold) : 0;
-          cumulativePd += pd;
 
           intervals.push({
-            from_id: prev.rec.id ?? null,
-            to_id: item.rec.id ?? null,
+            from_id: prev.ids[0],
+            to_id: item.ids[0],
             from_label: prev.displayName,
             to_label: item.displayName,
             dt_hours: round(dtHours, 4),
             split_ratio: item.splitRatio,
-            fold: round(fold, 4),
+            fold: fold !== null ? round(fold, 4) : null,
             doubling_time_hours: tdHours !== null ? round(tdHours, 4) : null,
-            population_doublings: round(pd, 4),
+            population_doublings: pd !== null ? round(pd, 4) : null,
             cumulative_pd: round(cumulativePd, 4),
           });
         }
@@ -570,9 +845,11 @@ export function computeGrowthAnalytics(historyRecords, options = {}) {
       }
 
       points.push({
-        id: item.rec.id ?? null,
+        id: item.ids[0],
+        record_ids: item.ids,
+        replicate_count: item.ids.length,
         label: item.displayName,
-        created_at: item.rec.created_at,
+        created_at: item.createdAt,
         t_hours: round(tHours, 4),
         dt_hours: round(dtHours, 4),
         concentration_per_ml: round(item.conc, 4),
@@ -582,26 +859,32 @@ export function computeGrowthAnalytics(historyRecords, options = {}) {
         fold: fold !== null ? round(fold, 4) : null,
         td_hours: tdHours !== null ? round(tdHours, 4) : null,
         doubling_time_hours: tdHours !== null ? round(tdHours, 4) : null,
-        population_doublings: round(pd, 4),
+        population_doublings: pd !== null ? round(pd, 4) : null,
         cumulative_pd: round(cumulativePd, 4),
       });
     }
 
+    if (needsSplit) notes.push(SPLIT_RATIO_NOTE);
+    if (noGrowth) notes.push("No net growth in at least one interval; doubling time not calculated there");
+
     const lastPt = points[points.length - 1];
-    const medTd = median(seriesTds);
-    const meanViab = seriesViabs.length
-      ? seriesViabs.reduce((acc, v) => acc + v, 0) / seriesViabs.length
-      : null;
+    // A culture that lost cells overall has no meaningful doubling time, even if one interval rose.
+    const medTd = cumulativePd > 0 ? median(seriesTds) : null;
+    if (medTd !== null) allTds.push(...seriesTds);
 
     seriesList.push({
       prefix: group.prefix,
       count: points.length,
+      record_count: items.length,
+      concentration_basis: liveBasis ? "viable" : "total",
       median_td_hours: medTd !== null ? round(medTd, 4) : null,
-      mean_viability_percent: meanViab !== null ? round(meanViab, 2) : null,
+      mean_viability_percent: seriesViabs.length ? round(mean(seriesViabs), 2) : null,
       total_span_hours: round(lastPt.t_hours, 4),
       total_cumulative_pd: round(cumulativePd, 4),
       latest_concentration_per_ml: lastPt.concentration_per_ml,
       latest_created_at: lastPt.created_at,
+      needs_split_ratio: needsSplit,
+      notes,
       points,
       intervals,
     });
@@ -615,18 +898,17 @@ export function computeGrowthAnalytics(historyRecords, options = {}) {
   });
 
   const overallMedianTd = median(allTds);
-  const overallMeanViab = allViabs.length
-    ? allViabs.reduce((acc, v) => acc + v, 0) / allViabs.length
-    : null;
   const maxSpan = seriesList.reduce((acc, s) => Math.max(acc, s.total_span_hours), 0);
 
   return {
     series: seriesList,
     series_count: seriesList.length,
-    total_records: seriesList.reduce((acc, s) => acc + s.count, 0),
+    total_records: seriesList.reduce((acc, s) => acc + s.record_count, 0),
+    excluded_auto_named: autoNamedCount,
     median_td_hours: overallMedianTd !== null ? round(overallMedianTd, 4) : null,
-    mean_viability_percent: overallMeanViab !== null ? round(overallMeanViab, 2) : null,
+    mean_viability_percent: allViabs.length ? round(mean(allViabs), 2) : null,
     total_span_hours: round(maxSpan, 4),
+    notes: [...new Set(seriesList.flatMap((s) => s.notes))],
     points: seriesList.length === 1 ? seriesList[0].points : [],
   };
 }

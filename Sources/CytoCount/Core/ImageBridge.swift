@@ -69,6 +69,24 @@ public enum ImageBridge {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
+    /// Converts a point in the unzoomed view to image pixels; nil outside the image (e.g. on the black bars).
+    public static func imagePoint(fromView point: CGPoint, fit: CGRect, imageSize: CGSize) -> CGPoint? {
+        guard fit.width > 0, fit.height > 0 else { return nil }
+        let x = (point.x - fit.minX) * imageSize.width / fit.width
+        let y = (point.y - fit.minY) * imageSize.height / fit.height
+        guard x >= 0, y >= 0, x < imageSize.width, y < imageSize.height else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    /// Nearest cell within `minRadiusPx` image pixels of its center, or within its own outline if larger.
+    public static func nearestCell(to point: CGPoint, in cells: [DetectedCell], minRadiusPx: Double) -> DetectedCell? {
+        cells
+            .map { (cell: $0, distance: hypot(Double(point.x) - $0.x, Double(point.y) - $0.y)) }
+            .filter { $0.distance <= max(minRadiusPx, $0.cell.radiusPx * 1.45) }
+            .min { $0.distance < $1.distance }?
+            .cell
+    }
+
     /// Renders clean annotated micrograph with live (emerald), dead (rose), and grid inclusion overlay.
     public static func renderAnnotated(base: UIImage, analysis: AnalysisResult) -> UIImage {
         let up = normalizedUp(base)
@@ -79,15 +97,28 @@ public enum ImageBridge {
             up.draw(in: CGRect(origin: .zero, size: up.size))
             let cg = ctx.cgContext
 
-            let cal = analysis.calibration
-            if cal.gridMode != .freeFOV && cal.gridWidthPx > 10 {
-                let rect = CGRect(x: cal.originX, y: cal.originY, width: cal.gridWidthPx, height: cal.gridHeightPx)
-                cg.setStrokeColor(UIColor.systemTeal.withAlphaComponent(0.75).cgColor)
-                cg.setLineWidth(max(2.0, up.size.width / 420.0))
-                cg.stroke(rect)
-            }
-
             let lw = max(2.0, up.size.width / 420.0)
+            let overlay = CountingOverlay(analysis: analysis)
+            cg.saveGState()
+            cg.setFillColor(UIColor.black.withAlphaComponent(0.35).cgColor)
+            cg.addPath(overlay.clipped)
+            cg.fillPath()
+            cg.setLineWidth(lw * 0.5)
+            cg.setStrokeColor(UIColor.systemGray.withAlphaComponent(0.7).cgColor)
+            cg.addPath(overlay.clipped)
+            cg.addPath(overlay.uncounted)
+            cg.strokePath()
+            cg.setLineWidth(lw)
+            cg.setStrokeColor(UIColor.systemRed.cgColor)
+            cg.setLineDash(phase: 0, lengths: [lw * 4, lw * 3])
+            cg.addPath(overlay.excluded)
+            cg.strokePath()
+            cg.setLineDash(phase: 0, lengths: [])
+            cg.setStrokeColor(UIColor.systemGreen.cgColor)
+            cg.addPath(overlay.included)
+            cg.strokePath()
+            cg.restoreGState()
+
             for cell in analysis.cells {
                 let r = max(4.5, cell.radiusPx)
                 let rect = CGRect(x: cell.x - r, y: cell.y - r, width: r * 2, height: r * 2)

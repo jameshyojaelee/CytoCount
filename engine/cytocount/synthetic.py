@@ -5,7 +5,7 @@ Simulates:
 - Neubauer Improved triple/single engraved ruling lines (1x1 mm single square or 3x3 mm full grid)
 - Realistic brightfield live cells (bright refractile center + dark Becke-line halo)
 - Trypan Blue dead cells (dark blue-stained interior with realistic indigo/cobalt chroma)
-- Touching cell doublets & triplets (clumps)
+- Touching cell doublets (clumps)
 - Circular microscope eyepiece vignette, uneven illumination gradient, camera tilt, sensor noise, and dust fibers
 """
 
@@ -248,16 +248,18 @@ def generate_hemocytometer_image(
     # 8) Optional circular eyepiece vignette (simulating iPhone held up to 10x eyepiece)
     if eyepiece_vignette:
         # Smooth circular aperture centered near image middle with slight offset
-        vx = nx - float(rng.uniform(-0.02, 0.02))
-        vy = ny - float(rng.uniform(-0.02, 0.02))
+        shift_x = float(rng.uniform(-0.02, 0.02))
+        shift_y = float(rng.uniform(-0.02, 0.02))
+        vx = nx - shift_x
+        vy = ny - shift_y
         vr = np.sqrt(vx * vx + vy * vy)
         aperture_r = 0.475
         vignette = 1.0 / (1.0 + np.exp((vr - aperture_r) * 55.0))
         img = img * vignette[..., None] + 0.02 * (1.0 - vignette[..., None])
-        # Keep only ground-truth cells clearly inside the eyepiece aperture
+        # Keep only ground-truth cells clearly inside the (shifted) eyepiece aperture
         gt = [
             g for g in gt
-            if np.hypot((g.x / width) - 0.5, (g.y / height) - 0.5) < (aperture_r - 0.03)
+            if np.hypot((g.x / width) - 0.5 - shift_x, (g.y / height) - 0.5 - shift_y) < (aperture_r - 0.03)
         ]
 
     # 9) Add realistic camera sensor noise

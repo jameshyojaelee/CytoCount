@@ -7,14 +7,17 @@ public struct BulkExportRecord: Sendable {
     public var operatorName: String
     public var timestamp: Date
     public var result: AnalysisResult
+    public var notes: String
 
     public init(
         result: AnalysisResult,
         sampleName: String,
         project: String = "",
         operatorName: String = "",
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        notes: String = ""
     ) {
+        self.notes = notes
         self.result = result
         self.sampleName = sampleName
         self.project = project
@@ -32,12 +35,21 @@ public enum ExportFormatter {
         return value
     }
 
+    /// User text that a spreadsheet would run as a formula gets a leading apostrophe. Numbers are left alone.
+    private static func plainText(_ value: String) -> String {
+        guard let first = value.unicodeScalars.first, "=+-@\t\r".unicodeScalars.contains(first), Double(value) == nil else {
+            return value
+        }
+        return "'" + value
+    }
+
+    /// Same columns and order as the Python and web engines.
     private static let summaryHeaders = [
         "timestamp_utc", "sample_name", "project", "operator", "chamber_type", "grid_mode",
-        "dilution_factor", "squares_counted", "counted_area_mm2", "included_live", "included_dead", "included_total",
+        "dilution_factor", "squares_counted", "counted_area_mm2", "is_partial_grid", "included_live", "included_dead", "included_total",
         "viability_percent", "mean_per_large_square", "concentration_cells_per_ml",
         "ci95_low_cells_per_ml", "ci95_high_cells_per_ml", "poisson_cv_percent",
-        "px_per_micron", "focus_score", "glare_ratio", "qc_status",
+        "px_per_micron", "focus_score", "glare_ratio", "qc_status", "chamber_depth_mm", "notes",
     ]
 
     private static func summaryFields(_ record: BulkExportRecord) -> [String] {
@@ -45,16 +57,17 @@ public enum ExportFormatter {
         let q = record.result.quality
         return [
             ISO8601DateFormatter().string(from: record.timestamp),
-            record.sampleName,
-            record.project,
-            record.operatorName,
+            plainText(record.sampleName),
+            plainText(record.project),
+            plainText(record.operatorName),
             s.chamberType.rawValue,
             s.gridMode.rawValue,
             String(format: "%.2f", s.dilutionFactor),
             String(s.squaresCounted),
             String(format: "%.4f", s.countedAreaMm2),
-            String(s.includedLive),
-            String(s.includedDead),
+            s.isPartialGrid ? "true" : "false",
+            s.viabilityAvailable ? String(s.includedLive) : "",
+            s.viabilityAvailable ? String(s.includedDead) : "",
             String(s.includedTotal),
             s.viabilityAvailable ? String(format: "%.2f", s.viabilityPercent) : "",
             String(format: "%.2f", s.meanPerLargeSquare),
@@ -66,6 +79,8 @@ public enum ExportFormatter {
             String(format: "%.2f", q.focusScore),
             String(format: "%.4f", q.glareRatio),
             q.status.rawValue,
+            String(format: "%.4f", record.result.params.effectiveDepthMm),
+            plainText(record.notes),
         ]
     }
 
@@ -74,31 +89,33 @@ public enum ExportFormatter {
         sampleName: String,
         project: String = "",
         operatorName: String = "",
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        notes: String = ""
     ) -> String {
         let record = BulkExportRecord(
-            result: result, sampleName: sampleName, project: project, operatorName: operatorName, timestamp: timestamp
+            result: result, sampleName: sampleName, project: project, operatorName: operatorName, timestamp: timestamp,
+            notes: notes
         )
         return summaryHeaders.joined(separator: ",") + "\n"
             + summaryFields(record).map(csvEscape).joined(separator: ",") + "\n"
     }
 
     /// RFC-4180 CSV (CRLF rows) with one header and one row per record, in input order.
-    /// Same columns as `summaryCSV`, plus the depth used and whether viability could be judged.
+    /// Same columns as `summaryCSV`, plus whether viability could be judged.
     public static func bulkSummaryCSV(records: [BulkExportRecord]) -> String {
-        let header = summaryHeaders + ["chamber_depth_mm", "viability_available"]
+        let header = summaryHeaders + ["viability_available"]
         let rows = records.map { record in
-            summaryFields(record) + [
-                String(format: "%.4f", record.result.params.effectiveDepthMm),
-                record.result.summary.viabilityAvailable ? "true" : "false",
-            ]
+            summaryFields(record) + [record.result.summary.viabilityAvailable ? "true" : "false"]
         }
         return ([header] + rows)
             .map { $0.map(csvEscape).joined(separator: ",") + "\r\n" }
             .joined()
     }
 
-    public static func detectionsCSV(cells: [DetectedCell]) -> String {
+    /// One row per cell. `label` is blank when live and dead cannot be told apart; leave `viabilityAvailable` nil to
+    /// infer that from the color of the cells.
+    public static func detectionsCSV(cells: [DetectedCell], viabilityAvailable: Bool? = nil) -> String {
+        let isLabeled = viabilityAvailable ?? !CountingEngine.areColorless(cells)
         let headers = [
             "cell_id", "x_px", "y_px", "radius_px", "diameter_um", "area_px",
             "circularity", "solidity", "label", "confidence", "square_index",
@@ -115,7 +132,7 @@ public enum ExportFormatter {
                 String(format: "%.1f", c.areaPx),
                 String(format: "%.3f", c.circularity),
                 String(format: "%.3f", c.solidity),
-                c.isLive ? "live" : "dead",
+                isLabeled ? (c.isLive ? "live" : "dead") : "",
                 String(format: "%.3f", c.confidence),
                 c.squareIndex.map(String.init) ?? "",
                 c.isIncluded ? "true" : "false",

@@ -1,5 +1,8 @@
+import CytoCountAudit
 import Foundation
-import Testing
+#if canImport(XCTest)
+import XCTest
+#endif
 @testable import CytoCountCore
 
 /// Ruling lines at the given pixel positions on both axes of a flat, bright field.
@@ -116,35 +119,35 @@ private func decodedWithout<T: Codable>(_ keys: [String], _ value: T) -> T? {
     return try? JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: json))
 }
 
-@Suite("CytoCountCore Engine")
-struct CytoCountCoreTests {
-    @Test("Blank control yields zero false positives and accurate auto-calibration")
-    func blankControl() {
+@objcMembers
+final class CytoCountCoreTests: XCTestCase {
+    /// Blank control yields zero false positives and accurate auto-calibration
+    func testBlankControl() {
         let slide = SyntheticMicrograph.generate(width: 640, height: 640, numLive: 0, numDead: 0, clumpPairs: 0, seed: 101)
         let result = CellDetector.analyze(image: slide.buffer, params: .standard10x)
-        #expect(result.cells.count == 0)
-        #expect(result.calibration.autoDetected)
+        XCTAssertTrue(result.cells.count == 0)
+        XCTAssertTrue(result.calibration.autoDetected)
         let scaleErr = abs(result.calibration.pxPerMicron - slide.pxPerMicron) / slide.pxPerMicron
-        #expect(scaleErr < 0.05)
+        XCTAssertTrue(scaleErr < 0.05)
     }
 
-    @Test("Standard 10x single square achieves high count and viability accuracy")
-    func standard10xDetectionAndViability() {
+    /// Standard 10x single square achieves high count and viability accuracy
+    func testStandard10xDetectionAndViability() {
         let slide = SyntheticMicrograph.generate(width: 640, height: 640, numLive: 24, numDead: 8, clumpPairs: 2, seed: 202)
         let result = CellDetector.analyze(image: slide.buffer, params: .standard10x)
 
         let gtCount = slide.groundTruth.count
-        #expect(result.cells.count >= Int(Double(gtCount) * 0.85))
-        #expect(result.cells.count <= Int(Double(gtCount) * 1.12))
+        XCTAssertTrue(result.cells.count >= Int(Double(gtCount) * 0.85))
+        XCTAssertTrue(result.cells.count <= Int(Double(gtCount) * 1.12))
 
         let gtLive = slide.groundTruth.filter(\.isLive).count
         let gtViab = 100.0 * Double(gtLive) / Double(gtCount)
-        #expect(abs(result.summary.viabilityPercent - gtViab) < 6.0)
-        #expect(result.quality.eyepieceVignetteDetected)
+        XCTAssertTrue(abs(result.summary.viabilityPercent - gtViab) < 6.0)
+        XCTAssertTrue(result.quality.eyepieceVignetteDetected)
     }
 
-    @Test("Zero-count selected squares are included in the mean")
-    func zeroCountSquaresIncluded() {
+    /// Zero-count selected squares are included in the mean
+    func testZeroCountSquaresIncluded() {
         let cal = GridCalibration(
             pxPerMicron: 1.0,
             gridMode: .fullGrid3mm,
@@ -160,22 +163,22 @@ struct CytoCountCoreTests {
         params.dilutionFactor = 2.0
         params.selectedSquares = [0, 2, 6, 8]
         let summary = CountingEngine.summarize(cells: &cells, calibration: cal, params: params, imageSize: (3000, 3000))
-        #expect(summary.squaresCounted == 4)
-        #expect(abs(summary.meanPerLargeSquare - 10.0) < 0.01)
-        #expect(abs(summary.concentrationPerML - 200_000.0) < 1.0)
+        XCTAssertTrue(summary.squaresCounted == 4)
+        XCTAssertTrue(abs(summary.meanPerLargeSquare - 10.0) < 0.01)
+        XCTAssertTrue(abs(summary.concentrationPerML - 200_000.0) < 1.0)
     }
 
-    @Test("Top/left border inclusion and bottom/right exclusion")
-    func inclusionRuleBorders() {
+    /// Top/left border inclusion and bottom/right exclusion
+    func testInclusionRuleBorders() {
         let cal = GridCalibration(pxPerMicron: 1.0, gridMode: .fullGrid3mm, originX: 50, originY: 50, gridWidthPx: 3000, gridHeightPx: 3000)
-        #expect(CountingEngine.mapToSquare(xPx: 50, yPx: 50, calibration: cal) == 0)
-        #expect(CountingEngine.mapToSquare(xPx: 1050, yPx: 50, calibration: cal) == 1)
-        #expect(CountingEngine.mapToSquare(xPx: 3050, yPx: 500, calibration: cal) == nil)
-        #expect(CountingEngine.mapToSquare(xPx: 500, yPx: 3050, calibration: cal) == nil)
+        XCTAssertTrue(CountingEngine.mapToSquare(xPx: 50, yPx: 50, calibration: cal) == 0)
+        XCTAssertTrue(CountingEngine.mapToSquare(xPx: 1050, yPx: 50, calibration: cal) == 1)
+        XCTAssertTrue(CountingEngine.mapToSquare(xPx: 3050, yPx: 500, calibration: cal) == nil)
+        XCTAssertTrue(CountingEngine.mapToSquare(xPx: 500, yPx: 3050, calibration: cal) == nil)
     }
 
-    @Test("Seeding calculator and RFC-4180 CSV export")
-    func seedingAndCSV() {
+    /// Seeding calculator and RFC-4180 CSV export
+    func testSeedingAndCSV() {
         let plan = CountingEngine.seedingPlan(
             concentrationPerML: 2_000_000,
             targetCellsPerWell: 200_000,
@@ -185,19 +188,19 @@ struct CytoCountCoreTests {
             useLiveOnly: true,
             viabilityPercent: 90
         )
-        #expect(plan.feasible)
-        #expect(abs((plan.cellSuspensionML + plan.freshMediaML) - plan.totalFinalVolumeML) < 1e-3)
+        XCTAssertTrue(plan.feasible)
+        XCTAssertTrue(abs((plan.cellSuspensionML + plan.freshMediaML) - plan.totalFinalVolumeML) < 1e-3)
 
         let slide = SyntheticMicrograph.generate(width: 480, height: 480, numLive: 8, numDead: 2, clumpPairs: 0, seed: 9)
         let res = CellDetector.analyze(image: slide.buffer, params: .standard10x)
         let csv = ExportFormatter.summaryCSV(result: res, sampleName: "HeLa, P3")
-        #expect(csv.contains("\"HeLa, P3\""))
+        XCTAssertTrue(csv.contains("\"HeLa, P3\""))
         let detCsv = ExportFormatter.detectionsCSV(cells: res.cells)
-        #expect(detCsv.contains("cell_id,x_px,y_px"))
+        XCTAssertTrue(detCsv.contains("cell_id,x_px,y_px"))
     }
 
-    @Test("Chamber depths and custom depth")
-    func chambers() {
+    /// Chamber depths and custom depth
+    func testChambers() {
         let depths: [(String, Double, Double)] = [
             ("neubauer_improved", 0.1, 1e4), ("burker", 0.1, 1e4), ("fuchs_rosenthal", 0.2, 5e3), ("burker_turk", 0.1, 1e4),
             ("malassez", 0.2, 5e3), ("makler", 0.01, 1e5), ("kova", 0.1, 1e4), ("countess_3", 0.1, 1e4),
@@ -212,29 +215,29 @@ struct CytoCountCoreTests {
             let params = DetectionParams(chamberType: chamber, dilutionFactor: 2, customDepthMm: customDepth)
             return CountingEngine.summarize(cells: &cells, calibration: cal, params: params, imageSize: (1000, 1000)).concentrationPerML
         }
-        #expect(
+        XCTAssertTrue(
             ChamberType.allCases.count == depths.count,
             "Every chamber type is covered"
         )
-        #expect(
+        XCTAssertTrue(
             depths.allSatisfy { raw, depth, factor in
                 guard let c = ChamberType(rawValue: raw) else { return false }
                 return c.depthMm == depth && c.depthMM == depth && near(concentration(c), 50 * factor * 2)
             },
             "Each chamber has the right raw value, depth and concentration (Makler 1e5, Malassez 5e3, Kova/Countess 3 1e4)"
         )
-        #expect(
+        XCTAssertTrue(
             near(concentration(.neubauerImproved, customDepth: 0.05), 50 * 2e4 * 2),
             "customDepthMm 0.05 replaces the chamber depth"
         )
-        #expect(
+        XCTAssertTrue(
             [0, -0.1, .nan, .infinity].allSatisfy { near(concentration(.malassez, customDepth: $0), 50 * 5e3 * 2) },
             "Zero, negative and non-finite customDepthMm are ignored"
         )
     }
 
-    @Test("Center 5x5 counting math")
-    func centerMath() {
+    /// Center 5x5 counting math
+    func testCenterMath() {
         // Selected squares hold 6, 8, 4, 6 and 0 cells: mean 4.8. MAD is 2, so the empty square (score 2.0) is kept.
         let kept = centerSummary(live: [0: 6, 4: 8, 12: 4, 20: 6, 1: 99])
         let outlier = centerSummary(live: [0: 10, 4: 11, 12: 9, 20: 10, 24: 60])
@@ -245,79 +248,79 @@ struct CytoCountCoreTests {
         func square(_ x: Double, _ y: Double) -> Int? { CountingEngine.mapToSquare(xPx: x, yPx: y, calibration: centerCalibration) }
         var fine = centerCalibration
         fine.pxPerMicron = 0.46
-        #expect(
+        XCTAssertTrue(
             GridMode(rawValue: "center_5x5_1mm") == .center5x5Subsquares && DetectionParams.center5x5.selectedSquares == [0, 4, 12, 20, 24],
             "5x5 raw value and default squares"
         )
-        #expect(
+        XCTAssertTrue(
             kept.squaresCounted == 5 && near(kept.meanPerLargeSquare, 4.8, 1e-9) && near(kept.concentrationPerML, 4.8 * 2.5e5 * 2),
             "Mean x 2.5e5 x dilution, with the empty square counted"
         )
-        #expect(
+        XCTAssertTrue(
             kept.perSquare.count == 25 && kept.perSquare[24].selected && kept.perSquare[24].total == 0 && !kept.perSquare[1].selected,
             "25 squares reported; unselected cells stay out"
         )
-        #expect(
+        XCTAssertTrue(
             outlier.perSquare.filter(\.isOutlier).map(\.index) == [24] && near(outlier.meanPerLargeSquare, 20, 1e-9),
             "MAD outlier flagged and kept in the 5x5 mean (parity with Python/Web)"
         )
-        #expect(
+        XCTAssertTrue(
             fromApp == kept,
             "The 3x3 corner default falls back to the 5x5 default"
         )
-        #expect(
+        XCTAssertTrue(
             custom.squaresCounted == 2 && near(custom.meanPerLargeSquare, 7, 1e-9),
             "Other explicit 5x5 selections are respected"
         )
-        #expect(
+        XCTAssertTrue(
             square(100, 100) == 0 && square(300, 100) == 1 && square(100, 300) == 5 && square(1099.9, 1099.9) == 24,
             "Top/left borders included, internal borders go right/down"
         )
-        #expect(
+        XCTAssertTrue(
             square(1100, 500) == nil && square(500, 1100) == nil && square(99.9, 500) == nil,
             "Bottom/right outer borders excluded"
         )
-        #expect(
+        XCTAssertTrue(
             (1 ..< 5).allSatisfy { CountingEngine.mapToSquare(xPx: 100 + Double($0) * 92, yPx: 100, calibration: fine) == $0 },
             "Exact internal borders survive float rounding"
         )
     }
 
-    @Test("Center 5x5 grid calibration")
-    func centerCalibration5x5() {
+    /// Center 5x5 grid calibration
+    func testCenterCalibration5x5() {
         let clean = ruledGrid([90, 182, 274, 366, 458, 550])
         let extraLine = ruledGrid([112, 204, 296, 388, 480, 572, 20])
         let manual = ruledGrid([30, 122, 214, 306, 398, 490], manualPxPerMicron: 0.46)
         let outerOnly = ruledGrid([90, 550])
         let small = ruledGrid(Array(stride(from: 90, through: 550, by: 23)))
-        #expect(
+        XCTAssertTrue(
             clean.autoDetected && near(clean.pxPerMicron, 0.46, 0.005) && near(clean.gridWidthPx, 460, 5),
             "Five 200 um divisions span 1000 um"
         )
-        #expect(
+        XCTAssertTrue(
             near(clean.originX, 90, 1.5) && near(clean.originY, 90, 1.5),
             "Origin sits on the first ruling line"
         )
-        #expect(
+        XCTAssertTrue(
             near(extraLine.pxPerMicron, 0.46, 0.005) && near(extraLine.originX, 112, 1.5) && near(extraLine.originY, 112, 1.5),
             "An extra outer line does not shift the grid by a square"
         )
-        #expect(
+        XCTAssertTrue(
             !manual.autoDetected && near(manual.originX, 30, 1.5) && near(manual.originY, 30, 1.5),
             "A manual scale still finds an off-center grid"
         )
-        #expect(
+        XCTAssertTrue(
             near(outerOnly.pxPerMicron, 0.46, 0.005) && near(outerOnly.originX, 90, 1.5),
             "Outer 1 mm borders alone calibrate correctly"
         )
-        #expect(
+        XCTAssertTrue(
             near(small.pxPerMicron, 0.46, 0.005) && near(small.originX, 90, 1.5),
             "50 um rulings calibrate correctly"
         )
     }
 
-    @Test("Replicate pooling")
-    func pooling() {
+    /// Replicate pooling
+    func testPooling() {
         // 1:1 dilution, all five squares equal, so concentration = cells per square x 2.5e5.
         let undiluted = DetectionParams(gridMode: .center5x5Subsquares, dilutionFactor: 1)
         func photo(_ live: Int, _ dead: Int, gray: Bool = false) -> CountSummary {
@@ -333,41 +336,41 @@ struct CytoCountCoreTests {
         let gray = CountingEngine.poolReplicates([photo(20, 0, gray: true)])
         let flagged = CountingEngine.poolReplicates([photo(10, 0), photo(11, 0), photo(9, 0), photo(10, 0), photo(40, 0)])
         let empty = CountingEngine.poolReplicates([])
-        #expect(
+        XCTAssertTrue(
             three.replicateCount == 3 && near(three.meanConcentrationPerML, 3e6) && near(three.sdConcentrationPerML, 5e5) && near(three.cvPercent, 16.67, 0.01),
             "Mean, between-photo SD and CV"
         )
-        // 180 cells of equal volume: mean +/- 1.96 x mean / sqrt(180)
-        #expect(
-            near(three.concentrationCI95Low, 3e6 * (1 - 1.96 / 180.0.squareRoot())) && near(three.concentrationCI95High, 3e6 * (1 + 1.96 / 180.0.squareRoot())),
-            "Poisson 95% interval matches the pooled count"
+        // Three photos with SD 5e5: mean +/- 4.303 x 5e5 / sqrt(3), wider than the counting error of 180 cells
+        XCTAssertTrue(
+            near(three.concentrationCI95Low, 3e6 - 4.303 * 5e5 / 3.0.squareRoot()) && near(three.concentrationCI95High, 3e6 + 4.303 * 5e5 / 3.0.squareRoot()),
+            "The 95% interval follows the spread between photos"
         )
-        #expect(
+        XCTAssertTrue(
             three.pooledLive == 150 && three.pooledDead == 30 && three.pooledTotal == 180 && near(three.viabilityPercent, 83.33, 0.01) && three.outlierIndices.isEmpty,
             "Live, dead and viability pooled from counts"
         )
-        #expect(
+        XCTAssertTrue(
             mixed.pooledTotal == 150 && mixed.viabilityAvailable && near(mixed.viabilityPercent, 50, 1e-9),
             "Grayscale photos add to the count but not to viability"
         )
-        #expect(
+        XCTAssertTrue(
             !gray.viabilityAvailable && gray.viabilityPercent == nil && gray.sdConcentrationPerML == nil && gray.cvPercent == nil,
             "Single grayscale photo has no viability, SD or CV"
         )
-        #expect(
+        XCTAssertTrue(
             flagged.outlierIndices == [4] && near(flagged.meanConcentrationPerML, 16 * 2.5e5),
             "MAD outlier photo flagged but kept in the mean"
         )
-        #expect(
+        XCTAssertTrue(
             empty.replicateCount == 0 && empty.meanConcentrationPerML == 0 && empty.outlierIndices.isEmpty,
             "Empty input is safe"
         )
     }
 
-    @Test("Bulk CSV and saved-summary compatibility")
-    func bulkExport() {
+    /// Bulk CSV and saved-summary compatibility
+    func testBulkExport() {
         // The export fixture is a featureless image, which used to crash the detector.
-        #expect(exportResult(centerSummary(live: [:])).cells.isEmpty, "Featureless image yields no cells")
+        XCTAssertTrue(exportResult(centerSummary(live: [:])).cells.isEmpty, "Featureless image yields no cells")
         let deep = DetectionParams(gridMode: .center5x5Subsquares, customDepthMm: 0.05)
         let color = centerSummary(live: [0: 9], dead: [0: 1])
         let gray = centerSummary(live: [0: 10], params: deep, viabilityAvailable: false)
@@ -380,34 +383,34 @@ struct CytoCountCoreTests {
         let current = try? JSONDecoder().decode(CountSummary.self, from: JSONSerialization.data(withJSONObject: json))
         json["viabilityAvailable"] = nil
         let legacy = try? JSONDecoder().decode(CountSummary.self, from: JSONSerialization.data(withJSONObject: json))
-        #expect(
+        XCTAssertTrue(
             csv.hasPrefix("timestamp_utc,sample_name,") && csv.components(separatedBy: "timestamp_utc").count == 2 && csv.hasSuffix("\r\n"),
             "One header, CRLF row endings"
         )
-        #expect(
+        XCTAssertTrue(
             csv.contains("\r\n1970-01-01T00:00:00Z,\"HeLa, \"\"P3\"\"\",") && csv.contains("Z,\"A\r\nB\","),
             "Commas, quotes and line breaks are escaped"
         )
-        #expect(
-            csv.contains(",9,1,10,90.00,") && csv.contains(",0.1000,true\r\n"),
+        XCTAssertTrue(
+            csv.contains(",9,1,10,90.00,") && csv.contains(",0.1000,,true\r\n"),
             "Color record has viability and nominal depth"
         )
-        #expect(
-            csv.contains(",10,0,10,,") && csv.hasSuffix(",0.0500,false\r\n"),
-            "Grayscale record has blank viability and custom depth"
+        XCTAssertTrue(
+            csv.contains(",false,,,10,,") && csv.hasSuffix(",0.0500,,false\r\n"),
+            "Grayscale record has blank live, dead and viability, and custom depth"
         )
-        #expect(
-            single.contains(",10,0,10,,"),
+        XCTAssertTrue(
+            single.contains(",false,,,10,,"),
             "Single export also leaves viability blank"
         )
-        #expect(
+        XCTAssertTrue(
             current == gray && legacy?.viabilityAvailable == true,
             "Summaries saved without viabilityAvailable decode as true"
         )
     }
 
-    @Test("Partial 10x photo counts complete sub-squares")
-    func partialPhoto() {
+    /// Partial 10x photo counts complete sub-squares
+    func testPartialPhoto() {
         // Zoomed in on part of the 1x1 mm square, off phase with the ruling. The second photo is also downscaled for analysis.
         for (width, x, y, w, h, expected) in [(1400, 346, 326, 640, 600, 2), (2800, 700, 660, 1800, 1500, 6)] {
             let whole = SyntheticMicrograph.generate(
@@ -423,32 +426,32 @@ struct CytoCountCoreTests {
             let trueConcentration = Double(truth) / (Double(expected) * 0.0625) * 1e4 * 2
             var again = res.cells
             let recount = CountingEngine.summarize(cells: &again, calibration: cal, params: res.params, imageSize: (w, h))
-            #expect(
+            XCTAssertTrue(
                 cal.isPartialGrid && s.isPartialGrid && abs(cal.pxPerMicron / whole.pxPerMicron - 1) < 0.01,
                 "\(w)x\(h) crop: partial grid with the right scale"
             )
-            #expect(
+            XCTAssertTrue(
                 s.squaresCounted == expected && s.countedAreaMm2 == Double(expected) * 0.0625 && cal.subSquareAreaMm2 == 0.0625,
                 "\(w)x\(h) crop: \(expected) complete 0.0625 mm² squares counted (got \(s.squaresCounted))"
             )
-            #expect(
+            XCTAssertTrue(
                 s.perSquare.count == cal.subGridRows * cal.subGridCols && s.perSquare.allSatisfy { $0.isClipped == ($0.fovCoverage < 0.92) && $0.selected == !$0.isClipped }
                         && s.clippedSquares == s.perSquare.count - expected,
                 "\(w)x\(h) crop: cut-off squares are marked and left out"
             )
-            #expect(
+            XCTAssertTrue(
                 abs(s.concentrationPerML / trueConcentration - 1) < 0.12,
                 "\(w)x\(h) crop: \(s.includedTotal) cells counted of \(truth) in those squares"
             )
-            #expect(
+            XCTAssertTrue(
                 recount == s && s.warnings.contains { $0.contains("cut off") },
                 "\(w)x\(h) crop: warns, and a recount gives the same summary"
             )
         }
     }
 
-    @Test("Partial grid rulings")
-    func partialRulings() {
+    /// Partial grid rulings
+    func testPartialRulings() {
         let neubauer = ruledCalibration(x: [60, 310, 560], y: [120, 370, 620])
         let missed = ruledCalibration(x: [30, 200, 370, 540], y: [100, 440])
         let manual = ruledCalibration(x: [60, 310, 560], y: [120, 370, 620], manualPxPerMicron: 1.0)
@@ -465,51 +468,51 @@ struct CytoCountCoreTests {
             let k = (line - origin) / step
             return abs(k - k.rounded()) * step < 1.5
         }
-        #expect(
+        XCTAssertTrue(
             neubauer.isPartialGrid && near(neubauer.pxPerMicron, 1, 0.005) && complete(neubauer) == 4 && near(neubauer.subSquareAreaMm2, 0.0625, 1e-12),
             "Spacing at 39% of the frame is read as 0.25 mm squares"
         )
-        #expect(
+        XCTAssertTrue(
             onLine(60, neubauer.subSquareOriginX, neubauer.subSquareStepX) && onLine(120, neubauer.subSquareOriginY, neubauer.subSquareStepY)
                 && neubauer.subSquareOriginX <= 0 && neubauer.subSquareOriginY <= 0,
             "Sub-squares line up with the ruling and cover the whole photo"
         )
-        #expect(
+        XCTAssertTrue(
             missed.isPartialGrid && near(missed.pxPerMicron, 0.68, 0.005),
             "A missed line does not double the scale"
         )
-        #expect(
+        XCTAssertTrue(
             manual.isPartialGrid && !manual.autoDetected && manual.pxPerMicron == 1 && complete(manual) == 4,
             "A manual scale also falls back to sub-squares"
         )
-        #expect(
+        XCTAssertTrue(
             makler.isPartialGrid && near(makler.pxPerMicron, 1.3, 0.01) && near(makler.subSquareAreaMm2, 0.01, 1e-12) && complete(makler) == 16,
             "Makler counts 0.1 mm squares"
         )
-        #expect(
+        XCTAssertTrue(
             kova.isPartialGrid && near(kova.pxPerMicron, 0.84, 0.005) && near(kova.subSquareAreaMm2, 1.0 / 9, 1e-9) && complete(kova) == 4,
             "KOVA counts 0.33 mm squares"
         )
-        #expect(
+        XCTAssertTrue(
             malassez.isPartialGrid && near(malassez.pxPerMicron, 0.8, 0.005) && near(malassez.subSquareStepX, 200, 1) && near(malassez.subSquareStepY, 160, 1)
                 && near(malassez.subSquareAreaMm2, 0.05, 1e-12),
             "Malassez counts 0.25 x 0.20 mm rectangles"
         )
-        #expect(
+        XCTAssertTrue(
             near(turned.subSquareStepX, 160, 1) && near(turned.subSquareStepY, 200, 1) && near(turned.pxPerMicron, 0.8, 0.005),
             "A Malassez photo turned by 90 degrees works the same"
         )
-        #expect(
+        XCTAssertTrue(
             !whole.isPartialGrid && whole.squareCoverages == [1] && whole.subGridRows == 0 && near(whole.gridWidthPx, 460, 3),
             "A fully visible 1x1 mm square is counted as before"
         )
-        #expect(
-            rim.calibration.vLinePositions.first.map { $0 < 40 } == true && !rim.calibration.isPartialGrid
+        XCTAssertTrue(
+            rim.calibration.vLinePositions.count == 5 && !rim.calibration.isPartialGrid
                 && near(rim.calibration.originX, 67.2, 2) && near(rim.calibration.originY, 67.2, 2) && rim.calibration.squareCoverages[0] >= 0.92
-                && rim.summary.countedAreaMm2 == 1 && !rim.summary.warnings.contains { $0.contains("cut off") },
-            "A false line at the eyepiece rim does not make a visible 1x1 mm square look cut off"
+                && rim.summary.countedAreaMm2 == rim.calibration.squareCoverages[0] && !rim.summary.warnings.contains { $0.contains("cut off") },
+            "The eyepiece rim is not taken for a line, and a visible 1x1 mm square is not cut off"
         )
-        #expect(
+        XCTAssertTrue(
             !unruled.isPartialGrid && unruled.squareCoverages[0] < 0.92,
             "Slides without a ruling never get sub-squares"
         )
@@ -525,15 +528,15 @@ struct CytoCountCoreTests {
             }
         }
         let spread = CountingEngine.summarize(cells: &uneven, calibration: neubauer, params: .standard10x, imageSize: (640, 640))
-        #expect(
+        XCTAssertTrue(
             spread.includedTotal == 56 && near(spread.concentrationPerML, 56 / 0.25 * 1e4 * 2) && !spread.perSquare.contains(where: \.isOutlier)
                 && !spread.warnings.contains { $0.contains("Uneven") },
             "Sub-squares hold too few cells for the outlier test (parity with Python/Web)"
         )
     }
 
-    @Test("Clipped 3x3 squares")
-    func clipped3x3() {
+    /// Clipped 3x3 squares
+    func testClipped3x3() {
         let round = ruledCalibration(x: [35, 225, 415, 605], y: [35, 225, 415, 605], mode: .fullGrid3mm, eyepieceRadius: 310)
         var params = DetectionParams.full3x3
         params.dilutionFactor = 1
@@ -552,34 +555,34 @@ struct CytoCountCoreTests {
         let picked = count([0: 5, 1: 10], oneCorner, [0, 1])
         oneCorner.squareCoverages = [Double](repeating: 0.5, count: 9)
         let nothingIntact = count([0: 5, 2: 5, 6: 5, 8: 5], oneCorner)
-        #expect(
+        XCTAssertTrue(
             round.squareCoverages.count == 9 && allCorners.perSquare.filter(\.isClipped).map(\.index) == [0, 2, 6, 8] && allCorners.clippedSquares == 4,
             "A round eyepiece clips the four corners"
         )
-        #expect(
+        XCTAssertTrue(
             selected(allCorners) == [1, 3, 4, 5, 7] && near(allCorners.concentrationPerML, 30 * 1e4) && allCorners.countedAreaMm2 == 5,
             "Intact squares replace four clipped corners"
         )
-        #expect(
+        XCTAssertTrue(
             selected(skipped) == [2, 6, 8] && near(skipped.concentrationPerML, 1e5) && skipped.countedAreaMm2 == 3 && skipped.warnings.contains { $0.contains("cut off") },
             "One clipped corner is dropped with a warning"
         )
-        #expect(
+        XCTAssertTrue(
             selected(picked) == [0, 1] && picked.countedAreaMm2 == 1.5 && near(picked.concentrationPerML, 1e5) && picked.warnings.contains { $0.contains("visible area") },
             "A hand-picked clipped square adds only its visible area"
         )
-        #expect(
+        XCTAssertTrue(
             selected(nothingIntact) == [0, 2, 6, 8] && nothingIntact.countedAreaMm2 == 2 && near(nothingIntact.concentrationPerML, 1e5),
             "With no intact square the default is kept and weighted"
         )
-        #expect(
+        XCTAssertTrue(
             unmeasured.clippedSquares == 0 && unmeasured.squaresCounted == 4 && !unmeasured.warnings.contains { $0.contains("cut off") },
             "Calibrations without coverage data count as fully visible"
         )
     }
 
-    @Test("Round eyepiece free FOV area")
-    func freeFOVArea() {
+    /// Round eyepiece free FOV area
+    func testFreeFOVArea() {
         let slide = SyntheticMicrograph.generate(width: 640, height: 640, numLive: 24, numDead: 8, clumpPairs: 0, seed: 202)
         let res = CellDetector.analyze(image: slide.buffer, params: DetectionParams(gridMode: .freeFOV))
         let round = ruledCalibration(x: [160, 320, 480], y: [160, 320, 480], mode: .freeFOV, eyepieceRadius: 300)
@@ -591,26 +594,26 @@ struct CytoCountCoreTests {
         let uncorrected = CountingEngine.summarize(cells: &cells, calibration: full, params: res.params, imageSize: (640, 640))
         full.fovAreaFraction = 0
         let floor = CountingEngine.summarize(cells: &cells, calibration: full, params: res.params, imageSize: (640, 640))
-        #expect(
+        XCTAssertTrue(
             near(round.fovAreaFraction, .pi * 300 * 300 / (640 * 640), 0.002) && !round.isPartialGrid,
             "Visible fraction matches the circle"
         )
-        #expect(
+        XCTAssertTrue(
             res.calibration.fovAreaFraction < 0.8 && near(res.summary.countedAreaMm2, visible, 1e-9),
             "Dark corners are left out of the area"
         )
-        #expect(
+        XCTAssertTrue(
             near(res.summary.concentrationPerML, Double(res.summary.includedTotal) / visible * 1e4 * 2, 1) && near(uncorrected.countedAreaMm2, frame, 1e-9),
             "Concentration uses the visible area"
         )
-        #expect(
+        XCTAssertTrue(
             near(floor.countedAreaMm2, frame * 0.1, 1e-9),
             "The visible fraction is never taken below 0.1"
         )
     }
 
-    @Test("Saved results and CSV with partial-grid fields")
-    func partialCompatibility() {
+    /// Saved results and CSV with partial-grid fields
+    func testPartialCompatibility() {
         let cal = ruledCalibration(x: [60, 310, 560], y: [120, 370, 620])
         var none: [DetectedCell] = []
         let summary = CountingEngine.summarize(cells: &none, calibration: cal, params: .standard10x, imageSize: (640, 640))
@@ -623,21 +626,43 @@ struct CytoCountCoreTests {
         let rows = ExportFormatter.summaryCSV(result: exportResult(summary, params: .standard10x), sampleName: "S")
             .split(separator: "\n").map { $0.split(separator: ",", omittingEmptySubsequences: false) }
         let column = rows[0].firstIndex(of: "counted_area_mm2")
-        #expect(
+        XCTAssertTrue(
             decodedWithout([], cal) == cal && decodedWithout([], summary) == summary,
             "New fields survive a save"
         )
-        #expect(
+        XCTAssertTrue(
             oldCal?.isPartialGrid == false && oldCal?.fovAreaFraction == 1 && oldCal?.squareCoverages == [] && oldCal?.originX == cal.originX && oldCal?.subGridRows == 0,
             "Older calibrations load as a full grid"
         )
-        #expect(
+        XCTAssertTrue(
             oldSummary?.countedAreaMm2 == 1 && oldSummary?.isPartialGrid == false && oldSummary?.clippedSquares == 0 && oldSquare?.isClipped == false && oldSquare?.fovCoverage == 1,
             "Older summaries and squares load as unclipped"
         )
-        #expect(
+        XCTAssertTrue(
             column.map { rows[1][$0] } == "0.2500" && rows[0].count == rows[1].count,
             "CSV has the counted area"
         )
+    }
+
+    // MARK: Engine audit, shared with CytoCountSelfTest
+
+    func testAuditChamberScales() { audit(.chamberScales) }
+    func testAuditCountessDefaults() { audit(.countessDefaults) }
+    func testAuditPartialCenterGrid() { audit(.partialCenterGrid) }
+    func testAuditGrayscale() { audit(.grayscale) }
+    func testAuditTiltedGrid() { audit(.tiltedGrid) }
+    func testAuditTiltedBlank() { audit(.tiltedBlank) }
+    func testAuditWideGridRecall() { audit(.wideGridRecall) }
+    func testAuditEstimatedScale() { audit(.estimatedScale) }
+    func testAuditSquareStatistics() { audit(.squareStatistics) }
+    func testAuditPooledInterval() { audit(.pooledInterval) }
+    func testAuditColorFringe() { audit(.colorFringe) }
+    func testAuditTinyImages() { audit(.tinyImages) }
+    func testAuditImageLoading() { audit(.imageLoading) }
+    func testAuditCsv() { audit(.csv) }
+    func testAuditSavedFiles() { audit(.savedFiles) }
+
+    private func audit(_ scenario: AuditScenario) {
+        for (passed, message) in scenario.run(size: 0.7) { XCTAssertTrue(passed, message) }
     }
 }

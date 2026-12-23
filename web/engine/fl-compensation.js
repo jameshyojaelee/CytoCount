@@ -2,7 +2,8 @@
  * CytoCount - Control-Anchored Fluorescence Gating & Linear Spillover Compensation.
  *
  * Pure ES module with zero external dependencies (works in browser, Web Worker, and Node.js).
- * Maintains exact mathematical parity with `engine/cytocount/fl_compensation.py`.
+ * Matches `engine/cytocount/fl_compensation.py` numerically, except that Python trims bright control cells
+ * without the minimum of 10 cells and the 5% limit used here.
  *
  * Features:
  * 1. Control-anchored gating (`calibrateFromControl`): locks empirical false-positive-controlled
@@ -15,6 +16,9 @@
 
 const MAD_SCALE = 1.4826;
 const MIN_SIGMA_FLOOR_ABS = 0.25;
+const OUTLIER_SIGMAS = 10.0; // control cells this far above the median are debris or stray labeled cells
+const OUTLIER_MIN_CELLS = 10;
+const OUTLIER_MAX_FRACTION = 0.05; // more than this is a population, not debris
 const SINGULAR_DET_EPS = 1e-6;
 const HIGH_CONDITION_WARN = 10.0;
 const IDENTITY_TOL = 1e-12;
@@ -129,6 +133,9 @@ function cloneCellShallow(cell) {
  * quantile plus median and MAD-sigma per channel, and floors each threshold safely at:
  *   `max(q_val, control_median + min_sigma_floor * max(control_mad, channel_noise_sigma, 0.25))`
  *
+ * Cells more than 10 of those sigmas above the median are left out of the quantile when the control has at
+ * least 10 cells and they are under 5% of it. They still count in `control_fp_percent`.
+ *
  * @param {Array<object>} cells Control cells with `cell.fl[ch]` (or `cell.channels[ch].signal`).
  * @param {string[]|null} [channels=null] Channel keys to calibrate; inferred from cells if omitted.
  * @param {object} [options={}]
@@ -136,8 +143,12 @@ function cloneCellShallow(cell) {
  * @param {number} [options.min_sigma_floor=3.0] Minimum sigma floor multiplier above control median.
  * @param {Record<string, number>} [options.noise_sigmas={}] Optional per-channel background noise sigmas.
  * @param {string} [options.control_name="WT Control"] Label for the control sample.
- * @returns {object} Calibration report with `thresholds`, `channels`, `control_fp_percent`, `n_cells`,
- *   `quantile`, `min_sigma_floor`, `control_name`, and `warnings`.
+ * @param {number|Record<string, number>|null} [options.white_level=null] Saturation value of the control
+ *   images (e.g. 255 or 4095), stored so that a sample with another intensity scale can be recognized.
+ * @param {number|Record<string, number>|null} [options.bit_depth=null] Bit depth of the control images, stored as is.
+ * @returns {object} Calibration report with `valid`, `thresholds`, `channels`, `control_fp_percent`, `n_cells`,
+ *   `quantile`, `min_sigma_floor`, `control_name`, `white_level`, `bit_depth`, and `warnings`.
+ *   Without included cells `valid` is false and `thresholds` is empty, so there is no gate to lock.
  */
 export function calibrateFromControl(cells, channels = null, options = {}) {
   const opts = options || {};
@@ -171,7 +182,7 @@ export function calibrateFromControl(cells, channels = null, options = {}) {
   const warnings = [];
   const nCells = included.length;
   if (nCells === 0) {
-    warnings.push("Control sample has 0 included cells; using noise floor thresholds.");
+    warnings.push("Control sample has 0 included cells; no gate was locked. Keep the auto thresholds or use another control.");
   } else if (nCells < 30) {
     warnings.push(
       `Control sample has only ${nCells} included cells; empirical quantile may be coarse and floor protection is active.`
@@ -182,24 +193,9 @@ export function calibrateFromControl(cells, channels = null, options = {}) {
   const thresholds = {};
   const perChannelValues = {};
 
-  for (const ch of channelKeys) {
+  for (const ch of nCells > 0 ? channelKeys : []) {
     const rawNoise = noiseSigmas && Object.prototype.hasOwnProperty.call(noiseSigmas, ch) ? Number(noiseSigmas[ch]) : 0.0;
     const channelNoiseSigma = Number.isFinite(rawNoise) && rawNoise > 0 ? rawNoise : 0.0;
-
-    if (nCells === 0) {
-      const sigmaEff = Math.max(0.0, channelNoiseSigma, MIN_SIGMA_FLOOR_ABS);
-      const threshold = minSigmaFloor * sigmaEff;
-      thresholds[ch] = threshold;
-      channelResults[ch] = {
-        threshold,
-        quantile_value: 0.0,
-        control_median: 0.0,
-        control_mad: 0.0,
-        control_fp_percent: 0.0,
-      };
-      perChannelValues[ch] = new Float64Array(0);
-      continue;
-    }
 
     const vals = new Float64Array(nCells);
     for (let i = 0; i < nCells; i++) {
@@ -207,9 +203,20 @@ export function calibrateFromControl(cells, channels = null, options = {}) {
     }
     perChannelValues[ch] = vals;
 
-    const qVal = linearQuantile(vals, quantile);
     const { median: controlMedian, mad: controlMad } = medianMad(vals);
     const sigmaEff = Math.max(controlMad, channelNoiseSigma, MIN_SIGMA_FLOOR_ABS);
+    const typical = vals.filter((v) => v <= controlMedian + OUTLIER_SIGMAS * sigmaEff);
+    const nBright = nCells - typical.length;
+    const trimmed = nBright > 0 && nCells >= OUTLIER_MIN_CELLS && nBright < OUTLIER_MAX_FRACTION * nCells;
+    if (nBright > 0) {
+      const share = `${nBright} of ${nCells} control cells (${((100 * nBright) / nCells).toFixed(1)}%)`;
+      warnings.push(
+        trimmed
+          ? `${ch}: left ${share} out of the gate because they are more than ${OUTLIER_SIGMAS} sigma above the median; check the control for debris or labeled cells.`
+          : `${ch}: ${share} are more than ${OUTLIER_SIGMAS} sigma above the median and raise the gate; the control may contain labeled cells.`
+      );
+    }
+    const qVal = linearQuantile(trimmed ? typical : vals, quantile);
     const floorThreshold = controlMedian + minSigmaFloor * sigmaEff;
     const threshold = Math.max(qVal, floorThreshold);
 
@@ -226,6 +233,7 @@ export function calibrateFromControl(cells, channels = null, options = {}) {
       control_median: controlMedian,
       control_mad: controlMad,
       control_fp_percent: controlFpPercent,
+      n_outliers: trimmed ? nBright : 0,
     };
   }
 
@@ -246,6 +254,7 @@ export function calibrateFromControl(cells, channels = null, options = {}) {
   const overallFpPercent = nCells > 0 ? (100.0 * anyFpCount) / nCells : 0.0;
 
   return {
+    valid: nCells > 0 && channelKeys.length > 0,
     control_name: controlName,
     n_cells: nCells,
     quantile,
@@ -253,6 +262,8 @@ export function calibrateFromControl(cells, channels = null, options = {}) {
     control_fp_percent: overallFpPercent,
     thresholds,
     channels: channelResults,
+    white_level: opts.white_level ?? null,
+    bit_depth: opts.bit_depth ?? null,
     warnings,
   };
 }

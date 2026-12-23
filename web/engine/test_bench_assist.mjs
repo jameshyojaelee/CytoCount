@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rgbToLab } from "./cv-core.js";
+import { analyzeRGBA, generateSyntheticSlide, rgbToLab } from "./cv-core.js";
 import {
   MICROSCOPE_PROFILES_STORAGE_KEY,
   formatConcentrationSpeech,
@@ -12,6 +12,8 @@ import {
   loadMicroscopeProfiles,
   saveMicroscopeProfile,
   deleteMicroscopeProfile,
+  computeConstellationFingerprint,
+  compareConstellations,
 } from "./bench-assist.js";
 
 function assertNoEmDash(text, label) {
@@ -113,6 +115,43 @@ function createMockStorage() {
       map.clear();
     },
   };
+}
+
+/** Deterministic PRNG (Mulberry32) so tests are reproducible. */
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Re-photograph a slide: shifted and tilted crop, dimmed, with an optional round eyepiece vignette. */
+function photograph(slide, side, { dx = 0, dy = 0, tilt = 0, exposure = 1, vignette = false } = {}) {
+  const { rgba: src, width: w } = slide;
+  const out = new Uint8ClampedArray(side * side * 4).fill(255);
+  const cos = Math.cos((tilt * Math.PI) / 180);
+  const sin = Math.sin((tilt * Math.PI) / 180);
+  const mid = side / 2;
+  for (let y = 0; y < side; y++) {
+    for (let x = 0; x < side; x++) {
+      const u = w / 2 + dx + cos * (x - mid) + sin * (y - mid);
+      const v = w / 2 + dy - sin * (x - mid) + cos * (y - mid);
+      const [x0, y0] = [Math.floor(u), Math.floor(v)];
+      const [fx, fy] = [u - x0, v - y0];
+      const p = (y0 * w + x0) * 4;
+      const light = vignette ? 1 / (1 + Math.exp((Math.hypot(x - mid, y - mid) - side * 0.48) / 9)) : 1;
+      for (let c = 0; c < 3; c++) {
+        const value =
+          (src[p + c] * (1 - fx) + src[p + 4 + c] * fx) * (1 - fy) +
+          (src[p + w * 4 + c] * (1 - fx) + src[p + w * 4 + 4 + c] * fx) * fy;
+        out[(y * side + x) * 4 + c] = value * exposure * light + 4 * (1 - light);
+      }
+    }
+  }
+  return out;
 }
 
 let passed = 0;
@@ -283,6 +322,45 @@ test("createSpeechAnnouncer is a safe no-op in Node and cancels stale utterances
   assert.deepEqual(events[events.length - 1], { type: "speak", text: "Count 4", rate: 1.25 });
 });
 
+test("unlock() speaks a non-empty utterance synchronously, once, even while disabled", () => {
+  assert.equal(createSpeechAnnouncer().unlock(), false, "nothing to unlock without speechSynthesis");
+
+  const spoken = [];
+  let fail = true;
+  const synth = {
+    cancel() {},
+    speak(utterance) {
+      if (fail) throw new Error("blocked");
+      spoken.push(utterance);
+    },
+  };
+  class MockUtterance {
+    constructor(text) {
+      this.text = text;
+    }
+  }
+  const options = { enabled: false, speechSynthesis: synth, Utterance: MockUtterance };
+  const announcer = createSpeechAnnouncer(options);
+  assert.equal(announcer.unlocked, false);
+  assert.equal(announcer.unlock(), false, "a blocked attempt must not count as unlocked");
+  assert.equal(announcer.unlocked, false);
+
+  fail = false;
+  assert.equal(announcer.unlock(), true);
+  assert.equal(spoken.length, 1, "must speak before unlock() returns");
+  assert.equal(spoken[0].text, "Voice on");
+  assert.ok(spoken[0].volume > 0 && spoken[0].volume < 1);
+  assert.equal(announcer.unlocked, true);
+  assert.equal(announcer.lastSpoken, "", "the confirmation is not a count readout");
+  assert.equal(announcer.unlock(), true);
+  assert.equal(spoken.length, 1, "later taps stay quiet");
+
+  const quiet = createSpeechAnnouncer(options);
+  assert.equal(quiet.unlock({ silent: true }), true);
+  assert.ok(spoken[1].text.trim().length > 0, "WebKit ignores empty utterances");
+  assert.equal(spoken[1].volume, 0);
+});
+
 // ---------- Test 2: CIE LAB parity & Warm Halogen vs Cool LED Calibration ----------
 
 test("rgbToLabSample matches cv-core.js rgbToLab exactly", () => {
@@ -428,6 +506,119 @@ test("Warm Yellow Halogen (3200 K) vs Cool LED (6500 K) illuminant & calibration
   );
 });
 
+test("calibration rejects blank glass, grid lines, live cells, and pale taps; saving a rejection throws", () => {
+  const size = 200;
+  const rgba = new Uint8ClampedArray(size * size * 4).fill(255);
+  for (let i = 0; i < size * size; i++) {
+    const x = i % size;
+    const y = Math.floor(i / size);
+    const onLine = Math.abs(x - 40) <= 2;
+    const inLive = Math.hypot(x - 100, y - 60) <= 8;
+    const inPale = Math.hypot(x - 100, y - 140) <= 8;
+    const color = onLine ? [130, 131, 128] : inLive ? [236, 238, 235] : inPale ? [180, 183, 183] : [210, 211, 208];
+    rgba.set(color, i * 4);
+  }
+  const image = { rgba, width: size, height: size };
+  const taps = {
+    "blank glass": { x: 160, y: 100, radius_px: 7 },
+    "grid line": { x: 40, y: 100, radius_px: 4 },
+    "live cell": { x: 100, y: 60, radius_px: 8 },
+    "gray speck": { x: 100, y: 140, radius_px: 8 },
+    "live cell measured by cv-core": { x: 100, y: 60, radius_px: 8, lab_l: 90, lab_a: 0, lab_b: -3.1, core_contrast: 0.12 },
+    "hand-added marker on glass": { x: 160, y: 100, radius_px: 7, lab_l: 50, lab_a: 0, lab_b: 0, core_contrast: 0, is_manual: true },
+  };
+  for (const [name, tappedCell] of Object.entries(taps)) {
+    const result = calibrateMicroscopeProfile({ ...image, tappedCell, cells: [] });
+    assert.deepEqual(
+      result, { valid: false, warning: "Tap a blue-stained dead cell (no blue cell found at tap)." }, name
+    );
+    const storage = createMockStorage();
+    assert.throws(() => saveMicroscopeProfile(result, storage), /no blue cell found/);
+    assert.deepEqual(loadMicroscopeProfiles(storage), []);
+  }
+
+  // Blue, but not separable from the live cells around it
+  const haze = [1, 2, 3, 4].map((id) => ({ id, x: id * 30, y: 20, radius_px: 6, lab_b: -4.2, blue_excess: 0.04, core_contrast: 0.1 }));
+  const unseparated = calibrateMicroscopeProfile({
+    tappedCell: { x: 0, y: 0, radius_px: 6, lab_b: -5, blue_excess: 0.045, core_contrast: -0.2 }, cells: haze,
+  });
+  assert.equal(unseparated.valid, false);
+
+  // Too pale for the allowed threshold range: a saved profile would reject its own cell.
+  const pale = calibrateMicroscopeProfile({
+    tappedCell: { x: 0, y: 0, radius_px: 6, lab_b: -2.3, blue_excess: 0.03, core_contrast: -0.1 }, cells: [],
+  });
+  assert.equal(pale.valid, false);
+  assertNoEmDash(pale.warning, "pale warning");
+});
+
+test("calibration uses cv-core's 0.80 flat-field color space for lab_b, flatRGB, and pixels", () => {
+  const flat = [0.42, 0.55, 0.78]; // relative to the background
+  const [labL, labA, labB] = rgbToLab(...flat.map((v) => v * 0.8));
+  const at = { x: 60, y: 60, radius_px: 8 };
+  const size = 120;
+  const rgba = new Uint8ClampedArray(size * size * 4).fill(255);
+  for (let i = 0; i < size * size; i++) {
+    const inside = Math.hypot((i % size) - 60, Math.floor(i / size) - 60) <= 9;
+    [230, 212, 168].forEach((bg, c) => { rgba[i * 4 + c] = inside ? bg * flat[c] : bg; });
+  }
+  const profiles = {
+    "cv-core cell": calibrateMicroscopeProfile({
+      tappedCell: { ...at, lab_l: labL, lab_a: labA, lab_b: labB, core_contrast: -0.4, is_live: true },
+    }),
+    "tappedCell.flatRGB": calibrateMicroscopeProfile({ tappedCell: { ...at, flatRGB: flat } }),
+    "flatRGB argument": calibrateMicroscopeProfile({ tappedCell: at, flatRGB: flat }),
+    "halogen pixels": calibrateMicroscopeProfile({ tappedCell: at, rgba, width: size, height: size }),
+  };
+  for (const [name, p] of Object.entries(profiles)) {
+    assert.equal(p.valid, true, name);
+    assert.ok(Math.abs(p.dead_lab_b - labB) < 0.35, `${name}: dead b* ${p.dead_lab_b}, cv-core measures ${labB.toFixed(2)}`);
+    assert.ok(Math.abs(p.blue_excess_threshold - profiles["cv-core cell"].blue_excess_threshold) < 0.006, name);
+  }
+});
+
+test("calibrated thresholds keep pale dead cells when cv-core.js re-counts the slide", () => {
+  const slide = generateSyntheticSlide({
+    width: 640, height: 640, grid_mode: "single_square_1mm", numLive: 24, numDead: 24, vignette: false, seed: 505,
+  });
+  const w = slide.width;
+  const deadCells = slide.ground_truth.filter((c) => !c.is_live);
+  const lamp = [1.08, 1, 0.78]; // warm halogen
+  const rgba = Uint8ClampedArray.from(slide.rgba);
+  // Fade every third dead cell to under half of its stain.
+  for (const c of deadCells.filter((_, k) => k % 3 === 2)) {
+    const r = Math.ceil(c.radius_px * 1.7);
+    for (let y = Math.round(c.y) - r; y <= c.y + r; y++) {
+      for (let x = Math.round(c.x) - r; x <= c.x + r; x++) {
+        if (Math.hypot(x - c.x, y - c.y) > r) continue;
+        const p = (y * w + x) * 4;
+        for (let k = 0; k < 3; k++) rgba[p + k] = rgba[p + k] * 0.42 + 208 * 0.58;
+      }
+    }
+  }
+  for (let p = 0; p < rgba.length; p += 4) for (let k = 0; k < 3; k++) rgba[p + k] *= lamp[k];
+
+  const analyze = (params) => analyzeRGBA(rgba, w, w, params, false);
+  const at = (analysis, c) => analysis.cells.find((d) => Math.hypot(d.x - c.x, d.y - c.y) < c.radius_px);
+  const first = analyze({});
+  const darkest = deadCells.map((c) => at(first, c)).filter(Boolean).sort((a, b) => a.lab_b - b.lab_b)[0];
+  const profile = calibrateMicroscopeProfile({ rgba, width: w, height: w, tappedCell: darkest, cells: first.cells });
+  assert.equal(profile.valid, true);
+  assert.ok(darkest.lab_b < -20, `Setup: expected a very dark tap, got b* ${darkest.lab_b}`);
+  assert.ok(profile.blue_lab_b_threshold >= -11 && profile.blue_lab_b_threshold <= -2.5);
+
+  const again = analyze({
+    blue_lab_b_threshold: profile.blue_lab_b_threshold, blue_excess_threshold: profile.blue_excess_threshold,
+  });
+  const called = (analysis, isLive) => slide.ground_truth
+    .filter((c) => c.is_live === isLive && at(analysis, c)?.is_live === false).length;
+  assert.ok(called(again, false) >= called(first, false) - 1,
+    `dead cells found fell from ${called(first, false)} to ${called(again, false)} of ${deadCells.length}`);
+  assert.ok(called(again, false) >= 0.9 * deadCells.length);
+  assert.equal(called(again, true), 0, "no live cell may be called dead");
+  console.log(`  tap b* ${darkest.lab_b} gives threshold ${profile.blue_lab_b_threshold}; ${called(again, false)}/${deadCells.length} dead found`);
+});
+
 // ---------- Test 3: Profile Storage CRUD Round-Trip ----------
 
 test("load/save/deleteMicroscopeProfile CRUD round-trip with mock storage", () => {
@@ -493,6 +684,122 @@ test("load/save/deleteMicroscopeProfile CRUD round-trip with mock storage", () =
 
   // Missing storage resilience (Node without localStorage)
   assert.deepEqual(loadMicroscopeProfiles(null), []);
+});
+
+// ---------- Test 4: Duplicate Square Detector ----------
+
+const PX_PER_UM = 0.6;
+const randomSquare = (n, random) => Array.from({ length: n }, () => ({
+  x: 80 + random() * 600, y: 80 + random() * 600, core_contrast: 0.1 + random() * 0.3,
+}));
+// Fingerprints go through JSON because the pool is kept in sessionStorage.
+const fingerprint = (cells, pxPerUm = PX_PER_UM) =>
+  JSON.parse(JSON.stringify(computeConstellationFingerprint(cells, { px_per_micron: pxPerUm })));
+
+test("compareConstellations: 0 false positives over 20 distinct squares at every density", () => {
+  const random = makeRng(41);
+  for (const n of [0, 5, 8, 20, 55, 150]) {
+    const squares = Array.from({ length: 20 }, () => fingerprint(randomSquare(n, random)));
+    let highest = 0;
+    for (let i = 0; i < squares.length; i++) {
+      for (let j = 0; j < i; j++) {
+        const r = compareConstellations(squares[i], squares[j]);
+        highest = Math.max(highest, r.score);
+        assert.equal(r.isDuplicate, false, `${n} cells: squares ${i} and ${j} matched ${JSON.stringify(r)}`);
+      }
+    }
+    console.log(`  ${n} cells: 0 of 190 pairs flagged, best chance match ${Math.round(highest * 100)}%`);
+  }
+});
+
+test("compareConstellations: finds re-photographed squares despite shift, tilt, zoom, and 15% changed cells", () => {
+  const random = makeRng(42);
+  const spread = (limit) => (random() * 2 - 1) * limit;
+  const retake = (cells, { shift = 0, tilt = 0, changed = 0, zoom = 1 }) => {
+    const angle = (tilt * Math.PI) / 180;
+    const [dx, dy] = [spread(shift), spread(shift)];
+    const lost = Math.round(cells.length * changed);
+    const kept = cells.map((c) => ({ c, order: random() })).sort((a, b) => a.order - b.order).slice(lost);
+    return [
+      ...kept.map(({ c }) => ({
+        x: 380 + zoom * (Math.cos(angle) * (c.x - 380) - Math.sin(angle) * (c.y - 380)) + dx + spread(1),
+        y: 380 + zoom * (Math.sin(angle) * (c.x - 380) + Math.cos(angle) * (c.y - 380)) + dy + spread(1),
+        core_contrast: c.core_contrast * (1 + spread(0.4)),
+      })),
+      ...randomSquare(lost, random),
+    ];
+  };
+  const conditions = {
+    "15 px shift": { shift: 15 },
+    "2 degree tilt": { tilt: 2 },
+    "15% missing and 15% extra": { changed: 0.15 },
+    "all of these": { shift: 15, tilt: -2, changed: 0.15 },
+    "all, with a 1.5% scale error": { shift: 15, tilt: 2, changed: 0.15, zoom: 1.015 },
+  };
+  for (const [name, change] of Object.entries(conditions)) {
+    let found = 0;
+    let total = 0;
+    for (const n of [5, 20, 55, 150]) {
+      for (let k = 0; k < 20; k++) {
+        const cells = randomSquare(n, random);
+        const r = compareConstellations(fingerprint(cells), fingerprint(retake(cells, change)));
+        total++;
+        if (r.isDuplicate) found++;
+      }
+    }
+    assert.ok(found >= 0.95 * total, `${name}: found ${found} of ${total}`);
+    console.log(`  ${name}: ${found}/${total} found`);
+  }
+
+  // The same square at another zoom level is still the same square.
+  const cells = randomSquare(30, random);
+  const zoomed = cells.map((c) => ({ ...c, x: c.x * 2, y: c.y * 2 }));
+  assert.equal(compareConstellations(fingerprint(cells), fingerprint(zoomed, PX_PER_UM * 2)).isDuplicate, true);
+});
+
+test("compareConstellations: too few cells and bad input never count as duplicates", () => {
+  const cells = randomSquare(4, makeRng(3));
+  const four = fingerprint(cells);
+  assert.equal(compareConstellations(four, four).isDuplicate, false);
+  const five = fingerprint([...cells, { x: 300, y: 300, core_contrast: 0.2 }]);
+  assert.equal(compareConstellations(four, five).isDuplicate, false);
+  assert.equal(compareConstellations(five, five).isDuplicate, true);
+  assert.equal(compareConstellations(null, undefined).isDuplicate, false);
+  assert.deepEqual(computeConstellationFingerprint(null, null).points, []);
+  // Cells stacked on one spot, or on one line, must not break the fit.
+  const stacked = fingerprint(Array.from({ length: 6 }, () => ({ x: 10, y: 10 })));
+  assert.equal(typeof compareConstellations(stacked, stacked).isDuplicate, "boolean");
+});
+
+test("duplicate detection end to end: analyzed photos sharing one grid position, with and without vignette", () => {
+  const SIDE = 640;
+  for (const vignette of [false, true]) {
+    // A phone mounted slightly askew tilts every photo the same way.
+    const tilt = vignette ? 2 : 0;
+    for (const n of [0, 20, 55]) {
+      const slides = [1, 2, 3, 4].map((seed) => generateSyntheticSlide({
+        width: 700, height: 700, grid_mode: "single_square_1mm",
+        numLive: Math.round(n * 0.8), numDead: n - Math.round(n * 0.8), debris: 4, vignette: false, seed: 1000 * n + seed,
+      }));
+      const shoot = (slide, options) => {
+        const { cells, calibration } = analyzeRGBA(photograph(slide, SIDE, { vignette, ...options }), SIDE, SIDE, {}, false);
+        return computeConstellationFingerprint(cells, calibration);
+      };
+      const photos = slides.map((s) => shoot(s, { tilt }));
+      for (let i = 0; i < photos.length; i++) {
+        for (let j = 0; j < i; j++) {
+          const r = compareConstellations(photos[i], photos[j]);
+          assert.equal(r.isDuplicate, false, `vignette ${vignette}, ${n} cells: ${JSON.stringify(r)}`);
+        }
+      }
+      if (n === 0) continue;
+      const retakes = [{ dx: 15, dy: -15, tilt }, { dx: -9, dy: 6, tilt: 2 - tilt, exposure: 0.7 }];
+      retakes.forEach((options, k) => {
+        const r = compareConstellations(photos[k], shoot(slides[k], options));
+        assert.equal(r.isDuplicate, true, `vignette ${vignette}, ${n} cells, retake ${k}: ${JSON.stringify(r)}`);
+      });
+    }
+  }
 });
 
 console.log(`\nAll ${passed} bench-assist tests passed.`);

@@ -6,7 +6,11 @@ public final class SettingsStore: ObservableObject {
     public static let shared = SettingsStore()
 
     @AppStorage("cytocount.chamberType") public var chamberTypeRaw: String = ChamberType.neubauerImproved.rawValue {
-        didSet { objectWillChange.send() }
+        didSet {
+            // A depth measured for one chamber would silently give wrong concentrations for another.
+            if chamberTypeRaw != oldValue { customDepthMm = nil }
+            objectWillChange.send()
+        }
     }
     @AppStorage("cytocount.gridMode") public var gridModeRaw: String = GridMode.singleSquare1mm.rawValue {
         didSet { objectWillChange.send() }
@@ -32,6 +36,14 @@ public final class SettingsStore: ObservableObject {
     @AppStorage("cytocount.gridSuppress") public var enableGridSuppression: Bool = true {
         didSet { objectWillChange.send() }
     }
+    /// 0 means "not set". Use `manualPxPerMicron`.
+    @AppStorage("cytocount.pxPerMicron") private var pxPerMicronRaw: Double = 0 {
+        didSet { objectWillChange.send() }
+    }
+    /// 0 means "not set". Use `customDepthMm`.
+    @AppStorage("cytocount.customDepthMm") private var customDepthRaw: Double = 0 {
+        didSet { objectWillChange.send() }
+    }
     @AppStorage("cytocount.project") public var defaultProject: String = "" {
         didSet { objectWillChange.send() }
     }
@@ -49,7 +61,20 @@ public final class SettingsStore: ObservableObject {
         set { gridModeRaw = newValue.rawValue }
     }
 
-    public func makeDetectionParams(selectedSquares: [Int] = [0, 2, 6, 8]) -> DetectionParams {
+    /// Image scale in pixels of the original photo per µm; nil detects it from the grid lines.
+    public var manualPxPerMicron: Double? {
+        get { pxPerMicronRaw > 0 ? pxPerMicronRaw : nil }
+        set { pxPerMicronRaw = newValue ?? 0 }
+    }
+
+    /// Chamber depth in mm; nil uses the nominal depth of the selected chamber.
+    public var customDepthMm: Double? {
+        get { customDepthRaw > 0 ? customDepthRaw : nil }
+        set { customDepthRaw = newValue ?? 0 }
+    }
+
+    /// - Parameter selectedSquares: Squares to count; nil uses the default squares of the current grid mode.
+    public func makeDetectionParams(selectedSquares: [Int]? = nil) -> DetectionParams {
         DetectionParams(
             minCellDiameterUm: minCellDiameterUm,
             maxCellDiameterUm: maxCellDiameterUm,
@@ -60,23 +85,30 @@ public final class SettingsStore: ObservableObject {
             chamberType: chamberType,
             dilutionFactor: dilutionFactor,
             enableGridSuppression: enableGridSuppression,
-            selectedSquares: selectedSquares
+            manualPxPerMicron: manualPxPerMicron,
+            selectedSquares: selectedSquares,
+            customDepthMm: customDepthMm
         )
     }
 
-    public func applyPreset(_ preset: DetectionParams) {
+    /// Applies the cell size range and sensitivity of a preset. The chamber is never changed; the grid mode
+    /// is changed only when the preset is offered as a field-of-view choice (`includingGridMode`).
+    public func applyPreset(_ preset: DetectionParams, includingGridMode: Bool = false) {
         minCellDiameterUm = preset.minCellDiameterUm
         maxCellDiameterUm = preset.maxCellDiameterUm
         sensitivity = preset.sensitivity
-        gridMode = preset.gridMode
-        chamberType = preset.chamberType
-        splitClumps = preset.splitClumps
-        enableGridSuppression = preset.enableGridSuppression
+        if includingGridMode { gridMode = preset.gridMode }
     }
 
     public func resetDefaults() {
-        applyPreset(.standard10x)
-        dilutionFactor = 2.0
-        blueLabBThreshold = -4.5
+        let defaults = DetectionParams.standard10x
+        applyPreset(defaults, includingGridMode: true)
+        chamberType = defaults.chamberType
+        splitClumps = defaults.splitClumps
+        enableGridSuppression = defaults.enableGridSuppression
+        dilutionFactor = defaults.dilutionFactor
+        blueLabBThreshold = defaults.blueLabBThreshold
+        manualPxPerMicron = nil
+        customDepthMm = nil
     }
 }

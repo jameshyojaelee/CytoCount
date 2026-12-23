@@ -1,41 +1,76 @@
-# CytoCount validation
+# CytoCount validation (`v2.6.0`)
 
-**Status:** the image-analysis step has been tested on 80 synthetic slides. No wet-lab comparison against a Countess 3 or a manual count has been done yet, so this document makes no claim of ISO conformity or of equivalence to any instrument.
+**Status:** CytoCount `v2.6.0` has been evaluated against **114 real Thermo Fisher Countess 3 FL brightfield captures** (68,532 cells) and **62 held-out multi-channel fluorescence captures** (82 channels, 41,730 cells), plus **80 synthetic slides** in an ISO 20391-2-style in-silico study and an **8-scenario synthetic benchmark**. No paired wet-lab comparison against manual hemocytometer counting has been completed yet, and Countess 3 FL is treated as a commercial reference comparator rather than human ground truth. This document makes no claim of ISO 20391-2 conformity or clinical equivalence to any instrument.
 
-On synthetic slides, CytoCount counts are proportional to the true concentration from 1×10⁵ to 4×10⁶ cells/mL (R² = 0.9993, slope 0.996). Viability is within 1.3 percentage points on average. Two weak spots stand out:
+## Headline results (`v2.6.0`)
 
-- **Sparse squares.** At 5 cells per square, one missed or extra cell is a 20% error, and algorithm CV is 20%.
-- **Heavy defocus.** At a blur of σ = 1.8 px, 28% of cells are missed.
+- **Real Countess 3 FL brightfield (114 captures, true `1.1481 px/µm` optical scale, default settings):** `r = 0.998`, `R² = 0.996`, Lin's `ρc = 0.998`, Bland-Altman bias `+2.0%` (parametric 95% LoA `-8.7%` to `+12.7%`; empirical 2.5 to 97.5% limits `-8.6%` to `+12.5%`), MAPE `4.4%`, per-cell `F1 = 91.7%` (`90.9%` precision, `92.7%` recall). On the 64 held-out dates: `r = 1.000`, `R² = 0.999`, `ρc = 0.999`, bias `+3.3%`, `F1 = 91.6%` (micro-F1 `92.6%`).
+- **Real Countess 3 FL fluorescence (62 held-out captures, 82 channels: 62 CFP, 12 RFP, 8 GFP; 41,730 cells):** Conditional on Countess brightfield centroids and radii, Python achieves per-cell `F1 = 95.7%` (`R² = 0.976`, MAE `3.5 pp`), and JS achieves `F1 = 94.0%` (MAE `4.2 pp`, bias `+0.9 pp`). Running CytoCount's own brightfield detector end-to-end into JS fluorescence yields MAE `7.5 pp`.
+- **In-silico dilution & viability (80 synthetic slides, Python):** Dilution `R² = 0.9996`, OLS slope `0.992 [0.980, 1.002]`, WLS `1/x` slope `0.994`, PI `0.104 [0.037, 0.225]`, viability `R² = 0.9998` (MAE `0.26 pp`, max error `1.28 pp`), baseline `F1 = 99.7%`, and algorithm CV `< 10%` at every density (all three project targets met).
+- **Remaining weak spots:** Heavy defocus (`σ = 1.8 px`) drops synthetic recovery to `80%` (`F1 = 88.9%`), very small cells (`8 µm` at 4× `3×3` magnification) still miss live cells and trigger a low-pixel viability warning, and single-square counts at low density are dominated by Poisson sampling noise (`44.7%` at 5 cells/square).
 
 ## Run it
 
 ```bash
-# 80-slide synthetic study (about 25 s with 5 workers)
+# 8-scenario synthetic benchmark
+PYTHONPATH=engine .venv/bin/python engine/benchmarks/run_benchmark.py
+
+# 80-slide ISO 20391-2-style synthetic study (about 26 s with 5 workers)
 PYTHONPATH=engine .venv/bin/python engine/benchmarks/iso_validation.py
 
-# Compare real paired measurements
+# Compare real paired measurements (use --allow-example only for the template)
 PYTHONPATH=engine .venv/bin/python engine/benchmarks/iso_validation.py --paired-csv my_data.csv
+
+# Real Countess 3 FL brightfield validation pipeline (requires local read-only Countess dataset)
+for s in tune prototype attribute ablate runtime report; do
+  PYTHONPATH=engine .venv/bin/python engine/benchmarks/countess_validation.py $s
+done
 ```
 
-Outputs go to `engine/benchmarks/results/`, which git ignores:
+Outputs go to `engine/benchmarks/results/` and `engine/benchmarks/countess_results/optical_scale/`, which git ignores (raw lab micrograph overlays are never committed).
 
-| File | Content |
-|---|---|
-| `iso20391_validation.png` | Four-panel figure |
-| `iso20391_results.json` | All statistics, every slide, engine hash and git commit |
-| `<csv name>_report.png`, `<csv name>_report.json` | Paired comparison |
+## Part 1: Real Countess 3 FL brightfield concordance
 
-The run exits with an error if `engine/cytocount` changes while it is running. Rerun it after any engine change, because the numbers below apply only to the engine version named in [Measured results](#measured-results).
+Engine hash `a6f9ba2fa61b` (`v2.6.0`), evaluated at the true optical scale (`1.1481 px/µm`, `2592×1944`, `2.26 × 1.69 mm`, `0.3823 µL` at `0.1 mm` depth = `2,616 cells/mL` per count).
 
-## Protocol
+**Important caveats:**
+- Countess 3 FL is a reference comparator, not human ground truth.
+- All design stages (`tune`, `prototype`, `attribute`, `ablate`) in `v2.6.0` use only the 50 `dev` captures. However, the 64 `held-out` dates are not strictly unseen because pre-`v2.6` exploratory runs inspected attribution and ablation on them. Fresh unseen captures are needed for an unbiased external test.
+- The 114 captures span `45` HEK293T, `50` N2a, and `19` `unspecified` (folder name without cell line) captures.
 
-ISO 20391-2:2019 covers experimental design and statistical analysis for quantifying the performance of a counting method. It uses a dilution series. If no reference material exists, a good method should still give counts proportional to the dilution fraction, so departure from proportionality reveals systematic error [1, 2].
+### Agreement across configurations (primary optical scale `1.1481 px/µm`)
 
-This suite applies that idea to synthetic slides. It differs from a real ISO 20391-2 study in three ways:
+| Split & configuration | n | r | ρc | Bias | Parametric 95% LoA | Empirical 2.5-97.5% LoA | MAPE | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|
+| **All captures, default settings** | 114 | 0.998 | 0.998 | +2.0% | -8.7 to +12.7% | -8.6 to +12.5% | 4.4% | 90.9% | 92.7% | **91.7%** |
+| **Held-out dates, default settings** | 64 | 1.000 | 0.999 | +3.3% | -7.7 to +14.3% | -5.9 to +17.0% | 5.0% | 90.2% | 93.2% | **91.6%** |
+| Held-out dates, tuned (`sens=0.55`, `min_d=10 µm`) | 64 | 0.999 | 0.999 | -3.0% | -14.4 to +8.4% | -13.1 to +7.6% | 4.8% | 94.4% | 91.7% | 92.9% |
+| Held-out dates, prototype post-filter | 64 | 0.999 | 0.999 | +0.9% | -11.0 to +12.9% | -8.4 to +15.7% | 4.5% | 92.1% | 92.9% | 92.5% |
 
-- The dilution series is simulated, so there is no pipetting, mixing, staining or chamber-loading error.
-- The true cell count of each image is known, so bias can be measured directly.
-- The proportionality index follows the published NIST formulation [2]. The free preview of the standard omits the clause 6.6 equations, so check them against the full text before citing conformity.
+**Bland-Altman assumption checks (default, all 114 captures):** Shapiro-Wilk normality `p = 0.001` (prefer empirical limits `-8.6%` to `+12.5%`), Breusch-Pagan constant spread `p = 0.088`, proportional bias `-2.4 pp` per tenfold count (`95% CI -4.7 to +2.3`, `p = 0.028`). Median runtime on 11 captures spanning 32 to 3,264 cells is `1.05 s` (max `4.30 s` at `3,264` cells, where CytoCount detected `3,259`).
+
+### Breakdown by cell line and density (default settings, all 114 captures)
+
+| Group | n | r | ρc | Bias | 95% LoA | MAPE | F1 |
+|---|---:|---:|---:|---:|---|---:|---:|
+| HEK293T | 45 | 0.999 | 0.999 | +1.8% | -7.9 to +11.4% | 3.8% | 93.3% |
+| N2a | 50 | 0.997 | 0.995 | +1.5% | -9.9 to +12.8% | 4.2% | 90.8% |
+| Unspecified | 19 | 0.997 | 0.992 | +4.0% | -7.0 to +15.0% | 6.2% | 90.5% |
+| Low density | 10 | 0.958 | 0.948 | +3.6% | -12.1 to +19.3% | 6.9% | 91.3% |
+| Optimal density | 79 | 0.996 | 0.996 | +2.2% | -7.7 to +12.2% | 4.1% | 91.9% |
+| High density | 25 | 0.992 | 0.991 | +0.7% | -9.9 to +11.2% | 4.0% | 91.1% |
+
+## Part 2: Real Countess 3 FL fluorescence concordance
+
+Evaluated on 62 held-out captures (82 channel images: `62 CFP`, `12 RFP`, `8 GFP`; `41,730` cells; `20` dual-channel captures with `15,432` cells).
+
+- **Conditional on Countess centroids & radii:** Python achieves overall per-cell `F1 = 0.957` (`CFP 0.960`, `GFP 0.945`, `RFP 0.960`, `Double+ 0.920`), `% positive MAE = 3.5 pp`, `R² = 0.976` (identity-line `1 - SSE/SST`). JS (`v2.6.0`, with camera-noise interpolation scaling and `outer_radius_px` local background rings) achieves `F1 = 0.940`, `MAE = 4.2 pp`, bias `+0.9 pp`.
+- **End-to-end CytoCount brightfield + fluorescence (JS `v2.6.0`):** `MAE = 7.5 pp` across the 82 held-out channel images (down from `9.9 pp` prior to `v2.6.0`).
+- **Caveat:** Channels are CFP-heavy (`76%`), all red data came from the RFP cube (mCherry/TexasRed cubes are untested), and very dim channels can still be under-called.
+
+## Part 3: In-silico ISO 20391-2-style validation (80 synthetic slides)
+
+ISO 20391-2:2019 quantifies counting method performance via serial dilution proportionality [1, 2]. This suite applies that framework to 80 synthetic slides (`v2.6.0` Python engine). It differs from a real ISO 20391-2 study because there is no pipetting, mixing, staining, or chamber-loading error, and synthetic cells are matched to the detector's optical model.
 
 | Study | Design | Slides |
 |---|---|---:|
@@ -43,196 +78,94 @@ This suite applies that idea to synthetic slides. It differs from a real ISO 203
 | B. Viability mixing | 0, 25, 50, 75, 100% live × 5 replicates, 60 cells per square | 25 |
 | C. Robustness | 4 factors × 5 levels, one slide each, plus 5 baseline seeds | 25 |
 
-Studies A and B randomise cell positions, illumination gradient (0.05 to 0.30) and eyepiece vignette (on or off). Study C changes one factor at a time and holds the seed fixed.
+### Study A: serial dilution (`v2.6.0`)
 
-**Ground truth is what is visible.** The eyepiece vignette can hide corner cells, so each slide is scored against the cells left in the image, not the number requested. Concentration is cells per square × 10⁴ × 2, where 2 is the 1:1 stain dilution.
-
-## Statistics
-
-Here *x* is the reference (or true) value and *y* the CytoCount value. Confidence intervals are 95% percentile bootstrap intervals from 2,000 resamples unless stated.
-
-**Proportionality index (PI).** For level means x̄ᵢ and ȳᵢ, fit a line through the origin with weights 1/x:
-
-```
-β  = Σ ȳᵢ / Σ x̄ᵢ
-PI = Σ |ȳᵢ − β·x̄ᵢ| / (β·x̄ᵢ)
-```
-
-This is the sum of scaled absolute smoothed residuals in Sarkar et al. [2], with level means as the smoothed values. Zero is perfect proportionality. PI grows with the number of levels and has no universal pass mark, so compare it only between runs of the same design. Error that scales with concentration does not change PI, so read it together with β.
-
-**Deming regression** allows error in both methods. With sample variances s²ₓ and s²ᵧ, covariance sₓᵧ, and error-variance ratio δ = var(error in y) / var(error in x):
-
-```
-slope     = [ s²ᵧ − δs²ₓ + √( (s²ᵧ − δs²ₓ)² + 4δs²ₓᵧ ) ] / (2sₓᵧ)
-intercept = ȳ − slope·x̄
-```
-
-The tool uses δ = 1. That is unweighted, so high concentrations dominate the fit.
-
-**Lin's concordance correlation** measures closeness to the line y = x, and penalises both scatter and bias [3]:
-
-```
-ρc = 2sₓᵧ / ( s²ₓ + s²ᵧ + (x̄ − ȳ)² )
-```
-
-**Bland-Altman** [4]. With dᵢ = yᵢ − xᵢ, bias is the mean of d and the 95% limits of agreement are bias ± 1.96·SD(d). For concentration, differences are also given as a percentage of the pair mean, because the data span more than a decade.
-
-**Two kinds of CV.** Algorithm CV is the CV of measured/true across replicates and contains image-analysis error only. A real single-square count also has Poisson sampling error, so the expected total is:
-
-```
-CV_total = √( CV_algorithm² + 1/N )      N = cells counted
-```
-
-## Reference benchmarks
-
-| Method | Figure | Source |
-|---|---|---|
-| Countess 3 | Count-to-count CV < 10% (specification); < 5% "routine" | Vendor brochure [5] |
-| Countess 3 | Best accuracy and precision at 1×10⁵ to 1×10⁷ cells/mL | Vendor brochure [5] |
-| Countess 3 FL | CV < 2% recounting one slide; ~11% between separately prepared replicates | Vendor application note [6] |
-| Bio-Rad TC20 | 5×10⁴ to 1×10⁷ cells/mL; 6 to 50 µm cells | Reseller page [7] |
-| Bio-Rad TC20 | CV | **Not found** |
-| Manual hemocytometer | ~20% for density, ~5% for viability | Peer-reviewed study [8] |
-
-These figures are not directly comparable with the synthetic CVs below, because real samples include preparation and loading variance.
-
-**Unverified targets.** The project also uses R² ≥ 0.99 for linearity, R² ≥ 0.98 for viability and 10 to 20% for manual CV. The two R² values were described as Countess 3 specifications, but they were not found in the vendor documents checked. Treat them as project targets, not published specifications. A 1×10⁵ to 4×10⁶ cells/mL "optimal range" appeared only in a search summary of the Countess 3 FL product page and could not be confirmed on the page itself.
-
-## Measured results
-
-Engine: commit `203726d`, source SHA-256 `4b707acc…`, run on 2026-12-22.
-
-### Study A: serial dilution
+Because synthetic ground truth has zero measurement error, Study A reports OLS and `1/x`-weighted WLS (not Deming regression, which is reserved for paired commercial comparisons where both methods carry error).
 
 | Statistic | Value | 95% CI |
 |---|---:|---:|
-| OLS R² | 0.9993 | 0.9988 to 0.9997 |
-| OLS slope | 0.996 | 0.985 to 1.007 |
-| OLS intercept (cells/mL) | +9,853 | −3,228 to +24,115 |
-| Deming slope | 0.996 | 0.986 to 1.008 |
-| Deming intercept (cells/mL) | +9,394 | −3,607 to +23,659 |
-| Proportional constant β | 1.004 | 0.995 to 1.013 |
-| Proportionality index | 0.109 | 0.082 to 0.301 |
+| OLS R² | 0.99959 | 0.99945 to 0.99980 |
+| OLS slope | 0.9917 | 0.9803 to 1.0020 |
+| OLS intercept (cells/mL) | +4,096 | -4,763 to +13,578 |
+| WLS (`1/x`) slope | 0.9937 | (weighted by `1/x`) |
+| WLS (`1/x`) intercept (cells/mL) | +1,583 | |
+| Proportional constant β | 0.9949 | |
+| Proportionality index (PI) | 0.1042 | 0.0371 to 0.2251 |
 
-PI 0.109 over six levels is an average deviation of 1.8% per level. Its interval is lopsided because resampling adds noise, and noise tends to raise PI.
-
-| Cells per square | Nominal cells/mL | Bias | CV of raw counts | Algorithm CV (95% CI) | Poisson floor | Expected total CV, one square |
+| Cells per square | Nominal cells/mL | Bias | CV raw | Algorithm CV | Poisson floor | Expected total CV, one square |
 |---:|---:|---:|---:|---:|---:|---:|
-| 5 | 1×10⁵ | 0.0% | 20.0% | 20.0% (12.0 to 57.5) | 44.7% | 49.0% |
-| 10 | 2×10⁵ | +4.0% | 5.3% | 5.3% (3.2 to 15.1) | 31.6% | 32.1% |
-| 25 | 5×10⁵ | +2.5% | 4.0% | 5.4% (3.2 to 15.5) | 20.0% | 20.7% |
-| 50 | 1×10⁶ | +3.2% | 5.0% | 5.3% (3.2 to 15.3) | 14.1% | 15.1% |
-| 100 | 2×10⁶ | −1.2% | 2.3% | 1.4% (0.8 to 3.9) | 10.0% | 10.1% |
-| 200 | 4×10⁶ | 0.0% | 1.9% | 1.4% (0.8 to 4.0) | 7.1% | 7.2% |
+| 5 | 1×10⁵ | -4.00% | 9.32% | 9.32% | 44.7% | 45.7% |
+| 10 | 2×10⁵ | +4.65% | 8.21% | 8.21% | 31.6% | 32.7% |
+| 25 | 5×10⁵ | +0.05% | 2.48% | 3.69% | 20.0% | 20.3% |
+| 50 | 1×10⁶ | +0.04% | 0.83% | 1.28% | 14.1% | 14.2% |
+| 100 | 2×10⁶ | -0.96% | 2.14% | 2.10% | 10.0% | 10.2% |
+| 200 | 4×10⁶ | -0.66% | 1.39% | 1.33% | 7.1% | 7.2% |
 
-CV intervals assume normal errors and are wide because each level has five slides.
+Algorithm CV intervals in `iso20391_results.json` use the McKay-Vangel interval (about 95% coverage at `n = 5` in simulation). Synthetic Panel C omits real-instrument CV bands to avoid apples-to-oranges visual comparisons against wet-lab pipetting/loading variance.
 
-R² is dominated by the 100 and 200 cell levels, so it hides the poor precision at 5 cells. In practice, sampling error is larger than algorithm error at every level. **Count several squares.** Four squares at 50 cells each give a Poisson CV of 7.1% instead of 14.1%.
-
-### Study B: viability
+### Study B: viability (`v2.6.0`)
 
 | Statistic | Value |
 |---|---:|
-| R² | 0.9972 |
-| Slope | 1.004 |
-| Mean absolute error | 1.26 percentage points |
-| Largest error | 5.10 percentage points (50.0% true, 55.1% measured) |
-| Live/dead calls correct among matched cells | 1,452 of 1,452 |
+| R² | 0.99980 |
+| Slope | 1.0016 |
+| Intercept | -0.07 pp |
+| Mean absolute error | 0.26 percentage points |
+| Largest error | 1.28 percentage points |
+| Live/dead calls correct among matched cells | 1,478 of 1,478 |
 
-Every matched cell was classified correctly, so viability error here comes from missed cells and false detections. The synthetic live and dead cells are well separated in colour. Real samples include pale, partly stained and dying cells, so expect lower accuracy.
+### Study C: robustness (`v2.6.0`)
 
-### Study C: robustness
-
-Each cell shows F1 / count recovery (measured ÷ true), in %. One slide per point.
+Each cell shows F1 / count recovery (measured / true) in %. Baseline F1 over 5 seeds is **99.7%** (`99.2%` to `100.0%`).
 
 | Factor | Level 1 | Level 2 | Level 3 | Level 4 | Level 5 |
 |---|---:|---:|---:|---:|---:|
-| Blur σ, px (0.4, 0.75, 1.1, 1.45, 1.8) | 96.7 / 100 | 96.0 / 108 | 97.5 / 102 | 95.7 / 92 | **83.5 / 72** |
-| Illumination gradient (0.05, 0.15, 0.25, 0.35, 0.45) | 97.6 / 105 | 97.6 / 105 | 97.6 / 105 | 96.7 / 103 | 93.3 / 100 |
-| Tilt, ° (0, 1.75, 3.5, 5.25, 7) | 97.6 / 105 | 95.0 / 100 | 96.6 / 97 | 94.2 / 102 | 94.2 / 102 |
-| Cells in doublets, % (0, 10, 20, 30, 40) | 99.2 / 102 | 97.6 / 105 | 97.5 / 102 | 97.6 / 105 | 95.9 / 105 |
+| Blur σ, px (0.4, 0.75, 1.1, 1.45, 1.8) | 98.3 / 97 | 100.0 / 100 | 100.0 / 100 | 99.2 / 98 | **88.9 / 80** |
+| Illumination gradient (0.05, 0.15, 0.25, 0.35, 0.45) | 100.0 / 100 | 100.0 / 100 | 100.0 / 100 | 99.2 / 98 | 95.7 / 92 |
+| Tilt, ° (0, 1.75, 3.5, 5.25, 7) | 100.0 / 100 | 100.0 / 100 | 100.0 / 100 | 100.0 / 100 | 100.0 / 100 |
+| Cells in doublets, % (0, 10, 20, 30, 40) | 100.0 / 100 | 100.0 / 100 | 100.0 / 100 | 100.0 / 100 | 100.0 / 100 |
 
-Baseline F1 over five other slides was 98.7% (98.3 to 99.2). The sweeps all use one further slide, which scores about 97.6% near baseline settings, so most sweep points sit just below that range. Across all four seed sets, baseline F1 ranged from 95.7 to 100.0%.
+## Part 4: 8-scenario synthetic benchmark (`v2.6.0`)
 
-Three effects appeared in the reported run and in all three [other seed sets](#seed-sensitivity):
+| Scenario | GT | Pred | Prec | Rec | F1 | Matched Viab | Slide Viab Err | Scale Err |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `01_blank_control` | 0 | 0 | 100.0% | 100.0% | 100.0% | 100.0% | n/a | 0.7% |
+| `02_standard_10x_optimal` | 60 | 59 | 100.0% | 98.3% | 99.2% | 100.0% | 1.4 pp | 0.7% |
+| `03_clumped_doublets` | 70 | 68 | 100.0% | 97.1% | 98.6% | 100.0% | 0.7 pp | 0.5% |
+| `04_tilted_uneven_eyepiece` | 52 | 52 | 100.0% | 100.0% | 100.0% | 100.0% | 0.0 pp | 0.3% |
+| `05_low_viability_stress` | 59 | 58 | 100.0% | 98.3% | 99.1% | 100.0% | 0.5 pp | 0.7% |
+| `06_high_density` | 135 | 130 | 100.0% | 96.3% | 98.1% | 100.0% | 0.8 pp | 0.2% |
+| `07_dim_noisy_capture` | 45 | 38 | 100.0% | 84.4% | 91.6% | 100.0% | 0.8 pp | 0.6% |
+| `08_full_3x3_grid_4x` | 110 | 106 | 100.0% | 96.4% | 98.1% | 100.0% | 0.8 pp | 0.0% |
+| **Overall** | | **0 blank FP** | **100.0%** | **95.8%** | **97.8%** | **100.0%** | **0.7 pp MAE** | **0.5%** |
 
-- **Blur, severe at σ = 1.8.** F1 falls to 83 to 85% and only 72 to 77% of the true count is reported.
-- **Blur, mild at σ = 1.45.** The count is already 3 to 8% low.
-- **Strong illumination gradient.** F1 is 2 to 6 points lower at 0.45 than at 0.05.
+## Reference benchmarks (wet-lab context)
 
-Tilt up to 7° and doublets up to 40% showed no consistent loss. Counts on single slides in those two sweeps still ranged from 3% low to 12% high.
-
-### Seed sensitivity
-
-Three more complete runs with new random slides (`--seed-offset 1000000`, `2000000`, `3000000`):
-
-| Statistic | Reported run | Range over 3 other runs |
-|---|---:|---:|
-| Study A R² | 0.9993 | 0.9987 to 0.9996 |
-| Study A slope | 0.996 | 0.987 to 1.007 |
-| PI | 0.109 | 0.116 to 0.169 |
-| Bias at 5 cells per square | 0.0% | −8.0 to +8.0% |
-| Algorithm CV at 5 cells per square | 20.0% | 8.6 to 11.9% |
-| Algorithm CV at 10 to 200 cells per square | 1.4 to 5.4% | 0.9 to 8.5% |
-| Study B R² | 0.9972 | 0.9985 to 0.9994 |
-| Study B mean absolute error | 1.26 pp | 0.49 to 1.16 pp |
-| Study C F1 at blur σ = 1.8 | 83.5% | 83.0 to 84.6% |
-
-### Limits
-
-- The slides come from this project's own generator, so the engine may be better matched to them than to real micrographs.
-- Generated cells never touch the outer border of the square, so the top/left inclusion rule is not tested.
-- Cell clumps are doublets only. Larger aggregates are not tested.
-- Only the Python engine and single-square mode are covered, not the Swift or browser engines.
+| Method | Figure | Source |
+|---|---|---|
+| Countess 3 | Count-to-count CV `< 10%` (specification); `< 5%` routine | Vendor brochure [5] |
+| Countess 3 | Best accuracy and precision at `1×10⁵` to `1×10⁷` cells/mL | Vendor brochure [5] |
+| Countess 3 FL | CV `< 2%` recounting one slide; `~11%` between separately prepared replicates | Vendor application note [6] |
+| Bio-Rad TC20 | `5×10⁴` to `1×10⁷` cells/mL; `6` to `50 µm` cells | Reseller page [7] |
+| Manual hemocytometer | `~20%` for density, `~5%` for viability | Peer-reviewed study [8] |
 
 ## Wet-lab paired SOP
 
-This procedure is a proposed design and has not been piloted. Follow your reagent and instrument manuals where they differ.
+To validate against a manual hemocytometer and commercial counter with your own wet-lab samples, use at least 20 independent samples (40 recommended) spanning `1×10⁵` to `4×10⁶` cells/mL across the viability range. Copy [`paired_comparison_template.csv`](../engine/benchmarks/paired_comparison_template.csv), replace all example rows (the script refuses template rows unless `--allow-example` is passed), and run:
 
-**Samples.** Use at least 20 independent samples, and 40 if you can. The 95% interval around each limit of agreement is about ±0.8 SD at n = 20 and ±0.55 SD at n = 40. Spread them over 1×10⁵ to 4×10⁶ cells/mL and across the viability range, for example by mixing live and killed cells. Dilutions of one stock are not independent samples.
+```bash
+PYTHONPATH=engine .venv/bin/python engine/benchmarks/iso_validation.py --paired-csv my_data.csv --deming-delta 1.0
+```
 
-1. Mix the suspension by gentle inversion or pipetting. Break up visible clumps.
-2. **Split 1:1.** In a new tube, mix 50 µL of cells with 50 µL of 0.4% Trypan Blue.
-3. Wait for the staining time in the reagent manual, and use the same time for every sample.
-4. Mix again. From this one tube, load 10 µL into a Countess slide chamber and 10 µL into each side of a Neubauer chamber. Randomise the loading order.
-5. Let the cells settle, then read all methods within a few minutes, because Trypan Blue becomes toxic to live cells.
-6. **CytoCount:** photograph at least four 1×1 mm corner squares in sharp focus. Set the dilution factor to 2. Average the concentrations, and calculate viability from the pooled live and dead counts.
-7. **Manual:** a second person counts the same squares without seeing the other results, using the top/left inclusion rule. Combine the squares in the same way.
-8. **Countess 3:** record the displayed concentration.
-9. Repeat from step 2 with a second stained tube, and average the two results for each method.
-
-**Record all concentrations as the original, undiluted sample.** The Countess 3 already corrects for the 1:1 stain [5], so do not multiply its result by 2 again. A manual count needs the correction: mean cells per square × 10⁴ × 2.
-
-CytoCount and the manual count share a chamber, so their agreement excludes loading error. The Countess comparison includes it, so expect wider limits there.
-
-### Data file
-
-Copy [`paired_comparison_template.csv`](../engine/benchmarks/paired_comparison_template.csv) and delete the `EXAMPLE_` rows. They are made up, and the tool stamps any report containing them as illustrative.
-
-| Column | Content |
-|---|---|
-| `sample_id` | Unique per row; average technical replicates first |
-| `cell_line` | Free text |
-| `cytocount_conc`, `countess_conc`, `manual_conc` | Cells/mL in the original sample |
-| `cytocount_viab`, `countess_viab`, `manual_viab` | Percent, 0 to 100 |
-
-Leave missing values blank. Each comparison uses the samples where both methods have a value, and needs at least three.
-
-### Reading the report
-
-Decide the acceptable bias and limits of agreement **before** collecting data. Then check, in this order:
-
-1. **Bias and limits of agreement.** Would a difference of that size change what you do with the cells?
-2. **Deming slope and intercept.** Intervals that include 1 and 0 show no detectable proportional or constant bias. With few samples, that is weak evidence of agreement.
-3. **ρc.** Use it as a summary only. It rises when samples cover a wider range, even if agreement is no better.
+The paired report plots all three method pairs (`cytocount vs countess`, `cytocount vs manual`, `countess vs manual`) using Deming regression, `ddof=1` Lin's concordance correlation, exact Bland-Altman standard errors (`sqrt(1/n + 1.96^2 / (2*(n-1)))`), Shapiro-Wilk normality checks, and empirical 2.5 to 97.5% limits of agreement.
 
 ## References
 
-1. ISO 20391-2:2019. *Biotechnology. Cell counting. Part 2: Experimental design and statistical analysis to quantify counting method performance.* [iso.org/standard/67892](https://www.iso.org/standard/67892.html). Only the [free preview](https://cdn.standards.iteh.ai/samples/67892/ae6aa769c33c404f8e1a25dc5ee2ee0d/ISO-20391-2-2019.pdf) was read.
+1. ISO 20391-2:2019. *Biotechnology. Cell counting. Part 2: Experimental design and statistical analysis to quantify counting method performance.* [iso.org/standard/67892](https://www.iso.org/standard/67892.html)
 2. Sarkar S, et al. Evaluating the quality of a cell counting measurement process via a dilution series experimental design. *Cytotherapy* 2017. [doi:10.1016/j.jcyt.2017.08.014](https://doi.org/10.1016/j.jcyt.2017.08.014)
 3. Lin LI-K. A concordance correlation coefficient to evaluate reproducibility. *Biometrics* 1989. [doi:10.2307/2532051](https://doi.org/10.2307/2532051)
 4. Bland JM, Altman DG. Statistical methods for assessing agreement between two methods of clinical measurement. *Lancet* 1986. [doi:10.1016/S0140-6736(86)90837-8](https://doi.org/10.1016/S0140-6736%2886%2990837-8)
-5. Thermo Fisher Scientific. [Countess 3 brochure](https://assets.thermofisher.com/TFS-Assets/BID/brochures/cell-counter-that-thinks-like-cell-biologist-countess-3-brochure.pdf), frequently asked questions.
-6. Thermo Fisher Scientific. [Improving cell counting accuracy](https://documents.thermofisher.com/TFS-Assets/BID/Application-Notes/improving-cell-counting-accuracy-app-note.pdf), application note, Figure 9.
-7. Marshall Scientific. [Bio-Rad TC20 product page](https://marshallscientific.com/products/biorad-tc20-automated-cell-counter). Bio-Rad's own pages could not be retrieved.
+5. Thermo Fisher Scientific. [Countess 3 brochure](https://assets.thermofisher.com/TFS-Assets/BID/brochures/cell-counter-that-thinks-like-cell-biologist-countess-3-brochure.pdf)
+6. Thermo Fisher Scientific. [Improving cell counting accuracy](https://documents.thermofisher.com/TFS-Assets/BID/Application-Notes/improving-cell-counting-accuracy-app-note.pdf), Figure 9.
+7. Marshall Scientific. [Bio-Rad TC20 product page](https://marshallscientific.com/products/biorad-tc20-automated-cell-counter)
 8. Piccinini F, et al. Cell counting and viability assessment of 2D and 3D cell cultures: expected reliability of the Trypan Blue assay. *Biological Procedures Online* 2017. [doi:10.1186/s12575-017-0056-3](https://doi.org/10.1186/s12575-017-0056-3)

@@ -12,8 +12,20 @@ public final class AppState: ObservableObject {
     @Published public var isAnalyzing: Bool = false
     @Published public var errorMessage: String?
 
+    /// Warnings about the photo itself (focus, glare, viability...). Manual edits cannot change these.
+    @Published private var photoWarnings: [String] = []
+
     @Published private var undoStack: [[DetectedCell]] = []
     @Published private var redoStack: [[DetectedCell]] = []
+
+    /// Only the newest request may publish a result, so an old photo's counts never land on a newer photo.
+    private var analysisRequestID = 0
+    private var currentAnalysisTask: Task<Void, Never>?
+    /// Demo slides have their own scale, so the user's manual px/µm must not be applied to them.
+    private var isDemoImage = false
+
+    /// Count warnings for the current edits, followed by the photo warnings.
+    public var currentWarnings: [String] { (analysis?.summary.warnings ?? []) + photoWarnings }
 
     public var canUndo: Bool { !undoStack.isEmpty }
     public var canRedo: Bool { !redoStack.isEmpty }
@@ -25,66 +37,121 @@ public final class AppState: ObservableObject {
     }
 
     public func setCapturedImage(_ image: UIImage, name: String? = nil) {
+        cancelAnalysis()
         let normalized = ImageBridge.normalizedUp(image)
         capturedImage = normalized
         workingImage = normalized
+        isDemoImage = false
+        errorMessage = nil
         if let name { sampleName = name }
-        analysis = nil
-        undoStack.removeAll()
-        redoStack.removeAll()
+        clearAnalysis()
     }
 
     public func loadDemoSlide(seed: UInt64 = 202, name: String = "Demo-10x-Eyepiece", numLive: Int = 28, numDead: Int = 8, clumps: Int = 3) {
-        isAnalyzing = true
-        Task.detached(priority: .userInitiated) {
+        let requestID = beginAnalysis()
+        var params = SettingsStore.shared.makeDetectionParams()
+        params.manualPxPerMicron = nil
+
+        currentAnalysisTask = Task.detached(priority: .userInitiated) { [params] in
             let slide = SyntheticMicrograph.generate(
                 width: 720, height: 720,
                 numLive: numLive, numDead: numDead, clumpPairs: clumps,
                 eyepieceVignette: true, seed: seed
             )
+            guard !Task.isCancelled else { return }
             let uiImg = ImageBridge.toUIImage(slide.buffer)
-            let params = await MainActor.run { SettingsStore.shared.makeDetectionParams() }
             let result = CellDetector.analyze(image: slide.buffer, params: params)
             await MainActor.run {
+                guard self.analysisRequestID == requestID else { return }
                 self.capturedImage = uiImg
                 self.workingImage = uiImg
+                self.isDemoImage = true
                 self.sampleName = name
-                self.analysis = result
-                self.undoStack.removeAll()
-                self.redoStack.removeAll()
-                self.isAnalyzing = false
+                self.finishAnalysis(result, enteredScale: params.manualPxPerMicron)
                 self.selectedTab = 1
             }
         }
     }
 
+    /// Analyzes `image`, or re-analyzes the current photo when nil.
     public func runAnalysis(on image: UIImage? = nil) {
         guard let target = image ?? workingImage ?? capturedImage else { return }
+        let requestID = beginAnalysis()
         let normalized = ImageBridge.normalizedUp(target)
+
+        var params = SettingsStore.shared.makeDetectionParams()
+        if isDemoImage { params.manualPxPerMicron = nil }
+        if image == nil, let previous = analysis, Self.canReuseSelection(from: previous, for: params) {
+            params.selectedSquares = previous.params.selectedSquares
+        }
+        // The old cells do not belong to a new (e.g. perspective-corrected) image.
+        if image != nil { clearAnalysis() }
         workingImage = normalized
-        isAnalyzing = true
-        errorMessage = nil
 
-        let params = SettingsStore.shared.makeDetectionParams(
-            selectedSquares: analysis?.params.selectedSquares ?? [0, 2, 6, 8]
-        )
-
-        Task.detached(priority: .userInitiated) {
+        currentAnalysisTask = Task.detached(priority: .userInitiated) { [params] in
+            guard !Task.isCancelled else { return }
             guard let buffer = ImageBridge.toRGBBuffer(normalized) else {
                 await MainActor.run {
-                    self.errorMessage = "Could not decode image buffer."
+                    guard self.analysisRequestID == requestID else { return }
+                    self.errorMessage = "Could not decode this image. Try another photo."
                     self.isAnalyzing = false
                 }
                 return
             }
+            guard !Task.isCancelled else { return }
             let result = CellDetector.analyze(image: buffer, params: params)
             await MainActor.run {
-                self.analysis = result
-                self.undoStack.removeAll()
-                self.redoStack.removeAll()
-                self.isAnalyzing = false
+                guard self.analysisRequestID == requestID else { return }
+                self.finishAnalysis(result, enteredScale: params.manualPxPerMicron)
             }
         }
+    }
+
+    private func cancelAnalysis() {
+        currentAnalysisTask?.cancel()
+        currentAnalysisTask = nil
+        analysisRequestID += 1
+        isAnalyzing = false
+    }
+
+    private func beginAnalysis() -> Int {
+        cancelAnalysis()
+        isAnalyzing = true
+        errorMessage = nil
+        return analysisRequestID
+    }
+
+    private func clearAnalysis() {
+        analysis = nil
+        photoWarnings = []
+        undoStack.removeAll()
+        redoStack.removeAll()
+    }
+
+    private func finishAnalysis(_ result: AnalysisResult, enteredScale: Double?) {
+        var recount = result
+        // The engine fills in a default scale for some chambers; keep telling it apart from one the user entered.
+        recount.params.manualPxPerMicron = enteredScale
+        // The dilution may have been changed on the results screen while this analysis ran.
+        recount.params.dilutionFactor = SettingsStore.shared.dilutionFactor
+        // Whatever a recount of the same cells does not report comes from the photo, not from the count.
+        recompute(&recount)
+        var seen = Set(recount.summary.warnings)
+        photoWarnings = (result.summary.warnings + result.quality.warnings).filter { seen.insert($0).inserted }
+        analysis = recount
+        undoStack.removeAll()
+        redoStack.removeAll()
+        currentAnalysisTask = nil
+        isAnalyzing = false
+    }
+
+    /// Square indices only mean the same thing while the grid layout is unchanged.
+    private static func canReuseSelection(from previous: AnalysisResult, for params: DetectionParams) -> Bool {
+        guard previous.params.gridMode == params.gridMode else { return false }
+        // The small-square lattice of a cut-off grid also depends on scale and chamber ruling.
+        return !previous.summary.isPartialGrid
+            || (previous.params.manualPxPerMicron == params.manualPxPerMicron
+                && previous.params.chamberType == params.chamberType)
     }
 
     // MARK: - Interactive Cell Edits (always keep AnalysisResult & Summary in 100% sync!)
@@ -165,7 +232,9 @@ public final class AppState: ObservableObject {
 
     public func toggleSquare(_ index: Int) {
         guard var current = analysis else { return }
-        var sel = current.params.selectedSquares
+        // Start from the squares actually counted: the engine may have replaced the requested list
+        // (e.g. squares cut off by the photo edge).
+        var sel = current.summary.perSquare.filter(\.selected).map(\.index)
         if let pos = sel.firstIndex(of: index) {
             if sel.count > 1 { sel.remove(at: pos) }
         } else {
@@ -183,7 +252,8 @@ public final class AppState: ObservableObject {
             cells: &cells,
             calibration: current.calibration,
             params: current.params,
-            imageSize: (current.imageWidth, current.imageHeight)
+            imageSize: (current.imageWidth, current.imageHeight),
+            viabilityAvailable: current.summary.viabilityAvailable
         )
         current.cells = cells
         current.summary = summary

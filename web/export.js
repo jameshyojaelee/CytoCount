@@ -1,16 +1,22 @@
 /**
- * CytoCount — 100% Client-Side Exporters (CSV, Annotated PNG, and Pure-JS PDF Report).
+ * CytoCount: 100% Client-Side Exporters (CSV, Annotated PNG, and Pure-JS PDF Report).
  * Zero external libraries; works completely offline.
  */
 
-function csvEscape(v) {
-  const s = String(v ?? "");
+import { isCompensated } from "./db.js";
+
+const NUMERIC = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+
+/** One CSV cell. Text a spreadsheet would run as a formula gets a leading apostrophe. */
+export function csvCell(v) {
+  let s = String(v ?? "");
+  if (typeof v === "string" && /^[=+\-@\t\r]/.test(s) && !NUMERIC.test(s)) s = `'${s}`;
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 /** Viability in percent, or null when the image cannot tell live from dead (grayscale). */
 export const viabilityOf = (s) =>
-  s.viability_available === false || !Number.isFinite(s.viability_percent) ? null : s.viability_percent;
+  !s || s.viability_available === false || !Number.isFinite(s.viability_percent) ? null : s.viability_percent;
 
 export const CHAMBERS = {
   neubauer_improved: { name: "Neubauer", depth: 0.1 },
@@ -34,15 +40,23 @@ const median = (v) => {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
 const sum = (v) => v.reduce((a, b) => a + b, 0);
-const summaryOf = (r) => r.summary || r.analysis?.summary || r;
-const paramsOf = (r) => r.params || r.analysis?.params || {};
+const summaryOf = (r) => r?.summary || r?.analysis?.summary || r || {};
+const paramsOf = (r) => r?.params || r?.analysis?.params || {};
+
+/** Depth the count was made with, in mm. "mixed" for a pool of different depths, null when unknown. */
+function depthOf(s, params) {
+  if (s.chamber_depth_mm > 0 || s.chamber_depth_mm === "mixed") return s.chamber_depth_mm;
+  const custom = s.custom_depth_mm ?? params?.custom_depth_mm;
+  return s.chamber_type === "mixed" || custom === "mixed" ? "mixed" : chamberDepth(s.chamber_type, custom);
+}
 
 /** Why a record cannot go into a pool, or "" when it can. */
 export function poolBlocker(record) {
   const s = summaryOf(record);
-  if (record.is_pooled || s.is_pooled) return "Already pooled";
+  if (record?.is_pooled || s.is_pooled) return "Already pooled";
   if (s.fluorescence) return "Fluorescence counts can't be pooled";
   if (!Number.isFinite(s.concentration_per_ml)) return "No concentration";
+  if (!Number.isFinite(s.included_total)) return "Record is incomplete";
   return "";
 }
 
@@ -55,8 +69,10 @@ const T95 = [
 
 /**
  * Combine replicate photos of one sample. Takes History records, pool entries, or bare summaries.
- * Every photo counts once toward the mean. Outliers are flagged, never dropped.
- * The 95% interval follows the spread between photos and is never narrower than counting noise.
+ * The mean is weighted by counted volume (area x depth), which is a plain mean when volumes are equal.
+ * If any photo's volume is unknown, all photos weigh the same. Outliers are flagged, never dropped.
+ * SD and CV describe the plain spread between photos. The 95% interval follows that spread and is
+ * never narrower than counting noise.
  * `summary` has the shape of a single-count summary, so it can be saved and exported like one.
  */
 export function poolReplicateRecords(records) {
@@ -66,11 +82,12 @@ export function poolReplicateRecords(records) {
     const s = summaryOf(r);
     return {
       name: r.name || `#${i + 1}`,
-      live: s.included_live, dead: s.included_dead, total: s.included_total,
+      live: s.included_live || 0, dead: s.included_dead || 0, total: s.included_total,
       concentration_per_ml: s.concentration_per_ml,
       viability_percent: viabilityOf(s),
       dilution_factor: s.dilution_factor, chamber_type: s.chamber_type, grid_mode: s.grid_mode,
       custom_depth_mm: s.custom_depth_mm ?? paramsOf(r).custom_depth_mm ?? null,
+      chamber_depth_mm: depthOf(s, paramsOf(r)),
       squares_counted: s.squares_counted || 1,
       mean_per_large_square: s.mean_per_large_square,
       counted_area_mm2: s.counted_area_mm2 ?? null,
@@ -80,8 +97,13 @@ export function poolReplicateRecords(records) {
   });
   const n = reps.length;
   const conc = reps.map((r) => r.concentration_per_ml);
-  const mean = sum(conc) / n;
-  const sd = n > 1 ? Math.sqrt(sum(conc.map((c) => (c - mean) ** 2)) / (n - 1)) : null;
+  const volumes = reps.map((r) => r.counted_area_mm2 * r.chamber_depth_mm); // 1 mm2 x 1 mm = 1 uL
+  const volumesKnown = volumes.every((v) => Number.isFinite(v) && v > 0);
+  const volume = volumesKnown ? sum(volumes) : null;
+  const weights = volumes.map((v) => (volumesKnown ? v / volume : 1 / n));
+  const mean = sum(conc.map((c, i) => c * weights[i]));
+  const plainMean = sum(conc) / n;
+  const sd = n > 1 ? Math.sqrt(sum(conc.map((c) => (c - plainMean) ** 2)) / (n - 1)) : null;
   const cv = sd !== null && mean > 0 ? (100 * sd) / mean : null;
 
   // A photo stands out when it is further from the median than both the spread of the others
@@ -100,8 +122,13 @@ export function poolReplicateRecords(records) {
   const live = sum(stained.map((r) => r.live)), dead = sum(stained.map((r) => r.dead));
   const total = sum(reps.map((r) => r.total));
   const viability = live + dead ? (100 * live) / (live + dead) : 0;
-  const rel = total > 0 ? 1 / Math.sqrt(total) : 0;
-  const half = Math.max(1.96 * mean * rel, n > 1 ? ((T95[n - 2] ?? 1.96) * sd) / Math.sqrt(n) : 0);
+  // Counting error: 1/sqrt(cells) when every cell stands for the same volume, else propagated per photo.
+  const propagated = Math.sqrt(sum(reps.map((r, i) => (r.total > 0 ? (weights[i] * conc[i]) ** 2 / r.total : 0))));
+  const rel = !(total > 0 && mean > 0) ? 0
+    : volumesKnown && same("dilution_factor") !== "mixed" ? 1 / Math.sqrt(total) : propagated / mean;
+  // sqrt(sum of squared weights) is 1/sqrt(n) for equal volumes and grows when one photo dominates.
+  const spread = n > 1 ? (T95[n - 2] ?? 1.96) * sd * Math.sqrt(sum(weights.map((w) => w * w))) : 0;
+  const half = Math.max(1.96 * mean * rel, spread);
 
   const warnings = [];
   const mixed = [["dilution_factor", "dilutions"], ["chamber_type", "chambers"], ["custom_depth_mm", "depths"], ["grid_mode", "grid modes"]]
@@ -109,12 +136,14 @@ export function poolReplicateRecords(records) {
   if (mixed.length) warnings.push(`Mixed ${mixed.join(", ")}.`);
   const out = reps.map((r, i) => (r.is_outlier ? `#${i + 1}` : "")).filter(Boolean);
   if (out.length) warnings.push(`${out.join(", ")} ${out.length > 1 ? "differ" : "differs"} from the rest.`);
+  if (n > 1 && !volumesKnown) warnings.push("Counted area is unknown for some photos, so all photos have equal weight.");
   if (stained.length && stained.length < n) warnings.push(`Viability from ${stained.length} of ${n} photos.`);
 
   const r1 = (v) => Math.round(v * 10) / 10, r2 = (v) => Math.round(v * 100) / 100;
   const summary = {
     is_pooled: true,
     replicate_count: n,
+    weighting: volumesKnown ? "volume" : "equal",
     live_count: live, dead_count: dead, total_count: total,
     included_live: live, included_dead: dead, included_total: total,
     viability_available: stained.length > 0,
@@ -125,13 +154,13 @@ export function poolReplicateRecords(records) {
     poisson_cv_percent: r2(100 * rel),
     concentration_ci95_low: r1(Math.max(0, mean - half)),
     concentration_ci95_high: r1(mean + half),
-    mean_per_large_square: r2(sum(reps.map((r) => r.mean_per_large_square || 0)) / n),
+    mean_per_large_square: r2(sum(reps.map((r, i) => (r.mean_per_large_square || 0) * weights[i]))),
     squares_counted: sum(reps.map((r) => r.squares_counted)),
     // Photos counted before areas were recorded leave the total unknown.
     counted_area_mm2: reps.every((r) => r.counted_area_mm2 > 0) ? roundArea(sum(reps.map((r) => r.counted_area_mm2))) : null,
     is_partial_grid: reps.some((r) => r.is_partial_grid),
     dilution_factor: same("dilution_factor"), chamber_type: same("chamber_type"),
-    custom_depth_mm: same("custom_depth_mm"), grid_mode: same("grid_mode"),
+    custom_depth_mm: same("custom_depth_mm"), chamber_depth_mm: same("chamber_depth_mm"), grid_mode: same("grid_mode"),
     per_square: [],
     warnings,
   };
@@ -140,7 +169,7 @@ export function poolReplicateRecords(records) {
 
 /** "HEK_01" to "HEK_04" become "HEK_01-04"; anything less regular becomes "<first name>_pooled". */
 export function pooledName(records) {
-  const parts = records.map((r) => (r.name || "").match(/^(.+)_(\d+)$/));
+  const parts = records.map((r) => String(r.name || "").match(/^(.+)_(\d+)$/));
   if (records.length > 1 && parts.every((p) => p && p[1] === parts[0][1])) {
     const nums = parts.map((p) => p[2]).sort((a, b) => a - b);
     if (nums.every((v, i) => !i || +v === +nums[i - 1] + 1)) return `${parts[0][1]}_${nums[0]}-${nums[nums.length - 1]}`;
@@ -182,38 +211,18 @@ export function drawFluorescenceRings(ctx, analysis, { lineWidth = 2, showNegati
   }
 }
 
-function buildFluorescenceSummaryCSV(analysis, { sampleName, project, operator }) {
-  const s = analysis.summary;
-  const f = s.fluorescence;
-  const conc = (v) => (f.scale_known ? v.toExponential(4) : "");
-  const cols = [
-    ["timestamp_utc", new Date().toISOString()], ["sample_name", sampleName], ["project", project], ["operator", operator],
-    ["mode", "fluorescence"], ["counted_from", f.has_brightfield ? "brightfield" : "fluorescence"],
-    ["chamber_type", s.chamber_type], ["dilution_factor", s.dilution_factor],
-    ["counted_area_mm2", f.scale_known ? s.counted_area_mm2 ?? "" : ""], ["is_partial_grid", !!s.is_partial_grid],
-    ["total_cells", f.total],
-    ["concentration_cells_per_ml", conc(s.concentration_per_ml)],
-    ["ci95_low_cells_per_ml", conc(s.concentration_ci95_low)], ["ci95_high_cells_per_ml", conc(s.concentration_ci95_high)],
-    ["poisson_cv_percent", s.poisson_cv_percent],
-    ["px_per_micron", f.scale_known ? analysis.calibration.px_per_micron : ""],
-  ];
-  for (const key of f.channels) {
-    const ch = f.by_channel[key], id = key.toLowerCase();
-    cols.push(
-      [`${id}_threshold`, f.thresholds[key]],
-      [`${id}_threshold_source`, f.thresholds[key] === f.info[key].auto_threshold ? "auto" : "manual"],
-      [`${id}_positive_cells`, ch.positive], [`${id}_positive_percent`, ch.percent],
-      [`${id}_positive_cells_per_ml`, conc(ch.concentration_per_ml)],
-      [`${id}_mean_positive_intensity`, ch.mean_positive_intensity],
-      [`${id}_saturated_percent`, f.info[key].saturated_percent]
-    );
-  }
-  for (const c of f.coexpression) {
-    const id = c.keys.join("_").toLowerCase();
-    cols.push([`${id}_positive_cells`, c.positive], [`${id}_positive_percent`, c.percent], [`${id}_positive_cells_per_ml`, conc(c.concentration_per_ml)]);
-  }
-  cols.push(["unlabeled_cells", f.negative.positive], ["unlabeled_percent", f.negative.percent]);
-  return cols.map((c) => c[0]).join(",") + "\n" + cols.map((c) => csvEscape(c[1])).join(",") + "\n";
+/**
+ * Active spillover settings as text, e.g. "GFP->RFP 5.0%", or "" when compensation is off.
+ * Settings are { "GFP->RFP": 0.05 } in the saved params or fluorescence summary, or passed in with the export.
+ */
+function spilloverText(analysis, fallback) {
+  const f = analysis?.summary?.fluorescence;
+  if (!f) return "";
+  const active = Object.entries(f.spillover ?? analysis.params?.spillover ?? fallback ?? {})
+    .filter(([pair, v]) => v > 0 && pair.split("->").every((k) => f.channels?.includes(k)));
+  if (active.length) return active.map(([pair, v]) => `${pair} ${(v * 100).toFixed(1)}%`).join("; ");
+  // Compensated cells keep their raw values, so an unrecorded setting still shows.
+  return analysis.is_compensated || isCompensated(analysis) ? "applied (settings not recorded)" : "";
 }
 
 function buildFluorescenceDetectionsCSV(analysis) {
@@ -224,123 +233,118 @@ function buildFluorescenceDetectionsCSV(analysis) {
   for (const c of analysis.cells || []) {
     const row = [c.id, c.x, c.y, c.radius_px, f.scale_known ? c.diameter_um : "", c.confidence, c.is_included, c.is_manual];
     for (const k of f.channels) row.push(c.fl?.[k] ?? "", !!c.pos?.[k]);
-    lines.push(row.join(","));
+    lines.push(row.map(csvCell).join(","));
   }
   return lines.join("\n") + "\n";
 }
 
-/** Fluorescence text block for the PDF. Returns the y position where the block ends. */
-function pushFluorescenceLines(lines, esc, analysis, notes) {
-  const s = analysis.summary;
-  const f = s.fluorescence;
-  let y = 742 - 18;
-  const put = (text, { bold = false, size = 10, gap = 16 } = {}) => {
-    y -= gap;
-    lines.push(`/${bold ? "F2" : "F1"} ${size} Tf 0 -${gap} Td (` + esc(text) + ") Tj");
-  };
-  if (f.scale_known) {
-    put(`Concentration: ${s.concentration_per_ml.toExponential(2)} cells/mL   (${f.total} cells)`, { bold: true, size: 12, gap: 30 });
-    put(`95% Poisson CI: [${s.concentration_ci95_low.toExponential(2)} - ${s.concentration_ci95_high.toExponential(2)}] cells/mL   (CV: +/-${s.poisson_cv_percent.toFixed(1)}%)`);
-  } else {
-    put(`Cells: ${f.total}   (image scale not set, so no concentration)`, { bold: true, size: 12, gap: 30 });
-  }
-  f.channels.forEach((k, i) => {
-    const ch = f.by_channel[k];
-    const manual = f.thresholds[k] !== f.info[k].auto_threshold;
-    put(`${k}+: ${ch.percent.toFixed(1)}%   (${ch.positive} of ${f.total})   |   Threshold: ${f.thresholds[k].toFixed(1)} ${manual ? "manual" : "auto"}   |   Mean intensity of positives: ${ch.mean_positive_intensity.toFixed(1)}`, { gap: i ? 15 : 21 });
-  });
-  if (f.coexpression.length) {
-    put(f.coexpression.map((c) => `${comboLabel(f, c)}: ${c.percent.toFixed(1)}% (${c.positive})`).join("   |   "), { gap: 15 });
-  }
-  put(`Counted from: ${f.has_brightfield ? "brightfield" : "fluorescence only (labeled cells)"}   |   Dilution: ${s.dilution_factor}x${f.scale_known ? `   |   Scale: ${analysis.calibration.px_per_micron.toFixed(4)} px/um` : ""}`, { size: 9.5 });
-  if (f.scale_known && s.counted_area_mm2 > 0) put(`Counted area: ${s.counted_area_mm2.toFixed(2)} mm2`, { size: 9.5 });
-  if (notes) put(`Notes: ${notes.slice(0, 110)}`, { size: 9.5 });
-  return y;
-}
-
 // ---------- CSV ----------
 
-export function buildSummaryCSV(analysis, { sampleName = "Sample", project = "", operator = "" } = {}) {
-  if (analysis.summary.fluorescence) return buildFluorescenceSummaryCSV(analysis, { sampleName, project, operator });
-  const s = analysis.summary;
-  const q = analysis.quality;
-  const c = analysis.calibration;
-  const headers = [
-    "timestamp_utc", "sample_name", "project", "operator", "chamber_type", "grid_mode",
-    "dilution_factor", "squares_counted", "counted_area_mm2", "is_partial_grid", "included_live", "included_dead", "included_total",
-    "viability_percent", "mean_per_large_square", "concentration_cells_per_ml",
-    "ci95_low_cells_per_ml", "ci95_high_cells_per_ml", "poisson_cv_percent",
-    "px_per_micron", "focus_score", "glare_ratio", "qc_status",
-  ];
-  const row = [
-    new Date().toISOString(), sampleName, project, operator, s.chamber_type, s.grid_mode,
-    s.dilution_factor, s.squares_counted, s.counted_area_mm2 ?? "", !!s.is_partial_grid, s.included_live, s.included_dead, s.included_total,
-    viabilityOf(s) ?? "", s.mean_per_large_square, s.concentration_per_ml.toExponential(4),
-    s.concentration_ci95_low.toExponential(4), s.concentration_ci95_high.toExponential(4),
-    s.poisson_cv_percent, c.px_per_micron, q.focus_score, q.glare_ratio, q.qc_status,
-  ];
-  return headers.join(",") + "\n" + row.map(csvEscape).join(",") + "\n";
-}
-
 const FL_KEYS = ["GFP", "RFP", "CFP"];
+const num = (v) => (Number.isFinite(v) ? v : "");
+
+/** ISO time, or "" when the value is not a date. */
+const isoDate = (v) => {
+  const d = v ? new Date(v) : new Date(NaN);
+  return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+};
+
+/**
+ * The columns shared by the single and History CSV, one object per record.
+ * live_count, dead_count, and total_count are the cells inside the counted squares.
+ * A record without a readable summary keeps its name and notes, with blank results.
+ */
+function summaryRow(record, { channels, combos, spillover, exportedAt }) {
+  const a = record.analysis || {};
+  const readable = Number.isFinite(a.summary?.concentration_per_ml);
+  const s = readable ? a.summary : {};
+  const f = s.fluorescence;
+  // Without brightfield there is no image quality to report, only placeholders.
+  const q = (f && !f.has_brightfield ? null : a.quality) || {};
+  const viability = f ? null : viabilityOf(s);
+  const createdAt = isoDate(record.created_at);
+  const hasConc = !f || f.scale_known;
+  const conc = (v) => (hasConc && Number.isFinite(v) ? Math.round(v) : "");
+  const pooled = !!s.is_pooled;
+  const row = {
+    timestamp_utc: createdAt || exportedAt,
+    sample_name: record.name,
+    project: record.project,
+    operator: record.operator,
+    created_at: createdAt,
+    mode: !readable ? "" : f ? "fluorescence" : "brightfield",
+    chamber_type: s.chamber_type,
+    chamber_depth_mm: readable ? depthOf(s, a.params) : "",
+    grid_mode: s.grid_mode,
+    dilution_factor: s.dilution_factor,
+    squares_counted: s.squares_counted,
+    counted_area_mm2: hasConc ? num(s.counted_area_mm2) : "",
+    is_partial_grid: readable ? !!s.is_partial_grid : "",
+    live_count: viability === null ? "" : num(s.included_live),
+    dead_count: viability === null ? "" : num(s.included_dead),
+    total_count: num(f ? f.total : s.included_total),
+    viability_available: readable ? viability !== null : "",
+    viability_percent: viability ?? "",
+    mean_per_large_square: hasConc ? num(s.mean_per_large_square) : "",
+    concentration_cells_per_ml: conc(s.concentration_per_ml),
+    ci95_low_cells_per_ml: conc(s.concentration_ci95_low),
+    ci95_high_cells_per_ml: conc(s.concentration_ci95_high),
+    poisson_cv_percent: num(s.poisson_cv_percent),
+    px_per_micron: hasConc ? num(a.calibration?.px_per_micron) : "",
+    focus_score: num(q.focus_score),
+    glare_ratio: num(q.glare_ratio),
+    qc_status: readable ? q.qc_status : "incomplete_record",
+    pooled_photos: pooled ? s.replicate_count : "",
+    between_photo_sd_cells_per_ml: pooled ? conc(s.between_photo_sd) : "",
+    between_photo_cv_percent: pooled ? num(s.between_photo_cv_percent) : "",
+  };
+  if (channels.length) row.counted_from = !f ? "" : f.has_brightfield ? "brightfield" : "fluorescence";
+  for (const k of channels) {
+    const ch = f?.by_channel?.[k], info = f?.info?.[k], cut = f?.thresholds?.[k], id = k.toLowerCase();
+    row[`${id}_threshold`] = num(cut);
+    row[`${id}_threshold_source`] = !Number.isFinite(cut) || !info ? "" : cut === info.auto_threshold ? "auto" : "manual";
+    row[`${id}_positive_cells`] = ch?.positive;
+    row[`${id}_positive_percent`] = ch?.percent;
+    row[`${id}_positive_cells_per_ml`] = conc(ch?.concentration_per_ml);
+    row[`${id}_mean_positive_intensity`] = num(ch?.mean_positive_intensity);
+    row[`${id}_saturated_percent`] = num(info?.saturated_percent);
+  }
+  for (const key of combos) {
+    const c = f?.coexpression?.find((x) => x.keys.join("_") === key), id = key.toLowerCase();
+    row[`${id}_positive_cells`] = c?.positive;
+    row[`${id}_positive_percent`] = c?.percent;
+    row[`${id}_positive_cells_per_ml`] = conc(c?.concentration_per_ml);
+  }
+  if (channels.length) {
+    row.unlabeled_cells = f?.negative?.positive;
+    row.unlabeled_percent = f?.negative?.percent;
+  }
+  if (spillover) row.spillover = spilloverText(a, record.spillover);
+  row.notes = record.notes;
+  return row;
+}
 
 /** One RFC 4180 row per record. Takes History records in the order they should appear. */
 export function buildBulkHistoryCSV(records) {
-  const fluor = records.map((r) => r.analysis.summary.fluorescence).filter(Boolean);
-  const channels = FL_KEYS.filter((k) => fluor.some((f) => f.channels.includes(k)));
-  const combos = [...new Set(fluor.flatMap((f) => (f.coexpression || []).map((c) => c.keys.join("_"))))];
-  const num = (v) => (Number.isFinite(v) ? v : "");
-
-  const rows = records.map((r) => {
-    const s = r.analysis.summary;
-    const f = s.fluorescence;
-    const noStain = !!f || viabilityOf(s) === null;
-    const hasConc = !f || f.scale_known;
-    const conc = (v) => (hasConc && Number.isFinite(v) ? Math.round(v) : "");
-    const customDepth = s.custom_depth_mm ?? r.analysis.params?.custom_depth_mm;
-    const depth = s.chamber_type === "mixed" || customDepth === "mixed" ? "mixed" : chamberDepth(s.chamber_type, customDepth);
-    const row = {
-      timestamp_utc: r.created_at,
-      sample_name: r.name,
-      project: r.project,
-      operator: r.operator,
-      mode: f ? "fluorescence" : "brightfield",
-      chamber_type: s.chamber_type,
-      chamber_depth_mm: depth,
-      grid_mode: s.grid_mode,
-      dilution_factor: s.dilution_factor,
-      squares_counted: s.squares_counted,
-      counted_area_mm2: hasConc ? num(s.counted_area_mm2) : "",
-      is_partial_grid: !!s.is_partial_grid,
-      live: noStain ? "" : s.included_live,
-      dead: noStain ? "" : s.included_dead,
-      total: f ? f.total : s.included_total,
-      viability_percent: noStain ? "" : s.viability_percent,
-      concentration_cells_per_ml: conc(s.concentration_per_ml),
-      ci95_low_cells_per_ml: conc(s.concentration_ci95_low),
-      ci95_high_cells_per_ml: conc(s.concentration_ci95_high),
-      poisson_cv_percent: num(s.poisson_cv_percent),
-      pooled_photos: s.is_pooled ? s.replicate_count : "",
-      between_photo_sd_cells_per_ml: s.is_pooled ? conc(s.between_photo_sd ?? NaN) : "",
-      between_photo_cv_percent: s.is_pooled ? num(s.between_photo_cv_percent) : "",
-    };
-    for (const k of channels) {
-      const ch = f?.by_channel[k], id = k.toLowerCase();
-      row[`${id}_positive_cells`] = ch?.positive;
-      row[`${id}_positive_percent`] = ch?.percent;
-      row[`${id}_positive_cells_per_ml`] = ch ? conc(ch.concentration_per_ml) : "";
-    }
-    for (const key of combos) {
-      const c = f?.coexpression?.find((x) => x.keys.join("_") === key), id = key.toLowerCase();
-      row[`${id}_positive_cells`] = c?.positive;
-      row[`${id}_positive_percent`] = c?.percent;
-    }
-    row.notes = r.notes;
-    return row;
-  });
-  if (!rows.length) return "";
+  const usable = (records || []).filter((r) => r && typeof r === "object");
+  if (!usable.length) return "";
+  const fluor = usable.map((r) => r.analysis?.summary?.fluorescence).filter(Boolean);
+  const columns = {
+    channels: FL_KEYS.filter((k) => fluor.some((f) => f.channels?.includes(k))),
+    combos: [...new Set(fluor.flatMap((f) => (f.coexpression || []).map((c) => c.keys.join("_"))))],
+    spillover: usable.some((r) => spilloverText(r.analysis, r.spillover)),
+    exportedAt: new Date().toISOString(),
+  };
+  const rows = usable.map((r) => summaryRow(r, columns));
   const headers = Object.keys(rows[0]);
-  return [headers, ...rows.map((row) => headers.map((h) => row[h]))].map((v) => v.map(csvEscape).join(",")).join("\r\n") + "\r\n";
+  return [headers, ...rows.map((row) => headers.map((h) => row[h]))].map((v) => v.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+/** The open count as a one-row CSV with the same columns as the History CSV. */
+export function buildSummaryCSV(analysis, { sampleName = "Sample", project = "", operator = "", notes = "", created_at = null, spillover } = {}) {
+  return buildBulkHistoryCSV([
+    { analysis, name: sampleName, project, operator, notes, spillover, created_at: created_at || analysis.created_at },
+  ]);
 }
 
 export function buildDetectionsCSV(analysis) {
@@ -357,7 +361,7 @@ export function buildDetectionsCSV(analysis) {
       c.id, c.x, c.y, c.radius_px, c.diameter_um, c.area_px,
       c.circularity, c.solidity, stained ? (c.is_live ? "live" : "dead") : "", c.confidence,
       c.square_index ?? "", c.is_included, c.was_clump_split, c.is_manual, c.lab_b,
-    ].join(","));
+    ].map(csvCell).join(","));
   }
   return lines.join("\n") + "\n";
 }
@@ -442,6 +446,15 @@ export function renderAnnotatedCanvas(baseImage, analysis) {
 
   const cal = analysis.calibration;
   const lw = Math.max(1.8, canvas.width / 460);
+  const rotRad = ((cal.rotation_deg || 0) * Math.PI) / 180;
+  ctx.save();
+  if (Math.abs(rotRad) > 1e-6) {
+    const rcx = cal.rotation_cx ?? canvas.width / 2;
+    const rcy = cal.rotation_cy ?? canvas.height / 2;
+    ctx.translate(rcx, rcy);
+    ctx.rotate(rotRad);
+    ctx.translate(-rcx, -rcy);
+  }
   if (cal.is_partial_grid) {
     drawSquares(ctx, analysis, { lineWidth: lw * 0.7 });
   } else if (cal.grid_mode !== "free_fov" && cal.grid_width_px > 10) {
@@ -460,6 +473,7 @@ export function renderAnnotatedCanvas(baseImage, analysis) {
     ctx.stroke();
     ctx.setLineDash([]);
   }
+  ctx.restore();
 
   if (analysis.summary.fluorescence) {
     drawFluorescenceRings(ctx, analysis, { lineWidth: lw });
@@ -477,130 +491,256 @@ export function renderAnnotatedCanvas(baseImage, analysis) {
   return canvas;
 }
 
+// ---------- PDF ----------
+
+const PDF_CHARS = {
+  "\u00b5": "u", "\u03bc": "u", "\u00b2": "2", "\u00b3": "3", "\u00d7": "x", "\u00f7": "/", "\u00b1": "+/-", "\u00b0": " deg", "\u00b7": "-",
+  "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-", "\u2022": "-", "\u2026": "...",
+  "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2190": "<-", "\u2192": "->", "\u2264": "<=", "\u2265": ">=", "\u2248": "~",
+  "\u00df": "ss", "\u00e6": "ae", "\u00c6": "AE", "\u0153": "oe", "\u0152": "OE", "\u00f8": "o", "\u00d8": "O", "\u0142": "l", "\u0141": "L",
+  "\u0111": "d", "\u0110": "D", "\u0131": "i", "\u00a9": "(c)", "\u00ae": "(R)", "\u2122": "TM", "\u20ac": "EUR",
+};
+const GREEK = Object.fromEntries(
+  "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma sigma tau upsilon phi chi psi omega"
+    .split(" ").flatMap((name, i) => {
+      const lower = String.fromCharCode(0x3b1 + i), upper = lower.toUpperCase(); // 0x3c2 and 0x3c3 are both sigma
+      return [[upper, name[0].toUpperCase() + name.slice(1)], [lower, name]];
+    })
+);
+
+/** Text the built-in PDF fonts can draw. Accents are dropped, common symbols spelled out, the rest is "?". */
+export function pdfText(value) {
+  return Array.from(String(value ?? "").replace(/[^\S\n]+/g, " ").normalize("NFC"), (ch) => {
+    if (/[\x20-\x7e\n]/.test(ch)) return ch;
+    const known = PDF_CHARS[ch] ?? GREEK[ch];
+    if (known !== undefined) return known;
+    if (/[\p{M}\p{C}]/u.test(ch)) return "";
+    return ch.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[^\x20-\x7e]/g, "") || "?";
+  }).join("");
+}
+
+// Helvetica advance widths for characters 32 to 126, in 1/1000 of the font size.
+const HELVETICA = [
+  278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556,
+  556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+  667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
+  556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+const PAGE = { left: 44, right: 568, top: 742, bottom: 60, maxChars: 110 };
+
+/** Break text into lines that fit the page. Keeps line breaks and splits words longer than a line. */
+export function wrapPdfText(value, size = 9.5, bold = false) {
+  const limit = ((PAGE.right - PAGE.left) * 1000) / (size * (bold ? 1.1 : 1)); // bold is up to 10% wider
+  const widthOf = (str) => sum(Array.from(str, (ch) => HELVETICA[ch.charCodeAt(0) - 32]));
+  const fits = (str) => str.length <= PAGE.maxChars && widthOf(str) <= limit;
+  const lines = [];
+  for (const paragraph of pdfText(value).split("\n")) {
+    let line = "";
+    for (let word of paragraph.trimEnd().split(" ")) {
+      const joined = line ? `${line} ${word}` : word;
+      if (fits(joined)) { line = joined; continue; }
+      if (line) lines.push(line);
+      while (!fits(word)) {
+        let n = Math.min(word.length, PAGE.maxChars);
+        while (!fits(word.slice(0, n))) n--;
+        lines.push(word.slice(0, n));
+        word = word.slice(n);
+      }
+      line = word;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+/** Drawing operators for one or more pages, filled from the top down. */
+class PdfPages {
+  constructor() {
+    this.pages = [[]];
+    this.y = PAGE.top + 18;
+  }
+  get ops() { return this.pages[this.pages.length - 1]; }
+  newPage() {
+    this.pages.push([]);
+    this.y = PAGE.top + 18;
+  }
+  drawText(text, x, y, size, bold = false) {
+    const escaped = pdfText(text).replace(/[()\\]/g, "\\$&");
+    this.ops.push(`BT /${bold ? "F2" : "F1"} ${size} Tf ${x} ${y.toFixed(1)} Td (${escaped}) Tj ET`);
+  }
+  /** Wrapped text below what is already there. `gap` is the distance from the line above. */
+  put(text, { bold = false, size = 9.5, gap = 16 } = {}) {
+    wrapPdfText(text, size, bold).forEach((line, i) => {
+      this.y -= i ? size * 1.3 : gap;
+      if (this.y < PAGE.bottom) {
+        this.newPage();
+        this.y -= 18;
+      }
+      this.drawText(line, PAGE.left, this.y, size, bold);
+    });
+  }
+}
+
+const sci = (v) => (Number.isFinite(v) ? v.toExponential(2) : "-");
+const fixed = (v, digits) => (Number.isFinite(v) ? v.toFixed(digits) : "-");
+
+function putFluorescenceMetrics(doc, analysis, spillover) {
+  const s = analysis.summary;
+  const f = s.fluorescence;
+  if (f.scale_known) {
+    doc.put(`Concentration: ${sci(s.concentration_per_ml)} cells/mL   (${f.total} cells)`, { bold: true, size: 12, gap: 30 });
+    doc.put(`95% Poisson CI: [${sci(s.concentration_ci95_low)} - ${sci(s.concentration_ci95_high)}] cells/mL   (CV: +/-${fixed(s.poisson_cv_percent, 1)}%)`, { size: 10 });
+  } else {
+    doc.put(`Cells: ${f.total}   (image scale not set, so no concentration)`, { bold: true, size: 12, gap: 30 });
+  }
+  f.channels.forEach((k, i) => {
+    const ch = f.by_channel[k], cut = f.thresholds?.[k];
+    const manual = cut !== f.info?.[k]?.auto_threshold;
+    doc.put(`${k}+: ${fixed(ch.percent, 1)}%   (${ch.positive} of ${f.total})   |   Threshold: ${fixed(cut, 1)} ${manual ? "manual" : "auto"}   |   Mean intensity of positives: ${fixed(ch.mean_positive_intensity, 1)}`, { size: 10, gap: i ? 15 : 21 });
+  });
+  if (f.coexpression?.length) {
+    doc.put(f.coexpression.map((c) => `${comboLabel(f, c)}: ${fixed(c.percent, 1)}% (${c.positive})`).join("   |   "), { size: 10, gap: 15 });
+  }
+  const spill = spilloverText(analysis, spillover);
+  if (spill) doc.put(`Spillover compensation: ${spill}`);
+  doc.put(`Counted from: ${f.has_brightfield ? "brightfield" : "fluorescence only (labeled cells)"}   |   Dilution: ${s.dilution_factor}x${f.scale_known ? `   |   Scale: ${fixed(analysis.calibration?.px_per_micron, 4)} px/um` : ""}`);
+  if (f.scale_known && s.counted_area_mm2 > 0) doc.put(`Counted area: ${s.counted_area_mm2.toFixed(2)} mm2`);
+}
+
+function putBrightfieldMetrics(doc, analysis) {
+  const s = analysis.summary, q = analysis.quality || {};
+  const viability = viabilityOf(s);
+  const depth = depthOf(s, analysis.params);
+  const square = s.is_partial_grid ? "mm2" : s.grid_mode === "center_5x5_1mm" ? "0.2x0.2 mm square" : "1x1 mm square";
+  doc.put(`Concentration: ${sci(s.concentration_per_ml)} cells/mL`, { bold: true, size: 12, gap: 30 });
+  doc.put(`95% Poisson CI: [${sci(s.concentration_ci95_low)} - ${sci(s.concentration_ci95_high)}] cells/mL   (CV: +/-${fixed(s.poisson_cv_percent, 1)}%)`, { size: 10 });
+  doc.put(viability === null
+    ? `Viability: N/A (grayscale image)   (Total: ${s.included_total})`
+    : `Viability: ${viability.toFixed(1)}%   (Live: ${s.included_live}   |   Dead: ${s.included_dead}   |   Total: ${s.included_total})`, { bold: true, size: 12, gap: 22 });
+  doc.put(`Mean per ${square}: ${fixed(s.mean_per_large_square, 1)}   |   Dilution: ${s.dilution_factor}x   |   Chamber: ${s.chamber_type}${depth ? ` (${depth} mm)` : ""}`, { size: 10 });
+  doc.put(`Calibration: ${fixed(analysis.calibration?.px_per_micron, 4)} px/um   |   Focus: ${fixed(q.focus_score, 0)}   |   Glare: ${fixed(q.glare_ratio * 100, 1)}%   |   Uniformity: ${fixed(q.illumination_uniformity * 100, 0)}%`);
+  if (s.counted_area_mm2 > 0) {
+    doc.put(`Counted area: ${s.counted_area_mm2.toFixed(2)} mm2${s.is_partial_grid ? `   (partial grid, ${s.squares_counted} squares)` : ""}`);
+  }
+}
+
+/** The annotated photo as JPEG bytes, at most 900 px on its long side. */
+function annotatedJpeg(baseImage, analysis) {
+  const ann = renderAnnotatedCanvas(baseImage, analysis);
+  const scale = Math.min(1, 900 / Math.max(ann.width, ann.height));
+  const out = document.createElement("canvas");
+  out.width = Math.max(1, Math.round(ann.width * scale));
+  out.height = Math.max(1, Math.round(ann.height * scale));
+  out.getContext("2d").drawImage(ann, 0, 0, out.width, out.height);
+  const bin = atob(out.toDataURL("image/jpeg", 0.88).split(",")[1]);
+  return { bytes: Uint8Array.from(bin, (ch) => ch.charCodeAt(0)), width: out.width, height: out.height };
+}
+
 /**
  * Pure JavaScript PDF 1.4 report builder with embedded JPEG annotated micrograph.
+ * Dated by `created_at` when the count was saved. Long notes and warnings wrap, onto a second page if needed.
  */
-export async function buildPDFBlob(baseImage, analysis, { sampleName = "Sample", project = "", operator = "", notes = "" } = {}) {
+export async function buildPDFBlob(baseImage, analysis, { sampleName = "Sample", project = "", operator = "", notes = "", created_at = null, spillover } = {}) {
   const s = analysis.summary;
   const q = analysis.quality;
-  const cal = analysis.calibration;
-
-  // Render crisp annotated JPEG for embedding
-  let jpegBytes = null;
-  let imgW = 0, imgH = 0;
-  if (baseImage) {
-    const ann = renderAnnotatedCanvas(baseImage, analysis);
-    const maxDim = 900;
-    const scale = Math.min(1, maxDim / Math.max(ann.width, ann.height));
-    const out = document.createElement("canvas");
-    out.width = Math.max(1, Math.round(ann.width * scale));
-    out.height = Math.max(1, Math.round(ann.height * scale));
-    out.getContext("2d").drawImage(ann, 0, 0, out.width, out.height);
-    imgW = out.width;
-    imgH = out.height;
-    const dataUrl = out.toDataURL("image/jpeg", 0.88);
-    const bin = atob(dataUrl.split(",")[1]);
-    jpegBytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) jpegBytes[i] = bin.charCodeAt(i);
-  }
-
-  const esc = (str) => String(str || "").replace(/[^\x20-\x7E]/g, " ").replace(/([()\\])/g, "\\$1");
-  const lines = [];
-  lines.push("BT");
-  lines.push("/F2 18 Tf 44 742 Td (" + esc(`CytoCount - ${sampleName}`) + ") Tj");
-  lines.push("/F1 9.5 Tf 0 -18 Td (" + esc(`Date: ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC   |   Project: ${project || "-"}   |   Initials: ${operator || "-"}`) + ") Tj");
-
-  // Metrics block
   const fluor = s.fluorescence;
-  let dividerY = 590;
-  if (fluor) {
-    dividerY = pushFluorescenceLines(lines, esc, analysis, notes) - 18;
-  } else {
-    lines.push("/F2 12 Tf 0 -30 Td (" + esc(`Concentration: ${s.concentration_per_ml.toExponential(2)} cells/mL`) + ") Tj");
-    lines.push("/F1 10 Tf 0 -16 Td (" + esc(`95% Poisson CI: [${s.concentration_ci95_low.toExponential(2)} - ${s.concentration_ci95_high.toExponential(2)}] cells/mL   (CV: +/-${s.poisson_cv_percent.toFixed(1)}%)`) + ") Tj");
-    lines.push("/F2 12 Tf 0 -22 Td (" + esc(viabilityOf(s) === null
-      ? `Viability: N/A (grayscale image)   (Total: ${s.included_total})`
-      : `Viability: ${s.viability_percent.toFixed(1)}%   (Live: ${s.included_live}   |   Dead: ${s.included_dead}   |   Total: ${s.included_total})`) + ") Tj");
-    lines.push("/F1 10 Tf 0 -16 Td (" + esc(`Mean per ${s.is_partial_grid ? "mm2" : s.grid_mode === "center_5x5_1mm" ? "0.2x0.2 mm square" : "1x1 mm square"}: ${s.mean_per_large_square.toFixed(1)}   |   Dilution: ${s.dilution_factor}x   |   Chamber: ${s.chamber_type}${analysis.params?.custom_depth_mm > 0 ? ` (${analysis.params.custom_depth_mm} mm)` : ""}`) + ") Tj");
-    lines.push("/F1 9.5 Tf 0 -16 Td (" + esc(`Calibration: ${cal.px_per_micron.toFixed(4)} px/um   |   Focus: ${q.focus_score.toFixed(0)}   |   Glare: ${(q.glare_ratio * 100).toFixed(1)}%   |   Uniformity: ${Math.round(q.illumination_uniformity * 100)}%`) + ") Tj");
-    if (s.counted_area_mm2 > 0) {
-      dividerY -= 16;
-      lines.push("/F1 9.5 Tf 0 -16 Td (" + esc(`Counted area: ${s.counted_area_mm2.toFixed(2)} mm2${s.is_partial_grid ? `   (partial grid, ${s.squares_counted} squares)` : ""}`) + ") Tj");
-    }
-    if (notes) {
-      lines.push("/F1 9.5 Tf 0 -16 Td (" + esc(`Notes: ${notes.slice(0, 110)}`) + ") Tj");
-    }
+  const jpeg = baseImage ? annotatedJpeg(baseImage, analysis) : null;
+
+  const doc = new PdfPages();
+  const date = isoDate(created_at || analysis.created_at) || new Date().toISOString();
+  doc.put(`CytoCount - ${sampleName}`, { bold: true, size: 18, gap: 18 });
+  doc.put(`Date: ${date.slice(0, 16).replace("T", " ")} UTC   |   Project: ${project || "-"}   |   Initials: ${operator || "-"}`, { gap: 18 });
+  if (fluor) putFluorescenceMetrics(doc, analysis, spillover);
+  else putBrightfieldMetrics(doc, analysis);
+
+  // Without brightfield the stored status is only a placeholder.
+  const status = fluor && !fluor.has_brightfield ? "not assessed (no brightfield)" : q?.qc_status || "not assessed";
+  const warnings = [...new Set([...(q?.warnings || []), ...(fluor?.warnings || []), ...(s.warnings || [])])];
+  doc.put(`QC status: ${status}${warnings.length ? "" : "   |   Warnings: none"}`, { bold: status !== "pass" || warnings.length > 0 });
+  warnings.forEach((w) => doc.put(`Warning: ${w}`, { gap: 13 }));
+  if (notes) doc.put(`Notes: ${notes}`);
+
+  // Divider, then the photo centered below it, on a new page when too little room is left.
+  const minPhoto = 180;
+  let dividerY = doc.y - 14;
+  if (jpeg && dividerY - 90 < minPhoto) {
+    doc.newPage();
+    dividerY = PAGE.top;
   }
-  lines.push("ET");
-
-  // Divider line
-  lines.push(`0.85 0.85 0.87 RG 0.75 w 44 ${dividerY} m 568 ${dividerY} l S`);
-
-  // Embed image centered below metrics
-  if (jpegBytes) {
-    const maxW = 460, maxH = Math.min(440, dividerY - 90);
-    const sc = Math.min(maxW / imgW, maxH / imgH);
-    const dw = imgW * sc, dh = imgH * sc;
-    const ix = (612 - dw) * 0.5;
-    const iy = dividerY - 18 - dh;
-    lines.push(`q ${dw.toFixed(1)} 0 0 ${dh.toFixed(1)} ${ix.toFixed(1)} ${iy.toFixed(1)} cm /Im0 Do Q`);
+  doc.ops.push(`0.85 0.85 0.87 RG 0.75 w ${PAGE.left} ${dividerY.toFixed(1)} m ${PAGE.right} ${dividerY.toFixed(1)} l S`);
+  if (jpeg) {
+    const scale = Math.min(460 / jpeg.width, Math.min(440, dividerY - 90) / jpeg.height);
+    const w = jpeg.width * scale, h = jpeg.height * scale;
+    const y = dividerY - 18 - h;
+    doc.ops.push(`q ${w.toFixed(1)} 0 0 ${h.toFixed(1)} ${((612 - w) / 2).toFixed(1)} ${y.toFixed(1)} cm /Im0 Do Q`);
     const caption = fluor
       ? `Rings: ${fluor.channels.map((k) => `${{ GFP: "green", RFP: "red", CFP: "blue" }[k]} = ${k}+`).join(", ")}, split = positive for both, gray = unlabeled.`
       : viabilityOf(s) === null
       ? "Annotated micrograph: counted cells ringed. Top/left borders included; bottom/right excluded."
       : "Annotated micrograph: green = live, red = dead. Top/left borders included; bottom/right excluded.";
-    lines.push("BT /F1 8.5 Tf 44 " + (iy - 16).toFixed(1) + " Td (" + esc(caption) + ") Tj ET");
+    doc.drawText(caption, PAGE.left, y - 16, 8.5);
   }
 
-  lines.push("BT /F1 8 Tf 44 36 Td (CytoCount - Research use only. Not a medical diagnostic device.) Tj ET");
-  const streamText = lines.join("\n");
+  const count = doc.pages.length;
+  const footer = "CytoCount - Research use only. Not a medical diagnostic device.";
+  doc.pages.forEach((ops, i) =>
+    ops.push(`BT /F1 8 Tf ${PAGE.left} 36 Td (${footer}${count > 1 ? `   Page ${i + 1} of ${count}` : ""}) Tj ET`)
+  );
+
+  // Assemble PDF objects: 1 catalog, 2 page tree, 3-4 fonts, 5 photo, then a page and its content per page.
   const encoder = new TextEncoder();
-  const streamBytes = encoder.encode(streamText);
-
-  // Assemble PDF objects
   const chunks = [];
-  const offsets = [0];
+  const offsets = [];
   let byteLen = 0;
-  const pushStr = (str) => { const b = encoder.encode(str); chunks.push(b); byteLen += b.length; };
-  const pushBytes = (b) => { chunks.push(b); byteLen += b.length; };
+  const push = (data) => {
+    const bytes = typeof data === "string" ? encoder.encode(data) : data;
+    chunks.push(bytes);
+    byteLen += bytes.length;
+  };
+  const addObject = (dict, stream = null) => {
+    offsets.push(byteLen);
+    push(`${offsets.length} 0 obj\n${dict}\n`);
+    if (stream) {
+      push("stream\n");
+      push(stream);
+      push("\nendstream\n");
+    }
+    push("endobj\n");
+  };
 
-  pushStr("%PDF-1.4\n%\xFF\xFF\xFF\xFF\n");
-  const startObj = (n) => { offsets[n] = byteLen; pushStr(`${n} 0 obj\n`); };
-
-  startObj(1); pushStr("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-  startObj(2); pushStr("<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-  startObj(3);
-  const xobj = jpegBytes ? " /XObject << /Im0 7 0 R >>" : "";
-  pushStr(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >>${xobj} >> /Contents 6 0 R >>\nendobj\n`);
-  startObj(4); pushStr("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
-  startObj(5); pushStr("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n");
-  startObj(6);
-  pushStr(`<< /Length ${streamBytes.length} >>\nstream\n`);
-  pushBytes(streamBytes);
-  pushStr("\nendstream\nendobj\n");
-
-  if (jpegBytes) {
-    startObj(7);
-    pushStr(`<< /Type /XObject /Subtype /Image /Width ${imgW} /Height ${imgH} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`);
-    pushBytes(jpegBytes);
-    pushStr("\nendstream\nendobj\n");
+  push("%PDF-1.4\n%\xFF\xFF\xFF\xFF\n");
+  const firstPage = jpeg ? 6 : 5;
+  addObject("<< /Type /Catalog /Pages 2 0 R >>");
+  addObject(`<< /Type /Pages /Kids [${doc.pages.map((_, i) => `${firstPage + 2 * i} 0 R`).join(" ")}] /Count ${count} >>`);
+  addObject("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+  addObject("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>");
+  if (jpeg) {
+    addObject(`<< /Type /XObject /Subtype /Image /Width ${jpeg.width} /Height ${jpeg.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.bytes.length} >>`, jpeg.bytes);
   }
+  const resources = `<< /Font << /F1 3 0 R /F2 4 0 R >>${jpeg ? " /XObject << /Im0 5 0 R >>" : ""} >>`;
+  doc.pages.forEach((ops, i) => {
+    const content = encoder.encode(ops.join("\n"));
+    addObject(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources ${resources} /Contents ${firstPage + 2 * i + 1} 0 R >>`);
+    addObject(`<< /Length ${content.length} >>`, content);
+  });
 
   const xrefPos = byteLen;
-  const numObjs = jpegBytes ? 8 : 7;
-  pushStr(`xref\n0 ${numObjs}\n0000000000 65535 f \n`);
-  for (let i = 1; i < numObjs; i++) {
-    pushStr(String(offsets[i]).padStart(10, "0") + " 00000 n \n");
-  }
-  pushStr(`trailer\n<< /Size ${numObjs} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`);
+  const size = offsets.length + 1;
+  push(`xref\n0 ${size}\n0000000000 65535 f \n`);
+  offsets.forEach((offset) => push(`${String(offset).padStart(10, "0")} 00000 n \n`));
+  push(`trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`);
   return new Blob(chunks, { type: "application/pdf" });
 }
+
+/** File name without path separators, spaces, or characters that Windows and macOS reject. */
+export const safeFilename = (name) =>
+  String(name || "").replace(/[\s/\\:*?"<>|\u0000-\u001f]+/g, "_").replace(/^\.+/, "") || "cytocount";
 
 export function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = filename;
+  a.download = safeFilename(filename);
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

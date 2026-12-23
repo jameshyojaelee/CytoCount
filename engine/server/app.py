@@ -1,12 +1,16 @@
-"""FastAPI backend + static Web Lab App for CytoCount 2.0."""
+"""FastAPI backend + static Web Lab App for CytoCount 2.6."""
 
 from __future__ import annotations
 
 import base64
 import io
 import json
+import math
+import os
+import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel
 
+import cytocount
 from cytocount import (
     CellDetector,
     CountingEngine,
@@ -32,13 +37,78 @@ from cytocount.export import (
 from cytocount.storage import SampleStore
 from cytocount.synthetic import build_benchmark_suite
 
-WEB_DIR = Path(__file__).resolve().parents[2] / "web"
-DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+MAX_IMAGE_PIXELS = 50_000_000
+# Whole request body: JSON routes carry images as base64 (4/3 larger) next to the cell list
+MAX_BODY_BYTES = 2 * MAX_UPLOAD_BYTES
 
-app = FastAPI(title="CytoCount 2.0", version="2.0.0")
+
+def _repo_root() -> Optional[Path]:
+    """The source checkout this file runs from, or None when installed from a wheel."""
+    root = Path(__file__).resolve().parents[2]
+    is_checkout = (root / "pyproject.toml").is_file() and (root / "engine" / "server" / "app.py").is_file()
+    return root if is_checkout else None
+
+
+def _resolve_web_dir() -> Path:
+    root = _repo_root()
+    if root and (root / "web" / "index.html").is_file():
+        return root / "web"
+    return Path(cytocount.__file__).resolve().parent / "_web"
+
+
+def _resolve_data_dir() -> Path:
+    override = os.environ.get("CYTOCOUNT_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    root = _repo_root()
+    if root:
+        data = root / "data"
+        if os.access(data if data.exists() else root, os.W_OK):
+            return data
+    return Path.home() / ".local" / "share" / "cytocount"
+
+
+WEB_DIR = _resolve_web_dir()
+DATA_DIR = _resolve_data_dir()
+
+
+class BodySizeLimitMiddleware:
+    """Reject oversized bodies before they are spooled to disk or held in memory."""
+
+    def __init__(self, app: Any, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        detail = f"Request body exceeds {self.max_bytes // (1024 * 1024)} MB"
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > self.max_bytes:
+            await JSONResponse({"detail": detail}, status_code=413)(scope, receive, send)
+            return
+
+        received = 0
+
+        async def limited_receive() -> Any:
+            # Chunked uploads declare no length, so count what arrives
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > self.max_bytes:
+                raise HTTPException(status_code=413, detail=detail)
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+app = FastAPI(title="CytoCount 2.6", version=cytocount.__version__)
+app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_BODY_BYTES)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"http://(127\.0\.0\.1|localhost)(:[0-9]+)?",
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -71,9 +141,63 @@ def _array_to_b64_png(arr) -> str:
     return _img_to_b64_png(pil)
 
 
+def _check_image_limits(raw: bytes) -> None:
+    """Raise 413 or 400 for an image that is too large, reading only its header."""
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"Image exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            width, height = img.size
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot read image: {exc}") from exc
+    if width * height > MAX_IMAGE_PIXELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Image is {width * height / 1e6:.0f} MP; the limit is {MAX_IMAGE_PIXELS // 1_000_000} MP",
+        )
+
+
 def _decode_b64_image(data_url: str) -> Image.Image:
     raw = data_url.split(",", 1)[1] if "," in data_url else data_url
-    return Image.open(io.BytesIO(base64.b64decode(raw))).convert("RGB")
+    try:
+        data = base64.b64decode(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="image_b64 is not valid base64") from exc
+    _check_image_limits(data)
+    try:
+        return Image.open(io.BytesIO(data)).convert("RGB")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot read image: {exc}") from exc
+
+
+def _parse_params(data: Any, **defaults: Any) -> DetectionParams:
+    """Build DetectionParams from a dict or JSON text; bad values are the caller's error, not a 500."""
+    try:
+        if isinstance(data, str):
+            data = json.loads(data)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return DetectionParams.from_dict({**defaults, **data})
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid parameters: {exc}") from exc
+
+
+def _parse_corners(corners_json: Optional[str]) -> Optional[List[Tuple[float, float]]]:
+    if not corners_json:
+        return None
+    try:
+        corners = json.loads(corners_json)
+        if not corners or len(corners) != 4:
+            return None
+        points = [(float(c[0]), float(c[1])) for c in corners]
+        tl, tr, br, bl = points
+        # Same output size as perspective_warp_rgb, which allocates it from the corners alone
+        pixels = max(64, math.dist(tl, tr), math.dist(bl, br)) * max(64, math.dist(tl, bl), math.dist(tr, br))
+    except (IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid corners: {exc}") from exc
+    if not all(math.isfinite(v) for point in points for v in point) or pixels > MAX_IMAGE_PIXELS:
+        raise HTTPException(status_code=400, detail="Corners are not finite or span more pixels than the image limit")
+    return points
 
 
 class RecomputeRequest(BaseModel):
@@ -114,7 +238,7 @@ class ExportRequest(BaseModel):
 
 @app.get("/api/health")
 def health() -> Dict[str, str]:
-    return {"status": "ok", "version": "2.0.0"}
+    return {"status": "ok", "version": cytocount.__version__}
 
 
 @app.get("/api/demos")
@@ -142,10 +266,7 @@ def analyze_demo(
     if demo_name not in scenarios:
         raise HTTPException(status_code=404, detail=f"Demo '{demo_name}' not found")
     sc = scenarios[demo_name]
-    p_dict = json.loads(params_json) if params_json else {}
-    if "grid_mode" not in p_dict:
-        p_dict["grid_mode"] = sc.grid_mode.value
-    params = DetectionParams.from_dict(p_dict)
+    params = _parse_params(params_json or {}, grid_mode=sc.grid_mode.value)
 
     res = CellDetector.analyze_image(sc.image, params=params, return_debug_layers=True)
     payload = res.to_api_dict()
@@ -163,24 +284,24 @@ def analyze_demo(
 
 
 @app.post("/api/analyze")
-async def analyze_upload(
+def analyze_upload(
     file: UploadFile = File(...),
     params_json: Optional[str] = Form(default=None),
     corners_json: Optional[str] = Form(default=None),
 ) -> Dict[str, Any]:
-    raw = await file.read()
+    # Plain def: FastAPI runs it in a worker thread, so the CPU-heavy analysis does not block the event loop
+    raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file uploaded")
-
-    p_dict = json.loads(params_json) if params_json else {}
-    params = DetectionParams.from_dict(p_dict)
-    corners = json.loads(corners_json) if corners_json else None
+    _check_image_limits(raw)
+    params = _parse_params(params_json or {})
+    corners = _parse_corners(corners_json)
 
     try:
         from cytocount.preprocessing import load_image_rgb, perspective_warp_rgb
         img = load_image_rgb(raw)
-        if corners and len(corners) == 4:
-            img = perspective_warp_rgb(img, [(float(c[0]), float(c[1])) for c in corners])
+        if corners:
+            img = perspective_warp_rgb(img, corners)
         res = CellDetector.analyze_image(img, params=params, return_debug_layers=True)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Image analysis failed: {exc}") from exc
@@ -194,7 +315,7 @@ async def analyze_upload(
 
 @app.post("/api/recompute")
 def recompute_counts(req: RecomputeRequest) -> Dict[str, Any]:
-    params = DetectionParams.from_dict(req.params)
+    params = _parse_params(req.params)
     cal_d = dict(req.calibration)
     cal_d["grid_mode"] = GridMode(cal_d["grid_mode"]) if isinstance(cal_d.get("grid_mode"), str) else params.grid_mode
     cal = GridCalibration(**{k: v for k, v in cal_d.items() if k in GridCalibration.__dataclass_fields__})
@@ -262,6 +383,12 @@ def delete_sample(sample_id: str) -> Dict[str, bool]:
     return {"deleted": True}
 
 
+def _content_disposition(filename: str) -> str:
+    clean = re.sub(r"[\r\n\"\\/]+", "_", filename).strip() or "cytocount_export"
+    ascii_name = re.sub(r"[^\x20-\x7e]+", "_", clean)
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(clean)}'
+
+
 @app.post("/api/export/summary.csv")
 def download_summary_csv(req: ExportRequest) -> Response:
     csv_text = export_summary_csv(
@@ -269,11 +396,12 @@ def download_summary_csv(req: ExportRequest) -> Response:
         sample_name=req.sample_name,
         project=req.project,
         operator=req.operator,
+        notes=req.notes,
     )
     return Response(
         content=csv_text,
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{req.sample_name}_summary.csv"'},
+        headers={"Content-Disposition": _content_disposition(f"{req.sample_name}_summary.csv")},
     )
 
 
@@ -283,7 +411,7 @@ def download_detections_csv(req: ExportRequest) -> Response:
     return Response(
         content=csv_text,
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{req.sample_name}_detections.csv"'},
+        headers={"Content-Disposition": _content_disposition(f"{req.sample_name}_detections.csv")},
     )
 
 
@@ -301,7 +429,7 @@ def download_pdf_report(req: ExportRequest) -> Response:
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{req.sample_name}_report.pdf"'},
+        headers={"Content-Disposition": _content_disposition(f"{req.sample_name}_report.pdf")},
     )
 
 
@@ -316,7 +444,7 @@ def download_annotated_png(req: ExportRequest) -> Response:
     return Response(
         content=buf.getvalue(),
         media_type="image/png",
-        headers={"Content-Disposition": f'attachment; filename="{req.sample_name}_annotated.png"'},
+        headers={"Content-Disposition": _content_disposition(f"{req.sample_name}_annotated.png")},
     )
 
 
@@ -334,7 +462,9 @@ if WEB_DIR.exists():
 
 def main() -> None:
     import uvicorn
-    uvicorn.run("server.app:app", host="127.0.0.1", port=8765, reload=False)
+    # The API has no login: set CYTOCOUNT_HOST=0.0.0.0 only on a network you trust
+    host = os.environ.get("CYTOCOUNT_HOST", "").strip() or "127.0.0.1"
+    uvicorn.run("server.app:app", host=host, port=8765, reload=False)
 
 
 if __name__ == "__main__":

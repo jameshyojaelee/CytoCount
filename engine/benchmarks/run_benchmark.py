@@ -1,4 +1,9 @@
-"""End-to-end quantitative + visual benchmark suite for CytoCount 2.0."""
+"""End-to-end quantitative + visual benchmark suite for CytoCount 2.6.
+
+Two viability metrics are reported because they answer different questions. ViabAcc is the share of matched
+cells with the right live/dead label. ViabErr is the slide-level error, |measured - true viability| in
+percentage points, which also counts missed cells and false detections. Its mean over slides is the MAE.
+"""
 
 from __future__ import annotations
 
@@ -64,8 +69,8 @@ def run_benchmark(output_dir: Path) -> Dict:
     rows = []
     visual_items = []
 
-    print(f"{'Scenario':<28} {'GT':>4} {'Pred':>4} {'TP':>4} {'FP':>3} {'FN':>3} {'Prec':>6} {'Rec':>6} {'F1':>6} {'ViabAcc':>7} {'ClumpR':>6} {'ScaleErr':>8} {'Time':>7}")
-    print("-" * 112)
+    print(f"{'Scenario':<28} {'GT':>4} {'Pred':>4} {'TP':>4} {'FP':>3} {'FN':>3} {'Prec':>6} {'Rec':>6} {'F1':>6} {'ViabAcc':>7} {'ViabErr':>7} {'ClumpR':>6} {'ScaleErr':>8} {'Time':>7}")
+    print("-" * 120)
 
     for sc in scenarios:
         params = DetectionParams(grid_mode=sc.grid_mode, dilution_factor=sc.dilution_factor)
@@ -91,7 +96,7 @@ def run_benchmark(output_dir: Path) -> Dict:
         print(
             f"{sc.name:<28} {n_gt:>4} {n_pr:>4} {tp:>4} {fp:>3} {fn:>3} "
             f"{prec*100:>5.1f}% {rec*100:>5.1f}% {f1*100:>5.1f}% "
-            f"{viab_acc*100:>6.1f}% {clump_rec*100:>5.1f}% {scale_err_pct:>7.1f}% {t_ms:>6.0f}ms"
+            f"{viab_acc*100:>6.1f}% {f'{viab_mae:.1f}pp' if n_gt else 'n/a':>7} {clump_rec*100:>5.1f}% {scale_err_pct:>7.1f}% {t_ms:>6.0f}ms"
         )
 
         rows.append({
@@ -114,7 +119,7 @@ def run_benchmark(output_dir: Path) -> Dict:
             "rotation_gt_deg": sc.rotation_deg,
             "time_ms": t_ms,
         })
-        visual_items.append((sc, res, prec, rec, f1, viab_acc))
+        visual_items.append((sc, res, prec, rec, f1, viab_acc, viab_mae))
 
     # Aggregate metrics (over non-blank scenarios)
     non_blank = [r for r in rows if r["gt_count"] > 0]
@@ -131,12 +136,12 @@ def run_benchmark(output_dir: Path) -> Dict:
         "scenarios": rows,
     }
 
-    print("-" * 112)
+    print("-" * 120)
     print(
         f"OVERALL (7 populated + 1 blank): Blank FP={summary['blank_fp']} | "
         f"Prec={summary['mean_precision']*100:.1f}% | Rec={summary['mean_recall']*100:.1f}% | "
-        f"F1={summary['mean_f1']*100:.1f}% | ViabAcc={summary['mean_viability_cell_acc']*100:.1f}% "
-        f"(MAE {summary['mean_viability_mae_pp']:.1f} pp) | ClumpRec={summary['mean_clump_recall']*100:.1f}% | "
+        f"F1={summary['mean_f1']*100:.1f}% | Matched-cell ViabAcc={summary['mean_viability_cell_acc']*100:.1f}% | "
+        f"Slide-level Viab MAE={summary['mean_viability_mae_pp']:.1f} pp | ClumpRec={summary['mean_clump_recall']*100:.1f}% | "
         f"ScaleErr={summary['mean_scale_err_pct']:.1f}% | AvgTime={summary['mean_time_ms']:.0f}ms"
     )
 
@@ -151,7 +156,7 @@ def run_benchmark(output_dir: Path) -> Dict:
 def _save_visual_plate(items, out_path: Path) -> None:
     fig, axes = plt.subplots(2, 4, figsize=(18, 9.5), dpi=180)
     fig.patch.set_facecolor("#0B0F17")
-    for ax, (sc, res, prec, rec, f1, viab_acc) in zip(axes.flat, items):
+    for ax, (sc, res, prec, rec, f1, viab_acc, viab_mae) in zip(axes.flat, items):
         ax.imshow(sc.image)
         # Draw GT subtle white dots
         for g in sc.ground_truth:
@@ -161,10 +166,11 @@ def _save_visual_plate(items, out_path: Path) -> None:
             color = "#10B981" if c.is_live else "#F43F5E"
             circ = plt.Circle((c.x, c.y), max(4.5, c.radius_px), fill=False, edgecolor=color, linewidth=1.35)
             ax.add_patch(circ)
+        viab = f"Viab acc {viab_acc*100:.0f}%, slide err {viab_mae:.1f} pp" if sc.ground_truth else "Viab n/a"
         ax.set_title(
-            f"{sc.name}\nF1 {f1*100:.1f}% (P {prec*100:.0f}% / R {rec*100:.0f}%) • Viab {viab_acc*100:.0f}% • {res.timings_ms['total']:.0f}ms",
+            f"{sc.name}\nF1 {f1*100:.1f}% (P {prec*100:.0f}% / R {rec*100:.0f}%) • {viab} • {res.timings_ms['total']:.0f}ms",
             color="#E2E8F0",
-            fontsize=8.5,
+            fontsize=8,
             pad=6,
         )
         ax.set_xticks([])
@@ -172,13 +178,13 @@ def _save_visual_plate(items, out_path: Path) -> None:
         for spine in ax.spines.values():
             spine.set_edgecolor("#1E293B")
     fig.suptitle(
-        "CytoCount 2.0 — Visual Benchmark Plate (Green = Live, Red = Dead, White Dot = Ground Truth)",
+        "CytoCount 2.6: Visual Benchmark Plate (Green = Live, Red = Dead, White Dot = Ground Truth)",
         color="#F8FAFC",
         fontsize=13,
         fontweight="bold",
         y=0.98,
     )
-    plt.tight_layout(rect=[0, 0.01, 1, 0.94], h_pad=1.6, w_pad=0.8)
+    plt.tight_layout(rect=[0, 0.01, 1, 0.94], h_pad=3.5, w_pad=0.8)
     fig.savefig(out_path, facecolor=fig.get_facecolor(), dpi=180)
     plt.close(fig)
 
@@ -195,12 +201,14 @@ def _save_metrics_chart(rows: List[Dict], out_path: Path) -> None:
 
     ax.bar(x - w, [r["precision"] * 100 for r in pop], w, label="Precision (%)", color="#38BDF8")
     ax.bar(x, [r["recall"] * 100 for r in pop], w, label="Recall (%)", color="#10B981")
-    ax.bar(x + w, [r["viability_cell_acc"] * 100 for r in pop], w, label="Viability Acc (%)", color="#A78BFA")
+    ax.bar(x + w, [r["viability_cell_acc"] * 100 for r in pop], w, label="Viability Acc, matched cells (%)", color="#A78BFA")
+    for i, r in enumerate(pop):
+        ax.text(i, 102, f"viability error\n{r['viability_mae_pp']:.1f} pp", color="#CBD5E1", fontsize=7.5, ha="center", va="bottom")
 
     ax.axhline(90, color="#94A3B8", linestyle="--", linewidth=0.9, alpha=0.6)
-    ax.set_ylim(0, 108)
+    ax.set_ylim(0, 114)
     ax.set_ylabel("Score (%)", color="#E2E8F0")
-    ax.set_title("CytoCount 2.0 — Benchmark Accuracy Across Microscopy Conditions", color="#F8FAFC", fontweight="bold", pad=12)
+    ax.set_title("CytoCount 2.6: Benchmark Accuracy Across Microscopy Conditions", color="#F8FAFC", fontweight="bold", pad=12)
     ax.set_xticks(x)
     ax.set_xticklabels(names, color="#CBD5E1", fontsize=8.5)
     ax.tick_params(axis="y", colors="#CBD5E1")

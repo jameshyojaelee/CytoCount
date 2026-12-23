@@ -2,12 +2,30 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
 # A counting square with less than this fraction inside the image and field of view is clipped
 CLIP_COVERAGE = 0.92
+
+# Smallest accepted manual scale (px/um); anything lower is a unit mistake
+MIN_PX_PER_MICRON = 1e-4
+
+# Scale warnings. ``QualityMetrics`` lowers ``qc_status`` when it sees one of them.
+SCALE_ESTIMATED_WARNING = "Grid lines not detected; scale is estimated - confirm scale or switch to Free FOV"
+SCALE_AMBIGUOUS_WARNING = "Ruling spacing is ambiguous"  # followed by the details
+
+
+def rotate_offset(dx: float, dy: float, degrees: float) -> Tuple[float, float]:
+    """Turn an offset from the straightened image into the photo. Use ``-degrees`` for the way back.
+
+    Same direction as ``scipy.ndimage.rotate``: positive angles turn counter-clockwise on screen (y down).
+    """
+    angle = math.radians(degrees)
+    c, s = math.cos(angle), math.sin(angle)
+    return dx * c + dy * s, dy * c - dx * s
 
 
 class ChamberType(str, Enum):
@@ -93,18 +111,39 @@ class ChamberSpec:
     ruling_um: Tuple[float, ...] = (250.0,)
     # Set for slides with no ruling, where the whole calibrated field is counted
     default_px_per_micron: Optional[float] = None
+    # (width, height) of the native capture that default_px_per_micron belongs to
+    default_image_size: Optional[Tuple[int, int]] = None
+    # Each ruling is a pair of lines this far apart (um); ``ruling_um`` is then the pitch between pair centers
+    double_line_um: Optional[float] = None
+
+    def default_scale_for(self, width: float, height: float) -> Optional[float]:
+        """``default_px_per_micron`` for an image that may have been resized from the native capture.
+
+        Only an image with the native aspect ratio is taken as resized. Any other shape is a crop, which
+        keeps the native scale.
+        """
+        if self.default_px_per_micron is None or self.default_image_size is None:
+            return self.default_px_per_micron
+        native_long, native_short = max(self.default_image_size), min(self.default_image_size)
+        long_side, short_side = max(width, height), min(width, height)
+        if short_side <= 0 or abs((long_side / short_side) / (native_long / native_short) - 1.0) > 0.01:
+            return self.default_px_per_micron
+        ratio = long_side / native_long
+        return self.default_px_per_micron * (1.0 if abs(ratio - 1.0) < 0.002 else ratio)
 
 
 CHAMBER_SPECS: Dict[ChamberType, ChamberSpec] = {
     ChamberType.NEUBAUER_IMPROVED: ChamberSpec("Neubauer Improved", 0.1),
-    ChamberType.BURKER: ChamberSpec("Bürker", 0.1),
+    ChamberType.BURKER: ChamberSpec("Bürker", 0.1, double_line_um=50.0),
     ChamberType.FUCHS_ROSENTHAL: ChamberSpec("Fuchs-Rosenthal", 0.2),
-    ChamberType.BURKER_TURK: ChamberSpec("Bürker-Türk", 0.1),
+    ChamberType.BURKER_TURK: ChamberSpec("Bürker-Türk", 0.1, double_line_um=50.0),
     ChamberType.MALASSEZ: ChamberSpec("Malassez", 0.2, ruling_um=(200.0, 250.0)),
     ChamberType.MAKLER: ChamberSpec("Makler", 0.01, ruling_um=(100.0,)),
     ChamberType.KOVA: ChamberSpec("KOVA Glasstic", 0.1, ruling_um=(1000.0 / 3.0,)),
     # 2592 x 1944 px capture = 2.26 x 1.69 mm = 3.823 mm^2 = 0.3823 uL
-    ChamberType.COUNTESS_3: ChamberSpec("Countess 3 slide", 0.1, default_px_per_micron=1.1481),
+    ChamberType.COUNTESS_3: ChamberSpec(
+        "Countess 3 slide", 0.1, default_px_per_micron=1.1481, default_image_size=(2592, 1944)
+    ),
 }
 
 
@@ -151,6 +190,7 @@ class DetectionParams:
     max_glare_ratio: float = 0.12
 
     def __post_init__(self) -> None:
+        self._validate()
         spec = self.chamber_type.spec
         if spec.default_px_per_micron is not None:
             # No ruling on the slide: count the whole field and never look for grid lines
@@ -161,6 +201,34 @@ class DetectionParams:
                 self.manual_px_per_micron = spec.default_px_per_micron
         if self.selected_squares is None:
             self.selected_squares = list(self.grid_mode.default_selected_squares)
+
+    def _validate(self) -> None:
+        """Reject values that would silently give a meaningless concentration."""
+
+        def number(name: str) -> float:
+            try:
+                value = float(getattr(self, name))
+            except (TypeError, ValueError):
+                value = math.nan
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number, got {getattr(self, name)!r}")
+            return value
+
+        if number("dilution_factor") <= 0:
+            raise ValueError(f"dilution_factor must be greater than 0, got {self.dilution_factor!r}")
+        if number("min_cell_diameter_um") <= 0:
+            raise ValueError(f"min_cell_diameter_um must be greater than 0, got {self.min_cell_diameter_um!r}")
+        if number("max_cell_diameter_um") <= number("min_cell_diameter_um"):
+            raise ValueError(
+                f"max_cell_diameter_um ({self.max_cell_diameter_um!r}) must be greater than "
+                f"min_cell_diameter_um ({self.min_cell_diameter_um!r})"
+            )
+        if not 0.0 <= number("sensitivity") <= 1.0:
+            raise ValueError(f"sensitivity must be between 0 and 1, got {self.sensitivity!r}")
+        if self.manual_px_per_micron is not None and number("manual_px_per_micron") < MIN_PX_PER_MICRON:
+            raise ValueError(
+                f"manual_px_per_micron must be at least {MIN_PX_PER_MICRON}, got {self.manual_px_per_micron!r}"
+            )
 
     @property
     def effective_depth_mm(self) -> float:
@@ -222,7 +290,12 @@ class DetectedCell:
 
 @dataclass
 class GridCalibration:
-    """Estimated or manually specified hemocytometer grid geometry."""
+    """Estimated or manually specified hemocytometer grid geometry.
+
+    With a nonzero ``rotation_deg`` the counted box is tilted about its own center: ``origin_x`` and
+    ``origin_y`` are its top-left corner before that rotation. The partial-grid lattice works the same way.
+    ``h_line_positions`` and ``v_line_positions`` are measured in the straightened image.
+    """
 
     px_per_micron: float
     grid_mode: GridMode
@@ -250,6 +323,7 @@ class GridCalibration:
     fov_area_fraction: float = 1.0   # fraction of the image inside the eyepiece field of view
     # Visible fraction of each counting square (row-major); empty = not measured, treated as fully visible
     square_coverages: List[float] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)  # doubts about the scale, repeated in the count summary
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -266,6 +340,13 @@ class QualityMetrics:
     fov_coverage_ratio: float
     warnings: List[str] = field(default_factory=list)
     qc_status: str = "pass"         # "pass", "warn", "fail"
+
+    def __post_init__(self) -> None:
+        # Every concentration rests on the scale, so a doubtful scale never passes. A status is only lowered.
+        if SCALE_ESTIMATED_WARNING in self.warnings:
+            self.qc_status = "fail"
+        elif self.qc_status == "pass" and any(w.startswith(SCALE_AMBIGUOUS_WARNING) for w in self.warnings):
+            self.qc_status = "warn"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

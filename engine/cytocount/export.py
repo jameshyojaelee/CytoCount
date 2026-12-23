@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
+import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from PIL import Image, ImageDraw
 from reportlab.lib import colors
@@ -17,42 +19,86 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 
 
+# A cell that opens with one of these is run as a formula by Excel, LibreOffice and Google Sheets
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_PLAIN_NUMBER = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?")
+
+
+def _csv_safe(val: Any) -> Any:
+    """Return a CSV cell value that a spreadsheet cannot run as a formula.
+
+    Numbers, including numeric text such as "-5", pass through. None is blank; booleans are true/false,
+    as in the web and iOS exports.
+    """
+    if isinstance(val, Enum):
+        val = val.value
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return val
+    text = str(val)
+    if text.startswith(_FORMULA_PREFIXES) and not _PLAIN_NUMBER.fullmatch(text):
+        return "'" + text
+    return text
+
+
+def _csv_text(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([_csv_safe(v) for v in row])
+    return buf.getvalue()
+
+
+SUMMARY_COLUMNS: Sequence[str] = (
+    # The v2.5.1 web summary columns in their original order, then depth and notes
+    "timestamp_utc",
+    "sample_name",
+    "project",
+    "operator",
+    "chamber_type",
+    "grid_mode",
+    "dilution_factor",
+    "squares_counted",
+    "counted_area_mm2",
+    "is_partial_grid",
+    "included_live",
+    "included_dead",
+    "included_total",
+    "viability_percent",
+    "mean_per_large_square",
+    "concentration_cells_per_ml",
+    "ci95_low_cells_per_ml",
+    "ci95_high_cells_per_ml",
+    "poisson_cv_percent",
+    "px_per_micron",
+    "focus_score",
+    "glare_ratio",
+    "qc_status",
+    "chamber_depth_mm",
+    "notes",
+)
+
+
 def export_summary_csv(
     analysis: Dict[str, Any],
     sample_name: str = "Sample",
     project: str = "",
     operator: str = "",
+    notes: str = "",
 ) -> str:
-    """Export one-row summary CSV (RFC-4180 escaped)."""
-    buf = io.StringIO()
-    writer = csv.writer(buf)
+    """Export one-row summary CSV (RFC-4180 escaped).
+
+    Live, dead and viability are blank for grayscale images, where Trypan Blue cannot be seen.
+    """
     s = analysis["summary"]
     q = analysis["quality"]
     c = analysis["calibration"]
-    writer.writerow([
-        "timestamp_utc",
-        "sample_name",
-        "project",
-        "operator",
-        "chamber_type",
-        "grid_mode",
-        "dilution_factor",
-        "squares_counted",
-        "included_live",
-        "included_dead",
-        "included_total",
-        "viability_percent",
-        "mean_per_large_square",
-        "concentration_cells_per_ml",
-        "ci95_low_cells_per_ml",
-        "ci95_high_cells_per_ml",
-        "poisson_cv_percent",
-        "px_per_micron",
-        "focus_score",
-        "glare_ratio",
-        "qc_status",
-    ])
-    writer.writerow([
+    stained = s.get("viability_available", True)
+    return _csv_text(SUMMARY_COLUMNS, [[
         datetime.now(timezone.utc).isoformat(),
         sample_name,
         project,
@@ -61,10 +107,12 @@ def export_summary_csv(
         s["grid_mode"],
         s["dilution_factor"],
         s["squares_counted"],
-        s["included_live"],
-        s["included_dead"],
+        s.get("counted_area_mm2"),
+        bool(s.get("is_partial_grid", False)),
+        s["included_live"] if stained else None,
+        s["included_dead"] if stained else None,
         s["included_total"],
-        s["viability_percent"] if s.get("viability_available", True) else "",
+        s["viability_percent"] if stained else None,
         s["mean_per_large_square"],
         f"{s['concentration_per_ml']:.4e}",
         f"{s['concentration_ci95_low']:.4e}",
@@ -74,27 +122,37 @@ def export_summary_csv(
         q["focus_score"],
         q["glare_ratio"],
         q["qc_status"],
-    ])
-    return buf.getvalue()
+        s.get("chamber_depth_mm"),
+        notes,
+    ]])
 
 
 BULK_COLUMNS: Dict[str, Sequence[str]] = {
     # column -> accepted record keys, most specific first
+    "timestamp_utc": ("timestamp_utc", "created_at"),
     "sample_name": ("sample_name", "name"),
-    "created_at": ("created_at",),
     "project": ("project",),
     "operator": ("operator",),
+    "mode": ("mode",),
     "chamber_type": ("chamber_type",),
+    "chamber_depth_mm": ("chamber_depth_mm",),
     "grid_mode": ("grid_mode",),
     "dilution_factor": ("dilution_factor",),
-    "total": ("total", "included_total", "total_count"),
-    "live": ("live", "included_live", "live_count"),
-    "dead": ("dead", "included_dead", "dead_count"),
+    "squares_counted": ("squares_counted",),
+    "counted_area_mm2": ("counted_area_mm2",),
+    "is_partial_grid": ("is_partial_grid",),
+    # live_count and friends come last: in a CountSummary they also cover cells outside the counted squares
+    "included_total": ("total", "included_total", "total_count"),
+    "live_count": ("live", "included_live", "live_count"),
+    "dead_count": ("dead", "included_dead", "dead_count"),
+    "viability_available": ("viability_available",),
     "viability_percent": ("viability_percent",),
-    "concentration_per_ml": ("concentration_per_ml",),
+    "concentration_cells_per_ml": ("concentration_cells_per_ml", "concentration_per_ml"),
+    "viable_concentration_cells_per_ml": ("viable_concentration_cells_per_ml",),
     "ci95_low": ("ci95_low", "concentration_ci95_low"),
     "ci95_high": ("ci95_high", "concentration_ci95_high"),
     "cv_percent": ("cv_percent", "poisson_cv_percent"),
+    "qc_status": ("qc_status",),
     "notes": ("notes",),
 }
 
@@ -104,17 +162,22 @@ def export_bulk_summary_csv(records: Sequence[Dict[str, Any]]) -> str:
 
     Accepts flat records, ``SampleStore`` rows, ``pool_replicate_summaries`` results, and records that
     nest the numbers under ``summary`` or ``analysis.summary``. Unknown values stay blank. ``cv_percent``
-    is the between-photo CV for pooled records and the Poisson CV otherwise.
+    is the between-photo CV for pooled records and the Poisson CV otherwise. Live, dead and viability are
+    blank when ``viability_available`` is False.
 
     Pass ``SampleStore.get_sample`` rows, not ``list_samples`` rows: the latter lack the confidence interval
     and ``viability_available``, so a grayscale sample would show a false viability.
     """
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(BULK_COLUMNS)
+    rows = []
     for record in records:
         analysis = record.get("analysis") or {}
-        layers = [record, record.get("summary") or {}, analysis.get("summary") or {}]
+        layers = [
+            record,
+            record.get("summary") or {},
+            analysis.get("summary") or {},
+            record.get("quality") or {},
+            analysis.get("quality") or {},
+        ]
 
         def find(keys: Sequence[str]) -> Any:
             for key in keys:
@@ -124,19 +187,22 @@ def export_bulk_summary_csv(records: Sequence[Dict[str, Any]]) -> str:
             return None
 
         row = {column: find(keys) for column, keys in BULK_COLUMNS.items()}
-        if find(["viability_available"]) is False:
-            row["viability_percent"] = None
-        writer.writerow([
-            "" if v is None else v.value if isinstance(v, Enum) else v for v in row.values()
-        ])
-    return buf.getvalue()
+        if row["mode"] is None and row["included_total"] is not None:
+            row["mode"] = "brightfield"
+        if row["viability_available"] is False:
+            row.update(live_count=None, dead_count=None, viability_percent=None, viable_concentration_cells_per_ml=None)
+        elif row["viable_concentration_cells_per_ml"] is None:
+            concentration, viability = row["concentration_cells_per_ml"], row["viability_percent"]
+            if concentration is not None and viability is not None:
+                row["viable_concentration_cells_per_ml"] = round(float(concentration) * float(viability) / 100.0, 1)
+        rows.append(list(row.values()))
+    return _csv_text(list(BULK_COLUMNS), rows)
 
 
 def export_detections_csv(analysis: Dict[str, Any]) -> str:
-    """Export per-cell detections table as CSV."""
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow([
+    """Export per-cell detections table as CSV. ``label`` is blank for grayscale images."""
+    stained = (analysis.get("summary") or {}).get("viability_available", True)
+    header = [
         "cell_id",
         "x_px",
         "y_px",
@@ -154,9 +220,9 @@ def export_detections_csv(analysis: Dict[str, Any]) -> str:
         "lab_b",
         "hue_deg",
         "saturation",
-    ])
-    for cell in analysis.get("cells", []):
-        writer.writerow([
+    ]
+    return _csv_text(header, (
+        [
             cell["id"],
             cell["x"],
             cell["y"],
@@ -165,17 +231,18 @@ def export_detections_csv(analysis: Dict[str, Any]) -> str:
             cell["area_px"],
             cell["circularity"],
             cell["solidity"],
-            "live" if cell["is_live"] else "dead",
+            ("live" if cell["is_live"] else "dead") if stained else None,
             cell["confidence"],
-            "" if cell["square_index"] is None else cell["square_index"],
+            cell["square_index"],
             cell["is_included"],
             cell["was_clump_split"],
             cell["is_manual"],
             cell["lab_b"],
             cell["hue"],
             cell["saturation"],
-        ])
-    return buf.getvalue()
+        ]
+        for cell in analysis.get("cells", [])
+    ))
 
 
 def render_annotated_image(image: Image.Image, analysis: Dict[str, Any]) -> Image.Image:
@@ -201,6 +268,11 @@ def render_annotated_image(image: Image.Image, analysis: Dict[str, Any]) -> Imag
             color = (244, 63, 94)   # Rose red
         draw.ellipse([x - r, y - r, x + r, y + r], outline=color, width=lw)
     return out
+
+
+def _xml_text(val: Any) -> str:
+    """Escape text for ReportLab ``Paragraph``, which parses its input as markup and can load ``<img>`` files."""
+    return html.escape(str(val), quote=True)
 
 
 def export_pdf_report(
@@ -260,9 +332,10 @@ def export_pdf_report(
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     story: List[Any] = [
-        Paragraph(f"CytoCount — {sample_name}", title_style),
+        Paragraph(f"CytoCount: {_xml_text(sample_name)}", title_style),
         Paragraph(
-            f"Generated {now_str}  •  Project: {project or '—'}  •  Operator: {operator or '—'}  •  QC: {q['qc_status'].upper()}",
+            f"Generated {now_str}  •  Project: {_xml_text(project or '-')}  •  "
+            f"Operator: {_xml_text(operator or '-')}  •  QC: {_xml_text(str(q['qc_status']).upper())}",
             subtitle_style,
         ),
     ]
@@ -300,7 +373,7 @@ def export_pdf_report(
     story.append(
         Paragraph(
             f"<b>95% Poisson Confidence Interval:</b> {ci_str} cells/mL  •  "
-            f"<b>Chamber:</b> {s['chamber_type']}  •  <b>Dilution:</b> {s['dilution_factor']}×  •  "
+            f"<b>Chamber:</b> {_xml_text(s['chamber_type'])}  •  <b>Dilution:</b> {_xml_text(s['dilution_factor'])}×  •  "
             f"<b>Scale:</b> {cal['px_per_micron']:.4f} px/µm",
             body_style,
         )
@@ -332,7 +405,7 @@ def export_pdf_report(
     if notes:
         qc_lines.append(f"Notes: {notes}")
     for line in qc_lines:
-        story.append(Paragraph(line, body_style))
+        story.append(Paragraph(_xml_text(line), body_style))
 
     story.append(Spacer(1, 10))
     story.append(Paragraph("Research use only. Not validated as an in-vitro medical diagnostic device.", subtitle_style))

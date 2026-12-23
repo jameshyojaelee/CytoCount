@@ -27,6 +27,26 @@ class PreprocessedImage:
     fov_coverage: float
 
 
+def _high_bit_depth_to_8bit(img: Image.Image) -> Image.Image:
+    """Scale a 16-bit, 32-bit or float grayscale image to 8 bits; ``convert("RGB")`` would clip it to white.
+
+    The full scale is the smallest 8, 9, .. 16-bit (or larger) range holding the 99.9th percentile, so 12-bit
+    camera data stored in 16 bits is not left almost black. Nothing is subtracted: detection works on
+    ratios to the background, and an offset would inflate the contrast of a nearly blank slide.
+    """
+    arr = np.asarray(img).astype(np.float64)
+    finite = np.isfinite(arr)
+    if not finite.any():
+        return Image.new("L", img.size)
+    arr = np.where(finite, arr, 0.0)
+    if img.mode == "F" and 0.0 < arr.max() <= 1.0:
+        full_scale = 1.0
+    else:
+        high = max(float(np.percentile(arr, 99.9)), 255.0)
+        full_scale = 2.0 ** np.ceil(np.log2(high + 1.0)) - 1.0
+    return Image.fromarray(np.clip(np.round(arr * (255.0 / full_scale)), 0, 255).astype(np.uint8))
+
+
 def load_image_rgb(source: Image.Image | str | bytes) -> Image.Image:
     """Load an image and normalize EXIF orientation to upright RGB."""
     if isinstance(source, Image.Image):
@@ -37,6 +57,8 @@ def load_image_rgb(source: Image.Image | str | bytes) -> Image.Image:
         import io
         img = Image.open(io.BytesIO(source))
     img = ImageOps.exif_transpose(img)
+    if img.mode in ("I", "F") or img.mode.startswith("I;16"):
+        img = _high_bit_depth_to_8bit(img)
     if img.mode != "RGB":
         img = img.convert("RGB")
     return img
@@ -208,11 +230,10 @@ class ImagePreprocessor:
         mask = labeled == largest
         mask = ndimage.binary_fill_holes(mask)
 
-        # Erode slightly to avoid noisy vignette rim edge artifacts
+        # Erode slightly to avoid noisy vignette rim edge artifacts (exact Euclidean disk via EDT)
         erode_r = max(4, int(min(h, w) * 0.018))
-        y, x = np.ogrid[-erode_r:erode_r + 1, -erode_r:erode_r + 1]
-        disk = (x * x + y * y) <= erode_r * erode_r
-        eroded = ndimage.binary_erosion(mask, structure=disk)
+        padded = np.pad(mask, 1, mode="constant", constant_values=False)
+        eroded = ndimage.distance_transform_edt(padded)[1:-1, 1:-1] > erode_r
         if np.mean(eroded) < 0.15:
             return np.ones((h, w), dtype=bool), False
         return eroded, True

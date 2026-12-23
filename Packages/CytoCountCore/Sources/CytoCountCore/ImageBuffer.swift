@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 
@@ -5,55 +6,68 @@ import Foundation
 public struct RGBImageBuffer: Sendable {
     public let width: Int
     public let height: Int
+    /// Size of the photo this buffer was made from. Larger than `width` and `height` if it was scaled down on
+    /// loading; analysis results are always in these pixels.
+    public let sourceWidth: Int
+    public let sourceHeight: Int
     /// Normalized sRGB channels in [0, 1], row-major (count = width * height).
     public var r: [Float]
     public var g: [Float]
     public var b: [Float]
 
-    public init(width: Int, height: Int, r: [Float], g: [Float], b: [Float]) {
+    public init(
+        width: Int, height: Int, r: [Float], g: [Float], b: [Float], sourceWidth: Int? = nil, sourceHeight: Int? = nil
+    ) {
         self.width = width
         self.height = height
+        self.sourceWidth = sourceWidth ?? width
+        self.sourceHeight = sourceHeight ?? height
         self.r = r
         self.g = g
         self.b = b
     }
 
-    public init?(cgImage: CGImage) {
-        let w = cgImage.width
-        let h = cgImage.height
-        guard w > 0, h > 0 else { return nil }
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let ctx = CGContext(
-            data: &rgba,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return nil
-        }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
-
+    /// Draws the image at no more than `maxDimension` pixels on its longer side. The default is the largest size the
+    /// detector uses, so a 48 MP photo never needs a full-size copy in memory.
+    public init?(cgImage: CGImage, maxDimension: Int = 2048) {
+        let fullW = cgImage.width
+        let fullH = cgImage.height
+        guard fullW > 0, fullH > 0, maxDimension > 0 else { return nil }
+        let scale = min(1.0, Double(maxDimension) / Double(max(fullW, fullH)))
+        let w = max(1, Int((Double(fullW) * scale).rounded()))
+        let h = max(1, Int((Double(fullH) * scale).rounded()))
         let count = w * h
-        var rArr = [Float](repeating: 0, count: count)
-        var gArr = [Float](repeating: 0, count: count)
-        var bArr = [Float](repeating: 0, count: count)
-        let inv255: Float = 1.0 / 255.0
-        for i in 0 ..< count {
-            let base = i * 4
-            rArr[i] = Float(rgba[base]) * inv255
-            gArr[i] = Float(rgba[base + 1]) * inv255
-            bArr[i] = Float(rgba[base + 2]) * inv255
+        var rgba = [UInt8](repeating: 0, count: count * 4)
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let drawn = rgba.withUnsafeMutableBytes { bytes -> Bool in
+            guard let ctx = CGContext(
+                data: bytes.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: bitmapInfo
+            ) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
         }
-        self.width = w
-        self.height = h
-        self.r = rArr
-        self.g = gArr
-        self.b = bArr
+        guard drawn else { return nil }
+
+        func channel(_ offset: Int) -> [Float] {
+            var out = [Float](repeating: 0, count: count)
+            var inv255: Float = 1.0 / 255.0
+            rgba.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                vDSP_vfltu8(base + offset, 4, &out, 1, vDSP_Length(count))
+            }
+            vDSP_vsmul(out, 1, &inv255, &out, 1, vDSP_Length(count))
+            return out
+        }
+        self.init(
+            width: w, height: h, r: channel(0), g: channel(1), b: channel(2), sourceWidth: fullW, sourceHeight: fullH
+        )
     }
 
     public func resized(toWidth newW: Int, height newH: Int) -> RGBImageBuffer {
@@ -63,7 +77,9 @@ public struct RGBImageBuffer: Sendable {
             height: newH,
             r: FloatImageOps.resizeBilinear(r, width: width, height: height, newWidth: newW, newHeight: newH),
             g: FloatImageOps.resizeBilinear(g, width: width, height: height, newWidth: newW, newHeight: newH),
-            b: FloatImageOps.resizeBilinear(b, width: width, height: height, newWidth: newW, newHeight: newH)
+            b: FloatImageOps.resizeBilinear(b, width: width, height: height, newWidth: newW, newHeight: newH),
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight
         )
     }
 
@@ -109,29 +125,36 @@ public enum FloatImageOps {
         }
         for i in 0 ..< kernel.count { kernel[i] /= sum }
 
+        let taps = vDSP_Length(kernel.count)
         var tmp = [Float](repeating: 0, count: w * h)
-        // Horizontal pass
-        for y in 0 ..< h {
-            let row = y * w
-            for x in 0 ..< w {
-                var acc: Float = 0
-                for k in -radius ... radius {
-                    let sx = min(w - 1, max(0, x + k))
-                    acc += src[row + sx] * kernel[k + radius]
+        var out = [Float](repeating: 0, count: w * h)
+        // Horizontal pass on rows extended by their edge values
+        var padded = [Float](repeating: 0, count: w + 2 * radius)
+        src.withUnsafeBufferPointer { s in
+            tmp.withUnsafeMutableBufferPointer { t in
+                padded.withUnsafeMutableBufferPointer { p in
+                    for y in 0 ..< h {
+                        let row = s.baseAddress! + y * w
+                        (p.baseAddress! + radius).update(from: row, count: w)
+                        for k in 0 ..< radius {
+                            p[k] = row[0]
+                            p[radius + w + k] = row[w - 1]
+                        }
+                        vDSP_conv(p.baseAddress!, 1, kernel, 1, t.baseAddress! + y * w, 1, vDSP_Length(w), taps)
+                    }
                 }
-                tmp[row + x] = acc
             }
         }
-        // Vertical pass
-        var out = [Float](repeating: 0, count: w * h)
-        for y in 0 ..< h {
-            for x in 0 ..< w {
-                var acc: Float = 0
-                for k in -radius ... radius {
-                    let sy = min(h - 1, max(0, y + k))
-                    acc += tmp[sy * w + x] * kernel[k + radius]
+        // Vertical pass, adding whole rows
+        tmp.withUnsafeBufferPointer { t in
+            out.withUnsafeMutableBufferPointer { o in
+                for y in 0 ..< h {
+                    let dst = o.baseAddress! + y * w
+                    for k in -radius ... radius {
+                        let row = t.baseAddress! + min(h - 1, max(0, y + k)) * w
+                        vDSP_vsma(row, 1, &kernel[k + radius], dst, 1, dst, 1, vDSP_Length(w))
+                    }
                 }
-                out[y * w + x] = acc
             }
         }
         return out
@@ -143,14 +166,19 @@ public enum FloatImageOps {
         var out = [Float](repeating: 0, count: w * h)
         let s2 = sigma * sigma
         guard w >= 3, h >= 3 else { return out }
-        for y in 1 ..< (h - 1) {
-            let row = y * w
-            let up = (y - 1) * w
-            let down = (y + 1) * w
-            for x in 1 ..< (w - 1) {
-                let c = blurred[row + x]
-                let lap = blurred[up + x] + blurred[down + x] + blurred[row + x - 1] + blurred[row + x + 1] - 4.0 * c
-                out[row + x] = -s2 * lap
+        // -s2 * (up + down + left + right - 4 * center), one row at a time
+        let n = vDSP_Length(w - 2)
+        var center = 4 * s2, side = -s2
+        blurred.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                for y in 1 ..< (h - 1) {
+                    let c = src.baseAddress! + y * w + 1
+                    let d = dst.baseAddress! + y * w + 1
+                    vDSP_vadd(c - 1, 1, c + 1, 1, d, 1, n)
+                    vDSP_vadd(c - w, 1, d, 1, d, 1, n)
+                    vDSP_vadd(c + w, 1, d, 1, d, 1, n)
+                    vDSP_vsmsma(d, 1, &side, c, 1, &center, d, 1, n)
+                }
             }
         }
         return out
@@ -158,27 +186,40 @@ public enum FloatImageOps {
 
     public static func resizeBilinear(_ src: [Float], width w: Int, height h: Int, newWidth nw: Int, newHeight nh: Int) -> [Float] {
         var out = [Float](repeating: 0, count: nw * nh)
+        guard w > 0, h > 0 else { return out }
         let scaleX = Float(w) / Float(max(nw, 1))
         let scaleY = Float(h) / Float(max(nh, 1))
+        // Every output column reads the same two input columns in each row.
+        var columns = [Float](repeating: 0, count: nw)
+        for x in 0 ..< nw {
+            let fx = (Float(x) + 0.5) * scaleX - 0.5
+            columns[x] = max(0, min(Float(w - 1), fx))
+        }
+        /// Row `y` of the input at the output columns. One value is appended so that reading past the end is safe.
+        var padded = [Float](repeating: 0, count: w + 1)
+        func stretchedRow(_ y: Int, _ row: inout [Float]) {
+            padded.withUnsafeMutableBufferPointer { p in
+                src.withUnsafeBufferPointer { p.baseAddress!.update(from: $0.baseAddress! + y * w, count: w) }
+                p[w] = p[w - 1]
+            }
+            vDSP_vlint(padded, columns, 1, &row, 1, vDSP_Length(nw), vDSP_Length(w + 1))
+        }
+        var top = [Float](repeating: 0, count: nw), bottom = top
         for y in 0 ..< nh {
-            let fy = (Float(y) + 0.5) * scaleY - 0.5
-            let y0 = max(0, min(h - 1, Int(floor(fy))))
-            let y1 = min(h - 1, y0 + 1)
-            let wy = max(0, min(1, fy - Float(y0)))
-            for x in 0 ..< nw {
-                let fx = (Float(x) + 0.5) * scaleX - 0.5
-                let x0 = max(0, min(w - 1, Int(floor(fx))))
-                let x1 = min(w - 1, x0 + 1)
-                let wx = max(0, min(1, fx - Float(x0)))
-                let top = src[y0 * w + x0] * (1 - wx) + src[y0 * w + x1] * wx
-                let bot = src[y1 * w + x0] * (1 - wx) + src[y1 * w + x1] * wx
-                out[y * nw + x] = top * (1 - wy) + bot * wy
+            let fy = max(0, min(Float(h - 1), (Float(y) + 0.5) * scaleY - 0.5))
+            let y0 = Int(fy)
+            var wy = fy - Float(y0)
+            stretchedRow(y0, &top)
+            stretchedRow(min(h - 1, y0 + 1), &bottom)
+            out.withUnsafeMutableBufferPointer {
+                vDSP_vintb(top, 1, bottom, 1, &wy, $0.baseAddress! + y * nw, 1, vDSP_Length(nw))
             }
         }
         return out
     }
 
     public static func erodeMask(_ mask: [Bool], width w: Int, height h: Int, iterations: Int = 1) -> [Bool] {
+        guard w >= 3, h >= 3 else { return iterations > 0 ? [Bool](repeating: false, count: mask.count) : mask }
         var cur = mask
         for _ in 0 ..< max(0, iterations) {
             var next = [Bool](repeating: false, count: w * h)

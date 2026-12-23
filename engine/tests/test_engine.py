@@ -1,8 +1,9 @@
-"""Comprehensive unit & integration test suite for CytoCount 2.0."""
+"""Comprehensive unit & integration test suite for CytoCount 2.6."""
 
 from __future__ import annotations
 
 import csv
+import importlib
 import io
 import json
 import math
@@ -31,9 +32,11 @@ from cytocount.export import (
 )
 from cytocount.grid import GridDetector
 from cytocount.models import CHAMBER_SPECS
-from cytocount.preprocessing import perspective_warp_rgb
+from cytocount.preprocessing import load_image_rgb, perspective_warp_rgb
 from cytocount.storage import SampleStore
 from cytocount.synthetic import build_benchmark_suite, generate_hemocytometer_image
+
+BENCHMARK_DIR = Path(__file__).resolve().parents[1] / "benchmarks"
 
 
 # ---- Counting & Math Tests ----
@@ -200,6 +203,24 @@ def test_countess_3_preset_matches_instrument_volume():
     assert summary.concentration_per_ml == pytest.approx(100 * 2615.9, rel=1e-3)
 
 
+@pytest.mark.parametrize("bad", [
+    {"dilution_factor": -2.0}, {"dilution_factor": 0.0}, {"dilution_factor": math.nan}, {"dilution_factor": math.inf},
+    {"min_cell_diameter_um": 0.0}, {"min_cell_diameter_um": -6.0}, {"min_cell_diameter_um": math.nan},
+    {"max_cell_diameter_um": 0.0}, {"min_cell_diameter_um": 20.0, "max_cell_diameter_um": 10.0},
+    {"sensitivity": math.nan}, {"sensitivity": 1.5}, {"manual_px_per_micron": 0.0},
+])
+def test_params_reject_impossible_values(bad):
+    with pytest.raises(ValueError):
+        DetectionParams(**bad)
+    with pytest.raises(ValueError):
+        DetectionParams.from_dict(bad)
+
+
+def test_params_accept_ordinary_values():
+    p = DetectionParams(dilution_factor=1, min_cell_diameter_um=4.0, max_cell_diameter_um=50.0, sensitivity=0.1)
+    assert (p.dilution_factor, p.manual_px_per_micron) == (1, None)
+
+
 def test_params_round_trip_keeps_custom_squares_and_depth():
     p = DetectionParams(
         grid_mode=GridMode.CENTER_5X5_SUBSQUARES, selected_squares=[1, 2, 3], custom_depth_mm=0.02,
@@ -246,14 +267,55 @@ def test_5x5_keeps_empty_squares_and_flags_outliers():
     assert s.concentration_per_ml == pytest.approx(284 * 5e4)
 
 
-def test_3x3_mode_still_excludes_outlier_squares():
+def summarize_3x3(live, dead=(0, 0, 0, 0), dilution=1.0):
+    """Cells in the four corner squares of a full grid, given as counts per corner."""
     cells = [
-        make_cell((idx % 3) * 1000.0 + 500.0, (idx // 3) * 1000.0 + 500.0)
-        for idx, n in {0: 20, 2: 24, 6: 22, 8: 200}.items() for _ in range(n)
+        make_cell((sq % 3) * 1000.0 + 500.0, (sq // 3) * 1000.0 + 500.0, i < n_live)
+        for sq, n_live, n_dead in zip((0, 2, 6, 8), live, dead) for i in range(n_live + n_dead)
     ]
-    p = DetectionParams(grid_mode=GridMode.FULL_GRID_3MM, dilution_factor=1.0)
-    s = CountingEngine.summarize(cells, make_calibration(p.grid_mode), p, (3000, 3000))
-    assert s.squares_counted == 3 and s.concentration_per_ml == pytest.approx(22.0 * 1e4)
+    p = DetectionParams(grid_mode=GridMode.FULL_GRID_3MM, dilution_factor=dilution)
+    return CountingEngine.summarize(cells, make_calibration(p.grid_mode), p, (3000, 3000), viability_available=True)
+
+
+@pytest.mark.parametrize("counts,flagged", [
+    ([50, 51, 52, 56], []),      # MAD alone would flag 56, but Poisson noise at 50 cells is about 7
+    ([50, 50, 50, 50], []),
+    ([50, 50, 50, 500], [8]),    # MAD is 0 here, so the noise floor is what makes this visible
+    ([20, 24, 22, 200], [8]),
+    ([100, 100, 100, 0], [8]),
+])
+def test_3x3_outliers_need_more_than_poisson_noise(counts, flagged):
+    s = summarize_3x3(counts)
+    assert [q.index for q in s.per_square if q.is_outlier] == flagged
+    assert any("outlier" in w for w in s.warnings) == bool(flagged)
+    # Flagged, never dropped
+    assert s.squares_counted == 4 and s.counted_area_mm2 == pytest.approx(4.0)
+    assert s.concentration_per_ml == pytest.approx(sum(counts) / 4 * 1e4)
+
+
+def test_3x3_statistics_all_use_the_same_squares():
+    # The outlier square is mostly dead, so dropping it from one statistic only would show at once
+    s = summarize_3x3(live=(50, 50, 50, 100), dead=(0, 0, 0, 400), dilution=2.0)
+    used = [q for q in s.per_square if q.selected]
+    assert [q.index for q in used if q.is_outlier] == [8] and len(used) == s.squares_counted == 4
+    n = sum(q.total for q in used)
+    assert (s.included_live, s.included_dead, s.included_total) == (250, 400, n) and n == 650
+    assert s.viability_percent == pytest.approx(100 * 250 / 650, abs=0.01)
+    assert s.concentration_per_ml == pytest.approx(n / (s.counted_area_mm2 * 0.1 * 1e-3) * 2.0, rel=1e-4)
+    assert s.poisson_cv_percent == pytest.approx(100 / math.sqrt(n), abs=0.01)
+    # A 95% Poisson interval on 650 cells is about +/- 7.7%, whether normal or exact
+    assert s.concentration_ci95_low / s.concentration_per_ml == pytest.approx(1 - 1.96 / math.sqrt(n), abs=0.005)
+    assert s.concentration_ci95_high / s.concentration_per_ml == pytest.approx(1 + 1.96 / math.sqrt(n), abs=0.005)
+
+
+def test_zero_cells_report_the_exact_poisson_upper_limit():
+    upper_cells = -math.log(0.025)  # P(0 cells | mean = 3.6889) = 2.5%
+    one = CountingEngine.summarize([], make_calibration(GridMode.SINGLE_SQUARE_1MM), DetectionParams(dilution_factor=2.0), (1000, 1000))
+    assert (one.included_total, one.concentration_per_ml, one.concentration_ci95_low) == (0, 0.0, 0.0)
+    assert one.concentration_ci95_high == pytest.approx(upper_cells * 1e4 * 2.0, rel=1e-3)
+    assert one.poisson_cv_percent == 0.0
+    # Four empty squares are four times the evidence
+    assert summarize_3x3([0, 0, 0, 0]).concentration_ci95_high == pytest.approx(upper_cells / 4 * 1e4, rel=1e-3)
 
 
 def test_5x5_border_rule():
@@ -425,11 +487,12 @@ def test_complete_slides_do_not_become_partial():
     for kw in ({"seed": 202}, {"seed": 404, "rotation_deg": 4.5, "illumination_gradient": 0.34}, {"seed": 303, "eyepiece_vignette": False}):
         s = (res := CellDetector.analyze_image(generate_hemocytometer_image(**kw).image)).summary
         assert not s.is_partial_grid and res.calibration.square_coverages[0] >= 0.92
-        assert (s.squares_counted, s.counted_area_mm2, s.clipped_squares) == (1, 1.0, 0)
+        assert (s.squares_counted, s.clipped_squares) == (1, 0)
+        # A corner lost to the eyepiece shrinks the area even when the square counts as complete
+        assert s.counted_area_mm2 == pytest.approx(res.calibration.square_coverages[0], abs=1e-6)
 
 
 @pytest.mark.parametrize("chamber,x_um,y_um,area", [
-    (ChamberType.BURKER, 250.0, 250.0, 0.0625),
     (ChamberType.FUCHS_ROSENTHAL, 250.0, 250.0, 0.0625),
     (ChamberType.MAKLER, 100.0, 100.0, 0.01),
     (ChamberType.KOVA, 1000.0 / 3.0, 1000.0 / 3.0, 1.0 / 9.0),
@@ -447,6 +510,38 @@ def test_partial_grid_uses_each_chambers_own_ruling(chamber, x_um, y_um, area):
     # The first ruled line, at x = 40 and y = 60, falls on a lattice edge
     for line, origin, step in ((40, cal.sub_square_origin_x, cal.sub_square_step_x), (60, cal.sub_square_origin_y, cal.sub_square_step_y)):
         assert abs((line - origin) / step - round((line - origin) / step)) < 0.05
+
+
+BURKER_CHAMBERS = [ChamberType.BURKER, ChamberType.BURKER_TURK]
+
+
+def burker_lines(centers_um):
+    """Real Burker rulings: 200 um squares separated by double lines 50 um apart."""
+    return [c + side for c in centers_um for side in (-25.0, 25.0)]
+
+
+@pytest.mark.parametrize("chamber", BURKER_CHAMBERS)
+@pytest.mark.parametrize("px_per_um", [0.6, 0.7])
+def test_burker_double_lines_give_the_right_scale(chamber, px_per_um):
+    lines = burker_lines([0, 250, 500, 750, 1000])
+    cal = calibrate(draw_rulings(lines, lines, px_per_um, (120, 124)), GridMode.SINGLE_SQUARE_1MM, chamber)
+    assert cal.auto_detected and not cal.is_partial_grid
+    assert cal.px_per_micron == pytest.approx(px_per_um, rel=0.015)
+    # The 1 mm square runs between the middles of its double lines
+    assert (cal.origin_x, cal.origin_y) == (pytest.approx(120.0, abs=4.0), pytest.approx(124.0, abs=4.0))
+
+
+@pytest.mark.parametrize("chamber", BURKER_CHAMBERS)
+def test_zoomed_burker_double_lines_give_250_um_sub_squares(chamber):
+    lines = burker_lines([0, 250, 500])
+    cal = calibrate(draw_rulings(lines, lines, 1.1, (60, 80), size=840), GridMode.SINGLE_SQUARE_1MM, chamber)
+    assert cal.is_partial_grid
+    assert cal.px_per_micron == pytest.approx(1.1, rel=0.015)
+    assert cal.sub_square_area_mm2 == pytest.approx(0.0625)
+    assert (cal.sub_square_step_x, cal.sub_square_step_y) == (pytest.approx(275.0, rel=0.015),) * 2
+    # Pair middles, not single lines, fall on the lattice edges
+    for middle, origin, step in ((60, cal.sub_square_origin_x, cal.sub_square_step_x), (80, cal.sub_square_origin_y, cal.sub_square_step_y)):
+        assert abs((middle - origin) / step - round((middle - origin) / step)) < 0.03
 
 
 def test_partial_grid_needs_a_known_scale():
@@ -608,10 +703,18 @@ def test_pool_replicates_math():
     assert pooled["concentration_per_ml"] == pytest.approx(1.2e6)
     assert pooled["sd_per_ml"] == pytest.approx(2e5)
     assert pooled["cv_percent"] == pytest.approx(100 / 6, abs=0.01)
-    # Equal photos: the CI is that of 180 pooled counts
-    half = 1.96 * 1.2e6 / math.sqrt(180)
+    # The photos differ more than counting noise explains: Student's t with 2 degrees of freedom
+    half = 4.302653 * 2e5 / math.sqrt(3)
+    assert half > 1.96 * 1.2e6 / math.sqrt(180)
     assert (pooled["ci95_low"], pooled["ci95_high"]) == (pytest.approx(1.2e6 - half), pytest.approx(1.2e6 + half))
     assert [p["total"] for p in pooled["per_photo"]] == [50, 60, 70]
+
+
+def test_pool_replicates_ci_never_beats_poisson():
+    pooled = pool_replicate_summaries([photo_summary(60)] * 3)  # equal by luck: still only 180 cells
+    half = 1.96 * 1.2e6 / math.sqrt(180)
+    assert pooled["sd_per_ml"] == 0.0
+    assert (pooled["ci95_low"], pooled["ci95_high"]) == (pytest.approx(1.2e6 - half), pytest.approx(1.2e6 + half))
 
 
 def test_pool_replicates_outliers_blanks_and_gray_photos():
@@ -648,14 +751,35 @@ def test_grayscale_image_has_no_viability():
     assert gray.summary.total_count > 0
     assert gray.summary.viability_available is False
     assert any("Viability unavailable" in w for w in gray.summary.warnings)
+    labels = {name: [r["label"] for r in csv.DictReader(io.StringIO(export_detections_csv(res.to_api_dict())))]
+              for name, res in (("color", color), ("gray", gray))}
+    assert set(labels["color"]) == {"live", "dead"} and set(labels["gray"]) == {""}
     # Recounting from the saved cells, as /api/recompute does, keeps the flag
     for res in (color, gray):
         again = CountingEngine.summarize(res.cells, res.calibration, params, sc.image.size)
         assert again.viability_available is res.summary.viability_available
 
     row = next(csv.DictReader(io.StringIO(export_summary_csv(gray.to_api_dict()))))
-    assert row["viability_percent"] == ""
+    assert (row["viability_percent"], row["included_live"], row["included_dead"]) == ("", "", "")
+    assert int(row["included_total"]) == gray.summary.included_total
     assert export_pdf_report(gray.to_api_dict()).startswith(b"%PDF-")
+
+
+def test_16_bit_grayscale_is_rescaled_not_clipped():
+    sc = generate_hemocytometer_image(width=512, height=512, num_live=20, num_dead=6, clump_pairs=0, seed=3)
+    gray = np.asarray(sc.image.convert("L"))
+    deep = Image.fromarray(gray.astype(np.uint16) * 257)  # same picture over the full 16-bit range
+    assert deep.mode.startswith("I")
+    buf = io.BytesIO()
+    deep.save(buf, format="PNG")
+    for source in (deep, buf.getvalue()):
+        out = np.asarray(load_image_rgb(source))[..., 0].astype(float)
+        assert (out == 255).mean() < 0.01  # was: everything above 255 of 65535 turned white
+        assert out.std() == pytest.approx(gray.std(), rel=0.25)
+        assert np.corrcoef(out.ravel(), gray.ravel())[0, 1] > 0.99
+    params = DetectionParams(grid_mode=sc.grid_mode)
+    n8, n16 = (CellDetector.analyze_image(im, params).summary.total_count for im in (Image.fromarray(gray), deep))
+    assert n8 > 0 and n16 == pytest.approx(n8, abs=2)
 
 
 def test_one_colored_cell_makes_viability_available():
@@ -803,11 +927,52 @@ def test_csv_and_pdf_exports():
     assert len(pdf_bytes) > 2000
 
 
+def small_analysis():
+    """A result dictionary that exports need, without running the detector."""
+    return {
+        "summary": photo_summary(40, 10).to_dict(),
+        "quality": {"focus_score": 50.0, "glare_ratio": 0.01, "illumination_uniformity": 0.9, "qc_status": "pass", "warnings": []},
+        "calibration": make_calibration(GridMode.SINGLE_SQUARE_1MM).to_dict(),
+        "cells": [make_cell(500.0, 500.0, lab_b=-7.5).to_dict()],
+        "image_width": 1000, "image_height": 1000,
+    }
+
+
+def test_pdf_text_fields_are_not_parsed_as_markup(tmp_path: Path):
+    secret = tmp_path / "secret.png"
+    Image.new("RGB", (8, 8), (255, 0, 0)).save(secret)
+    tag = f'<img src="{secret}" width="20" height="20"/>'
+    analysis = small_analysis()
+    assert b"/Subtype /Image" in export_pdf_report(analysis, image=Image.new("RGB", (64, 64)))  # the check can fail
+    for text in (tag, "HEK <p5", "A & B </para>", "<b>unclosed"):
+        analysis["quality"]["warnings"] = [text]
+        pdf = export_pdf_report(analysis, sample_name=text, project=text, operator=text, notes=text)
+        assert pdf.startswith(b"%PDF-") and b"/Subtype /Image" not in pdf
+
+
+@pytest.mark.parametrize("text", ["=SUM(A1)", "+1+cmd|' /C calc'!A0", "-2+3", "@SUM(A1)", "\t=1", "\r=1"])
+def test_csv_text_cannot_start_a_formula(text):
+    single = next(csv.DictReader(io.StringIO(
+        export_summary_csv(small_analysis(), sample_name=text, project=text, operator=text), newline="")))
+    bulk = next(csv.DictReader(io.StringIO(
+        export_bulk_summary_csv([{"sample_name": text, "notes": text, "summary": photo_summary(40).to_dict()}]), newline="")))
+    for cell in (single["sample_name"], single["project"], single["operator"], bulk["sample_name"], bulk["notes"]):
+        assert cell == "'" + text
+
+
+def test_csv_keeps_negative_numbers_and_plain_text():
+    detection = next(csv.DictReader(io.StringIO(export_detections_csv(small_analysis()))))
+    assert float(detection["lab_b"]) == -7.5
+    row = next(csv.DictReader(io.StringIO(export_summary_csv(small_analysis(), sample_name="HEK-293 = ok"))))
+    assert row["sample_name"] == "HEK-293 = ok"
+
+
 def test_bulk_csv_accepts_every_record_shape(tmp_path: Path):
     header = [
-        "sample_name", "created_at", "project", "operator", "chamber_type", "grid_mode", "dilution_factor",
-        "total", "live", "dead", "viability_percent", "concentration_per_ml", "ci95_low", "ci95_high",
-        "cv_percent", "notes",
+        "timestamp_utc", "sample_name", "project", "operator", "mode", "chamber_type", "chamber_depth_mm", "grid_mode",
+        "dilution_factor", "squares_counted", "counted_area_mm2", "is_partial_grid", "included_total", "live_count",
+        "dead_count", "viability_available", "viability_percent", "concentration_cells_per_ml",
+        "viable_concentration_cells_per_ml", "ci95_low", "ci95_high", "cv_percent", "qc_status", "notes",
     ]
     summary = photo_summary(40, 10)
     gray = photo_summary(40, viability_available=False).to_dict()
@@ -816,7 +981,7 @@ def test_bulk_csv_accepts_every_record_shape(tmp_path: Path):
     stored = db.get_sample(db.save_sample(analysis, name="Stored", project="P")["id"])
     tricky = 'say "hi", bye\nline 2'
     text = export_bulk_summary_csv([
-        {"sample_name": tricky, "summary": summary.to_dict(), "notes": "=ok, µL"},
+        {"sample_name": tricky, "summary": summary.to_dict(), "notes": "ok, µL"},
         pool_replicate_summaries([summary, summary], "Pooled"),
         stored,
         {"sample_name": "Gray", "chamber_type": ChamberType.MAKLER, "summary": gray},
@@ -826,14 +991,116 @@ def test_bulk_csv_accepts_every_record_shape(tmp_path: Path):
     rows = list(csv.reader(io.StringIO(text, newline="")))
     assert rows[0] == header and all(len(r) == len(header) for r in rows)
     nested, pooled, saved, gray_row, empty = (dict(zip(header, r)) for r in rows[1:])
-    assert nested["sample_name"] == tricky and nested["notes"] == "=ok, µL"
+    assert nested["sample_name"] == tricky and nested["notes"] == "ok, µL"
     for row, total in ((nested, "50"), (pooled, "100"), (saved, "50")):
-        assert (row["total"], row["viability_percent"], float(row["concentration_per_ml"])) == (total, "80.0", 1e6)
+        assert (row["included_total"], row["viability_percent"]) == (total, "80.0")
+        assert float(row["concentration_cells_per_ml"]) == 1e6
+        assert float(row["viable_concentration_cells_per_ml"]) == pytest.approx(8e5)
         assert float(row["ci95_low"]) < 1e6 < float(row["ci95_high"])
-    assert (saved["sample_name"], saved["project"], saved["cv_percent"]) == ("Stored", "P", "14.14")
-    assert (gray_row["viability_percent"], gray_row["chamber_type"]) == ("", "makler")
+    assert (nested["live_count"], nested["dead_count"]) == ("40", "10")
+    assert (saved["sample_name"], saved["project"], saved["cv_percent"], saved["qc_status"]) == ("Stored", "P", "14.14", "pass")
+    assert (gray_row["chamber_type"], gray_row["included_total"]) == ("makler", "40")
+    assert [gray_row[k] for k in ("live_count", "dead_count", "viability_percent", "viable_concentration_cells_per_ml")] == [""] * 4
     assert set(empty.values()) == {""}
     assert export_bulk_summary_csv([]).strip() == ",".join(header)
+
+
+# ---- Benchmark Statistics Tests ----
+
+
+@pytest.fixture
+def benchmark(monkeypatch):
+    monkeypatch.syspath_prepend(str(BENCHMARK_DIR))
+    return importlib.import_module
+
+
+def test_bland_altman_uses_the_exact_limit_error(benchmark):
+    iso = benchmark("iso_validation")
+    x = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0])
+    ba = iso.bland_altman(1.2 * x + np.array([0.1, -0.1, 0.2, -0.2, 0.1, -0.1]), x)
+    t = 2.5705818  # 97.5% quantile of Student's t with 5 degrees of freedom
+    assert ba["loa_ci95_half_width"] == pytest.approx(t * ba["sd"] * math.sqrt(1 / 6 + 1.96 ** 2 / 10), rel=1e-6)
+    assert ba["proportional_bias"]["detected"] and ba["proportional_bias"]["slope"] == pytest.approx(0.2 / 1.1, rel=0.02)
+    assert ba["loa_low"] < ba["loa_empirical_low"] < ba["loa_empirical_high"] < ba["loa_high"]
+    assert 0 < ba["shapiro_wilk"]["p"] <= 1
+    constant = iso.bland_altman(x + 1.0, x)
+    assert constant["shapiro_wilk"] is None and constant["proportional_bias"] is None
+
+
+def test_cv_interval_covers_the_true_cv(benchmark):
+    iso = benchmark("iso_validation")
+    x = np.random.default_rng(0).normal(1.0, 0.15, (4000, 5))
+    limits = np.array([iso.cv_ci95(v, 5) for v in x.std(1, ddof=1) / x.mean(1)])
+    assert np.mean((limits[:, 0] <= 0.15) & (0.15 <= limits[:, 1])) == pytest.approx(0.95, abs=0.015)
+    assert iso.cv_ci95(0.0, 5) == [0.0, 0.0]
+    assert iso.cv_ci95(0.9, 5)[1] == math.inf  # five values this variable cannot bound the CV
+
+
+def test_lin_ccc_uses_unbiased_moments(benchmark):
+    x, y = np.array([1.0, 2.0, 4.0]), np.array([1.5, 2.0, 5.0])
+    s = np.cov(x, y, ddof=1)
+    expected = 2 * s[0, 1] / (s[0, 0] + s[1, 1] + (x.mean() - y.mean()) ** 2)
+    assert float(benchmark("iso_validation").lin_ccc(x, y)) == pytest.approx(expected)
+
+
+def test_deming_delta_is_configurable(benchmark):
+    iso = benchmark("iso_validation")
+    x, y = np.array([1.0, 2.0, 3.0, 4.0, 5.0]), np.array([1.3, 1.8, 3.4, 3.7, 5.3])
+    ols = np.polyfit(x, y, 1)[0]
+    assert float(iso.deming(x, y, 1e9)[0]) == pytest.approx(ols, rel=1e-6)  # all error in y: least squares
+    assert float(iso.deming(x, y, 1.0)[0]) > ols
+    assert iso.parse_deltas(["cytocount_vs_manual=0.25", "2"]) == {
+        "cytocount_vs_countess": 2.0, "cytocount_vs_manual": 0.25, "countess_vs_manual": 2.0}
+    for bad in ("0", "nan", "x", "other=1"):
+        with pytest.raises(ValueError):
+            iso.parse_deltas([bad])
+
+
+def test_template_rows_are_never_reported_as_measurements(benchmark, tmp_path: Path, capsys):
+    iso = benchmark("iso_validation")
+    rows = iso.read_paired(BENCHMARK_DIR / "paired_comparison_template.csv")
+    for i, row in enumerate(rows):
+        row["sample_id"] = f"S{i}"  # renamed IDs must not hide made-up numbers
+    assert iso.example_ids(rows) == [f"S{i}" for i in range(8)]
+    renamed = tmp_path / "mine.csv"
+    with open(renamed, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, iso.COLUMNS)
+        writer.writeheader()
+        writer.writerows({k: "" if v != v else v for k, v in row.items()} for row in rows)
+    assert iso.main(["--paired-csv", str(renamed), "--output-dir", str(tmp_path)]) == 2
+    assert "--allow-example" in capsys.readouterr().err and not list(tmp_path.glob("*_report.*"))
+
+    assert iso.main(["--paired-csv", str(renamed), "--output-dir", str(tmp_path), "--allow-example", "--bootstrap", "100"]) == 0
+    assert "fewer than 10" in capsys.readouterr().err
+    report = json.loads((tmp_path / "mine_report.json").read_text())
+    assert report["illustrative_example_data"] is True and len(report["warnings"]) == 6
+    assert set(report["viability"]) == {"cytocount_vs_countess", "cytocount_vs_manual", "countess_vs_manual"}
+
+    rows[0]["cytocount_conc"] += 1000.0
+    assert "S0" not in iso.example_ids(rows)
+
+
+def test_countess_design_choices_ignore_held_out_dates(benchmark):
+    cv = benchmark("countess_validation")
+    dev = {"split": "dev", "r": np.array([9.0, 12.0]), "size_um": np.array([12.0, 16.0])}
+    held_out = {"split": "test", "r": np.array([90.0] * 9), "size_um": np.array([1.0] * 9)}
+    assert cv.radius_scale([dev, held_out]) == pytest.approx(1.5)
+    assert cv.dev_only([dev, held_out]) == [dev]
+    with pytest.raises(ValueError):
+        cv.radius_scale([held_out])
+    assert cv.PRIMARY == "optical_scale" and cv.PX_PER_UM_OPTICAL == 1.1481
+
+
+def test_countess_bland_altman_diagnostics(benchmark):
+    cv = benchmark("countess_validation")
+    rng, ref = np.random.default_rng(0), np.geomspace(50, 5000, 80)
+    rows = lambda pct: [{"n_ref": x, "n_det": x * (1 + p / 100), "date": f"d{i % 8}"} for i, (x, p) in enumerate(zip(ref, pct))]
+    even = cv.ba_diagnostics(rows(rng.normal(0, 3, 80)), n_boot=100)
+    assert even["shapiro_p"] > 0.05 and even["breusch_pagan_p"] > 0.05 and even["proportional_bias_p"] > 0.05
+    drifting = cv.ba_diagnostics(rows(10 * (np.log10(ref) - 2.7) + rng.normal(0, 1, 80)), n_boot=100)
+    assert drifting["proportional_bias_slope_pp_per_decade"] == pytest.approx(10, abs=1)
+    fanning = cv.ba_diagnostics(rows(rng.normal(0, 1, 80) * np.linspace(12, 0.5, 80)), n_boot=100)
+    assert fanning["breusch_pagan_p"] < 0.01 and fanning["abs_residual_slope_pp_per_decade"] < 0
 
 
 # ---- FastAPI Integration Tests ----

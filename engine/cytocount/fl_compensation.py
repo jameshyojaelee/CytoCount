@@ -1,29 +1,36 @@
 """Control-anchored fluorescence gating and flow-cytometry-style linear spillover compensation.
 
-Maintains exact mathematical parity with ``web/engine/fl-compensation.js``.
+Matches ``web/engine/fl-compensation.js`` numerically, except that only this module sets aside bright
+outliers in the control, locks no gate from an empty control, and re-gates after compensation.
 
 Two capabilities:
 
 1. ``calibrate_from_control``: locks empirical false-positive-controlled positivity thresholds per
    channel from an unstained / wild-type (WT) negative control stack (default ``quantile=0.995``),
-   with a safe sigma floor so small-N controls cannot collapse to zero.
+   with a safe sigma floor so small-N controls cannot collapse to zero. Bright outliers (debris) are
+   left out of the quantile, and an empty control locks no threshold at all.
 2. ``build_spillover_matrix``, ``estimate_spillover_from_single_stain``, and
    ``apply_spillover_compensation``: linear spectral unmixing (``S_comp = M^-1 * S_raw``) that
    preserves ``fl_raw`` on every cell so sliders remain live, drift-free, and bit-for-bit
-   reversible.
+   reversible. Given thresholds or a ``FluorescenceAnalysisResult`` it also re-calls every cell and
+   rebuilds the summary, so counts follow the compensated intensities.
 """
 
 from __future__ import annotations
 
 import copy
 import math
-from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+import warnings as py_warnings
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union, overload
 
 import numpy as np
 
+from .fluorescence import FluorescenceAnalysisResult, _phenotype, regate_and_summarize
+
 MAD_SCALE = 1.4826
 MIN_SIGMA_FLOOR_ABS = 0.25
+CONTROL_OUTLIER_SIGMAS = 10.0  # control cells this far above the median are debris or labeled cells
 SINGULAR_DET_EPS = 1e-6
 HIGH_CONDITION_WARN = 10.0
 IDENTITY_TOL = 1e-12
@@ -41,6 +48,7 @@ class ControlChannelCalibration:
     control_median: float
     control_mad: float
     control_fp_percent: float
+    n_outliers: int = 0  # bright cells left out of the quantile; still counted as false positives
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -343,7 +351,12 @@ def calibrate_from_control(
     Filters to included cells (``is_included is not False``), computes the exact linear-interpolated
     ``quantile`` plus median and MAD-sigma per channel, and floors each threshold at::
 
-        max(q_val, control_median + min_sigma_floor * max(control_mad, channel_noise_sigma, 0.25))
+        sigma = max(control_mad, channel_noise_sigma, 0.25)
+        max(q_val, control_median + min_sigma_floor * sigma)
+
+    Cells above ``control_median + 10 * sigma`` (debris, stray labeled cells) are left out of ``q_val``
+    with a warning, but still count in ``control_fp_percent``. A control without included cells yields
+    no thresholds: a gate from the noise floor alone would sit below the auto threshold.
     """
     q = float(quantile)
     floor_mult = float(min_sigma_floor)
@@ -364,7 +377,7 @@ def calibrate_from_control(
     warnings: List[str] = []
     n_cells = len(included)
     if n_cells == 0:
-        warnings.append("Control sample has 0 included cells; using noise floor thresholds.")
+        warnings.append("Control sample has 0 included cells; no gate was locked. Keep the auto thresholds or use another control.")
     elif n_cells < 30:
         warnings.append(
             f"Control sample has only {n_cells} included cells; empirical quantile may be coarse and floor protection is active."
@@ -374,30 +387,24 @@ def calibrate_from_control(
     thresholds: Dict[str, float] = {}
     per_channel_values: Dict[str, np.ndarray] = {}
 
-    for ch in channel_keys:
+    for ch in channel_keys if n_cells else []:
         raw_noise = _to_finite_float(noise_map.get(ch, 0.0))
         channel_noise_sigma = raw_noise if raw_noise > 0.0 else 0.0
-
-        if n_cells == 0:
-            sigma_eff = max(0.0, channel_noise_sigma, MIN_SIGMA_FLOOR_ABS)
-            threshold = floor_mult * sigma_eff
-            thresholds[ch] = threshold
-            channel_results[ch] = ControlChannelCalibration(
-                threshold=threshold,
-                quantile_value=0.0,
-                control_median=0.0,
-                control_mad=0.0,
-                control_fp_percent=0.0,
-            )
-            per_channel_values[ch] = np.empty(0, dtype=np.float64)
-            continue
 
         vals = np.array([_get_cell_intensity(c, ch, use_raw=False) for c in included], dtype=np.float64)
         per_channel_values[ch] = vals
 
-        q_val = linear_quantile(vals, q)
         control_median, control_mad = median_mad(vals)
         sigma_eff = max(control_mad, channel_noise_sigma, MIN_SIGMA_FLOOR_ABS)
+        typical = vals[vals <= control_median + CONTROL_OUTLIER_SIGMAS * sigma_eff]
+        n_outliers = n_cells - typical.size
+        if n_outliers:
+            warnings.append(
+                f"{ch}: left {n_outliers} of {n_cells} control cells ({100.0 * n_outliers / n_cells:.1f}%) out of the "
+                f"gate because they are more than {CONTROL_OUTLIER_SIGMAS:g} sigma above the median; check the "
+                "control for debris or labeled cells."
+            )
+        q_val = linear_quantile(typical, q)
         floor_threshold = control_median + floor_mult * sigma_eff
         threshold = max(q_val, floor_threshold)
 
@@ -411,6 +418,7 @@ def calibrate_from_control(
             control_median=control_median,
             control_mad=control_mad,
             control_fp_percent=control_fp_percent,
+            n_outliers=n_outliers,
         )
 
     any_fp_count = 0
@@ -658,7 +666,10 @@ def restore_raw_intensities(
     cells: Sequence[Any],
     channels: Optional[Sequence[str]] = None,
 ) -> List[Any]:
-    """Restore original raw intensities (``fl_raw``) bit-for-bit on every cell."""
+    """Restore original raw intensities (``fl_raw``) bit-for-bit on every cell.
+
+    Calls are left alone; use ``apply_spillover_compensation(result, None, None)`` to re-gate as well.
+    """
     out = list(cells)
     for cell in out:
         if cell is None:
@@ -673,18 +684,139 @@ def restore_raw_intensities(
     return out
 
 
+MatrixInput = Union[SpilloverMatrix, Mapping[str, Any], np.ndarray, Sequence[Sequence[float]]]
+ThresholdInput = Union[Mapping[str, float], ControlCalibration]
+
+
+def _threshold_map(thresholds: ThresholdInput) -> Dict[str, float]:
+    source = thresholds.thresholds if isinstance(thresholds, ControlCalibration) else thresholds
+    if not isinstance(source, Mapping):
+        raise TypeError(
+            "thresholds must map channels to values or be a ControlCalibration; pass a "
+            "FluorescenceAnalysisResult as the first argument to use its own thresholds"
+        )
+    out = {str(ch): float(v) for ch, v in source.items()}
+    if not all(math.isfinite(v) for v in out.values()):
+        raise ValueError(f"thresholds must be finite, got {out}")
+    return out
+
+
+def _calls_of(cell: Any) -> Dict[str, bool]:
+    """Positive/negative calls stored on a cell; empty if it has none."""
+    is_map = isinstance(cell, Mapping)
+    entries = cell.get("channels") if is_map else getattr(cell, "channels", None)
+    calls: Dict[str, bool] = {}
+    if isinstance(entries, Mapping):
+        for ch, m in entries.items():
+            flag = m.get("is_positive") if isinstance(m, Mapping) else getattr(m, "is_positive", None)
+            if flag is not None:
+                calls[str(ch)] = bool(flag)
+    if not calls and is_map and isinstance(cell.get("pos"), Mapping):
+        calls = {str(ch): bool(v) for ch, v in cell["pos"].items()}
+    return calls
+
+
+def _regate_cell(cell: Any, thresholds: Mapping[str, float]) -> None:
+    """Re-call one cell. Cells that only have ``fl`` get a ``pos`` map, as in the web app."""
+    is_dict = isinstance(cell, dict)
+    entries = (cell.get("channels") if is_dict else getattr(cell, "channels", None)) or {}
+    fl = (cell.get("fl") if is_dict else None) or {}
+    pos = dict(cell.get("pos") or {}) if is_dict else {}
+    for ch, threshold in thresholds.items():
+        positive = _get_cell_intensity(cell, ch) > threshold
+        entry = entries.get(ch)
+        if isinstance(entry, dict):
+            entry["is_positive"] = positive
+        elif hasattr(entry, "is_positive"):
+            entry.is_positive = positive
+        if ch in pos or (ch in fl and ch not in entries):
+            pos[ch] = positive
+    if pos:
+        cell["pos"] = pos
+    phenotype = _phenotype([ch for ch, on in _calls_of(cell).items() if on])
+    if is_dict:
+        cell["phenotype"] = phenotype
+    elif hasattr(cell, "phenotype"):
+        cell.phenotype = phenotype
+
+
+@overload
+def apply_spillover_compensation(
+    cells: FluorescenceAnalysisResult,
+    channels: Optional[Sequence[str]],
+    spillover_matrix: Optional[MatrixInput],
+    in_place: bool = True,
+    restore_raw: bool = False,
+    thresholds: Optional[ThresholdInput] = None,
+) -> FluorescenceAnalysisResult: ...
+
+
+@overload
 def apply_spillover_compensation(
     cells: Sequence[Any],
     channels: Optional[Sequence[str]],
-    spillover_matrix: Optional[Union[SpilloverMatrix, Mapping[str, Any], np.ndarray, Sequence[Sequence[float]]]],
+    spillover_matrix: Optional[MatrixInput],
     in_place: bool = True,
     restore_raw: bool = False,
-) -> List[Any]:
-    """Apply ``S_comp = M^-1 @ S_raw`` to each cell while preserving ``fl_raw``.
+    thresholds: Optional[ThresholdInput] = None,
+) -> List[Any]: ...
+
+
+def apply_spillover_compensation(
+    cells: Union[FluorescenceAnalysisResult, Sequence[Any]],
+    channels: Optional[Sequence[str]],
+    spillover_matrix: Optional[MatrixInput],
+    in_place: bool = True,
+    restore_raw: bool = False,
+    thresholds: Optional[ThresholdInput] = None,
+) -> Union[FluorescenceAnalysisResult, List[Any]]:
+    """Apply ``S_comp = M^-1 @ S_raw`` to each cell while preserving ``fl_raw``, then re-gate.
 
     Passing ``spillover_matrix=None``, an identity matrix, or ``restore_raw=True`` restores
     ``fl_raw`` bit-for-bit with zero floating-point drift.
+
+    - ``cells`` is a ``FluorescenceAnalysisResult``: every cell is re-called (``signal > threshold``) and
+      the summary (counts, percentages, co-expression, concentrations, histograms) is rebuilt. Channels
+      missing from ``thresholds`` keep the threshold in the summary. Returns the result.
+    - ``cells`` is a list: calls are updated for the channels in ``thresholds``. Returns the list. Without
+      thresholds only intensities change, and a ``UserWarning`` says so if the cells carry calls.
     """
+    gates = _threshold_map(thresholds) if thresholds is not None else {}
+
+    if isinstance(cells, FluorescenceAnalysisResult):
+        names = list(cells.summary.channels)
+        unknown = [ch for ch in [*(channels or []), *(gates if isinstance(thresholds, Mapping) else [])] if ch not in names]
+        if unknown:
+            raise ValueError(f"Channels {unknown} are not in the fluorescence result {names}")
+        compensated = _compensate_cells(cells.cell_results, channels or names, spillover_matrix, in_place, restore_raw)
+        summary = regate_and_summarize(compensated, cells.summary, gates)
+        if not in_place:
+            return replace(cells, cell_results=compensated, summary=summary)
+        cells.summary = summary
+        return cells
+
+    compensated = _compensate_cells(cells, channels, spillover_matrix, in_place, restore_raw)
+    if gates:
+        for cell in compensated:
+            if cell is not None:
+                _regate_cell(cell, gates)
+    elif any(_calls_of(c) for c in compensated if c is not None):
+        py_warnings.warn(
+            "Intensities changed but positive calls were not updated; pass thresholds or the "
+            "FluorescenceAnalysisResult to re-gate",
+            stacklevel=2,
+        )
+    return compensated
+
+
+def _compensate_cells(
+    cells: Sequence[Any],
+    channels: Optional[Sequence[str]],
+    spillover_matrix: Optional[MatrixInput],
+    in_place: bool,
+    restore_raw: bool,
+) -> List[Any]:
+    """Write compensated (or restored) intensities to every cell. Calls are left alone."""
     target_cells = list(cells) if in_place else [copy.deepcopy(c) for c in cells]
 
     matrix_channels: Optional[List[str]] = (

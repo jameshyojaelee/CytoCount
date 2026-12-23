@@ -24,12 +24,23 @@ let package = Package(
         ),
         .executableTarget(
             name: "CytoCountSelfTest",
-            dependencies: ["CytoCountCore"],
+            dependencies: ["CytoCountCore", "CytoCountAudit"],
             path: "Sources/CytoCountSelfTest"
+        ),
+        // Checks shared by the self-test and the unit tests
+        .target(
+            name: "CytoCountAudit",
+            dependencies: ["CytoCountCore"],
+            path: "Tests/CytoCountAudit"
+        ),
+        // Lets `swift test` run without Xcode
+        .target(
+            name: "CytoCountTestHook",
+            path: "Tests/CytoCountTestHook"
         ),
         .testTarget(
             name: "CytoCountCoreTests",
-            dependencies: ["CytoCountCore"],
+            dependencies: ["CytoCountCore", "CytoCountAudit", "CytoCountTestHook"],
             path: "Tests/CytoCountCoreTests"
         ),
     ]

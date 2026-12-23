@@ -12,10 +12,14 @@ Classification rule (shared by both modes)::
     signal     = mean(interior disk, r <= 0.85 R) - background
     positive   = signal > auto_threshold_sigma * noise
 
-``global`` is the median of cell-free pixels, ``noise`` their high-pass pixel noise, and ``local`` the
+``R`` is the full cell radius: ``outer_radius_px`` where the detector measured it, else ``radius_px``.
+``global`` is the level of cell-free pixels, ``noise`` their high-pass pixel noise, and ``local`` the
 annular ring (1.3-2.0 R) limited to stay close to the morphological top-hat background. A purely
 ring-subtracted signal is *not* used: in clumps the ring picks up neighbour glow and real positives
 are lost (measured against Countess 3 FL captures). The ring background and ring SNR are reported.
+
+In crowded fields (cell-free fraction < 25%) background and noise come from the darkest pixels of the
+whole image, because what little lies between the cells is lit by them.
 
 The auto threshold depends on per-pixel noise, so it assumes raw camera output. For denoised or
 heavily compressed images set ``FluorescenceChannelSpec.threshold`` explicitly.
@@ -46,8 +50,11 @@ RING_INNER = 1.3
 RING_OUTER = 2.0
 CELL_MASK_RADIUS = 1.6
 LOCAL_BACKGROUND_WEIGHT = 0.5
+CROWDED_FREE_FRACTION = 0.25  # below this, background comes from the darkest pixels of the image
+WARN_FREE_FRACTION = 0.05     # reached when cells cover about half the field
 HISTOGRAM_BINS = 32
 MAX_CHANNELS = 3
+PHOTOMETRIC_TAG = 262
 
 # Mode B clump splitting, in units of the typical cell radius
 SEED_SCALES = (0.5, 0.7)
@@ -224,7 +231,8 @@ def load_fluorescence_image(source: ImageSource) -> np.ndarray:
     """Load one channel as a 2-D array in its native dtype (8-bit, 16-bit or float).
 
     Pseudo-colored RGB exports are reduced with a max over color planes, which keeps the full signal
-    of a single-dye image. Do not pass multi-dye composites.
+    of a single-dye image. Do not pass multi-dye composites. WhiteIsZero TIFFs are returned with
+    bright = high, at any bit depth.
     """
     if isinstance(source, np.ndarray):
         arr = source
@@ -235,12 +243,18 @@ def load_fluorescence_image(source: ImageSource) -> np.ndarray:
             img = Image.open(io.BytesIO(source) if isinstance(source, bytes) else source)
         if getattr(img, "n_frames", 1) > 1:
             raise ValueError("Multi-page image: pass each fluorescence channel as its own 2-D image")
+        # Pillow inverts WhiteIsZero (photometric 0) up to 8 bits but returns 16-bit samples unchanged.
+        # Read the tag here: transposing and converting drop it.
+        photometric = getattr(img, "tag_v2", {}).get(PHOTOMETRIC_TAG)
+        invert = photometric == 0 and img.mode.startswith("I;16")
         img = ImageOps.exif_transpose(img)
         if img.mode in ("P", "1", "CMYK", "YCbCr"):
             img = img.convert("RGB")
         arr = np.asarray(img)
         if img.mode == "LA":
             arr = arr[..., 0]
+        if invert:
+            arr = 65535 - arr
     if arr.ndim == 3 and arr.shape[2] in (1, 3, 4):
         arr = arr[..., :3].max(axis=2)
     if arr.ndim != 2 or min(arr.shape) < 16:
@@ -291,10 +305,16 @@ def _disk_window(
     return (slice(y0, y1), slice(x0, x1)), (xx - x) ** 2 + (yy - y) ** 2
 
 
+def _effective_radius_px(c: DetectedCell) -> float:
+    """Full cell radius. ``radius_px`` of a detected live cell is only its bright core (about 0.43 R)."""
+    outer = c.outer_radius_px
+    return outer if outer is not None and outer > c.radius_px else c.radius_px
+
+
 def _cell_mask(cells: Sequence[DetectedCell], shape: Tuple[int, int], scale: float) -> np.ndarray:
     mask = np.zeros(shape, dtype=bool)
     for c in cells:
-        r = c.radius_px * scale
+        r = _effective_radius_px(c) * scale
         win = _disk_window(c.x, c.y, r, shape)
         if win is not None:
             mask[win[0]] |= win[1] <= r * r
@@ -302,10 +322,58 @@ def _cell_mask(cells: Sequence[DetectedCell], shape: Tuple[int, int], scale: flo
 
 
 def _noise_floor(image: np.ndarray) -> float:
-    """Smallest credible noise, so a constant (blank) image cannot yield a zero threshold."""
-    if image.dtype.kind in "iub":
+    """Smallest credible noise, so a clean or blank image cannot yield a near-zero threshold.
+
+    8-bit images: 0.5 gray levels. 16-bit images: 1% of the background, at least 0.5 counts and at most
+    the equivalent of 0.5 on the 8-bit scale (128.5). The cap alone would exceed the real noise of
+    12-bit cameras, whose data often sit in the bottom of a 16-bit range.
+    """
+    level = max(0.0, float(np.percentile(image, 10)))
+    if image.dtype.kind in "iu":
+        return float(np.clip(0.01 * level, 0.5, 0.5 * np.iinfo(image.dtype).max / 255.0))
+    if image.dtype.kind == "b":
         return 0.5
-    return max(1e-3 * float(np.percentile(np.abs(image), 99.9)), 1e-9)
+    return max(0.01 * level, 1e-3 * float(np.percentile(np.abs(image), 99.9)), 1e-9)
+
+
+def _low_level(values: np.ndarray, sigma: float) -> float:
+    """Background level of pixels that may be partly lit by cells: noise-corrected 20th percentile.
+
+    For pure background this matches the median; adding 0.84 sigma undoes the bias of a low percentile.
+    """
+    return min(float(np.median(values)), float(np.percentile(values, 20)) + 0.8416 * sigma)
+
+
+def _crowded_background(
+    img: np.ndarray, fld: np.ndarray, floor: float
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Background field, background pixels and their noise when cells cover most of the image.
+
+    Patches of trapped glow make ``fld`` uneven, which would pass for uneven illumination. Illumination
+    varies slowly over the whole image, so only a quadratic fit of the field is kept.
+
+    Starts from the 10th percentile of the locally averaged, shading-corrected image. Noise comes from
+    second differences: a high-pass over a wider window would mistake the neighboring cells for noise.
+    """
+    h, w = img.shape
+    y, x = np.linspace(-1.0, 1.0, h)[:, None], np.linspace(-1.0, 1.0, w)[None, :]
+    terms = [np.broadcast_to(t, (h, w)) for t in (np.ones((1, 1)), x, y, x * x, x * y, y * y)]
+    step = max(1, min(h, w) // 64)
+    design = np.stack([t[::step, ::step].ravel() for t in terms], axis=1)
+    coeffs = np.linalg.lstsq(design, fld[::step, ::step].ravel(), rcond=None)[0]
+    fld = sum(c * t for c, t in zip(coeffs, terms)).astype(np.float32)
+
+    residual = ndimage.uniform_filter(img - fld, 5)
+    seed = float(np.percentile(residual, 10))
+    # Pixels two apart, so smoothing by the camera software does not hide the noise
+    kernel = np.array([1.0, 0.0, -2.0, 0.0, 1.0], dtype=np.float32)
+    curvature = np.stack([ndimage.correlate1d(img, kernel, axis=a) for a in (0, 1)]) / np.sqrt(6.0)
+
+    def noise_of(mask: np.ndarray) -> float:
+        return max(floor, 1.4826 * float(np.median(np.abs(curvature[:, mask]))))
+
+    free = residual <= seed + noise_of(residual <= seed)
+    return fld, free, noise_of(free)
 
 
 def estimate_background(
@@ -317,7 +385,7 @@ def estimate_background(
 
     The structuring element spans about six cell diameters, so cells and small clumps are removed
     while illumination shading is kept. ``cell_mask`` marks pixels to leave out of the level and noise
-    estimates; without it bright pixels are found from the image itself.
+    estimates; without it, or if it leaves too few pixels, background is found from the image itself.
     """
     img = image.astype(np.float32)
     h, w = img.shape
@@ -344,14 +412,19 @@ def estimate_background(
         free = residual <= np.median(residual)
         center = float(np.median(residual[free]))
         free = residual <= center + 3.0 * noise_of(free)
+        sigma = noise_of(free)
+    elif 1.0 - cell_mask.mean() < CROWDED_FREE_FRACTION:
+        fld, free, sigma = _crowded_background(img, fld, floor)
     else:
         free = ~cell_mask
-    if free.mean() < 0.02:  # confluent field: fall back to the darkest pixels
-        free = img <= np.percentile(img, 10)
+        sigma = noise_of(free)
 
     # An opening of noisy data is biased low, so re-center the field on the cell-free pixels
-    fld = fld + float(np.median((img - fld)[free]))
-    return BackgroundModel(field=fld, level=float(np.median(img[free])), noise_sigma=noise_of(free))
+    residual = (img - fld)[free]
+    center = float(np.median(residual))
+    offset = _low_level(residual, sigma)
+    level = float(np.median(img[free])) - (center - offset)
+    return BackgroundModel(field=fld + offset, level=level, noise_sigma=sigma)
 
 
 # ---- Per-cell measurement ----
@@ -374,7 +447,7 @@ def _measure_channel(
     sigma = bg.noise_sigma
     out: List[ChannelMeasurement] = []
     for c in cells:
-        r = max(c.radius_px, 1.0)
+        r = max(_effective_radius_px(c), 1.0)
         win = _disk_window(c.x, c.y, r * RING_OUTER, image.shape)
         core = np.empty(0)
         if win is not None:
@@ -390,7 +463,8 @@ def _measure_channel(
         ring_vals = patch[ring_free] if ring_free.sum() >= 20 else patch[ring]
         ring_bg = float(np.median(ring_vals)) if ring_vals.size else fld
 
-        local = float(np.clip(ring_bg, fld - 3.0 * sigma, fld + sigma))
+        ring_low = _low_level(ring_vals, sigma) if ring_vals.size else fld
+        local = float(np.clip(ring_low, fld - 3.0 * sigma, fld + sigma))
         background = (1.0 - local_weight) * bg.level + local_weight * local
         raw = float(core.mean())
         signal = raw - background
@@ -414,7 +488,7 @@ def _phenotype(positive: Sequence[str]) -> str:
         return "negative"
     if len(positive) == 1:
         return f"{positive[0]}+ only"
-    suffix = {2: "double", 3: "triple"}[len(positive)]
+    suffix = {2: "double", 3: "triple"}.get(len(positive), "multi")
     return "".join(f"{n}+" for n in positive) + f" {suffix} positive"
 
 
@@ -429,6 +503,100 @@ def _percent(part: int, whole: int) -> float:
     return 100.0 * part / whole if whole else 0.0
 
 
+def _summarize(
+    results: Sequence[FluorescenceCellResult],
+    fixed: Sequence[Mapping[str, Any]],
+    cells_per_ml_per_count: Optional[float],
+    mode: str,
+    warnings: List[str],
+) -> FluorescenceSummary:
+    """Summarize the included cells. ``fixed`` holds, per channel, the fields that come from the image."""
+    names = [f["name"] for f in fixed]
+    counted = [r for r in results if r.is_included]
+    total = len(counted)
+    live = sum(r.is_live for r in counted)
+
+    def conc(count: int) -> Optional[float]:
+        return None if cells_per_ml_per_count is None else count * cells_per_ml_per_count
+
+    channel_summaries: Dict[str, ChannelSummary] = {}
+    for f in fixed:
+        name = f["name"]
+        meas = [r.channels[name] for r in counted]
+        pos = [m for m in meas if m.is_positive]
+        n_live_pos = sum(r.is_live and r.channels[name].is_positive for r in counted)
+        channel_summaries[name] = ChannelSummary(
+            **f,
+            positive_count=len(pos),
+            positive_percent=_percent(len(pos), total),
+            positive_live_count=n_live_pos,
+            live_positive_percent=_percent(n_live_pos, live),
+            positive_concentration_per_ml=conc(len(pos)),
+            mean_intensity=float(np.mean([m.signal for m in pos])) if pos else 0.0,
+            median_intensity=float(np.median([m.signal for m in pos])) if pos else 0.0,
+            mean_snr=float(np.mean([m.snr for m in pos])) if pos else 0.0,
+            median_snr=float(np.median([m.snr for m in pos])) if pos else 0.0,
+            histogram=_histogram(np.array([m.signal for m in meas]), f["threshold"]),
+        )
+
+    coexpression: List[CoexpressionClass] = []
+    if len(names) >= 2:
+        by_label = Counter(r.phenotype for r in counted)
+        combos = [[n for b, n in enumerate(names) if bits >> b & 1] for bits in range(2 ** len(names))]
+        # Single positives first, then doubles/triples, with the negative class last
+        for combo in sorted(combos, key=lambda c: len(c) or MAX_CHANNELS + 1):
+            n = by_label[_phenotype(combo)]
+            coexpression.append(
+                CoexpressionClass(_phenotype(combo), combo, n, _percent(n, total), conc(n))
+            )
+
+    return FluorescenceSummary(
+        mode=mode,
+        total_count=total,
+        live_count=live,
+        total_concentration_per_ml=conc(total),
+        channels=channel_summaries,
+        coexpression=coexpression,
+        warnings=warnings,
+    )
+
+
+def regate_and_summarize(
+    results: Sequence[FluorescenceCellResult],
+    summary: FluorescenceSummary,
+    thresholds: Optional[Mapping[str, float]] = None,
+) -> FluorescenceSummary:
+    """Re-call every cell from its current ``signal`` and return a new summary.
+
+    Updates ``is_positive``, ``snr`` and ``phenotype`` in place. Channels missing from ``thresholds``
+    keep the threshold in ``summary``. ``raw_mean``, ``peak_signal`` and ``local_snr`` describe the
+    pixels, so they stay as measured.
+    """
+    fixed = []
+    for name, ch in summary.channels.items():
+        info = {
+            k: getattr(ch, k)
+            for k in ("name", "color", "threshold", "threshold_is_auto", "background_level", "noise_sigma",
+                      "saturated_pixel_fraction")
+        }  # fmt: skip
+        if thresholds is not None and name in thresholds:
+            info.update(threshold=float(thresholds[name]), threshold_is_auto=False)
+        fixed.append(info)
+    for r in results:
+        for info in fixed:
+            m = r.channels[info["name"]]
+            m.snr = m.signal / info["noise_sigma"]
+            m.is_positive = bool(m.signal > info["threshold"])
+        r.phenotype = _phenotype(r.positive_channels)
+
+    per_count: Optional[float] = None
+    if summary.total_concentration_per_ml is not None and summary.total_count:
+        per_count = summary.total_concentration_per_ml / summary.total_count
+    elif summary.total_concentration_per_ml is not None and not any(r.is_included for r in results):
+        per_count = 0.0
+    return _summarize(results, fixed, per_count, summary.mode, list(summary.warnings))
+
+
 def _score_cells(
     channels: Sequence[Tuple[FluorescenceChannelSpec, np.ndarray]],
     cells: Sequence[DetectedCell],
@@ -439,24 +607,46 @@ def _score_cells(
     """Measure and classify every cell, then summarize the included ones."""
     shape = channels[0][1].shape
     mask = _cell_mask(cells, shape, CELL_MASK_RADIUS)
-    radius = float(np.median([c.radius_px for c in cells])) if cells else max(4.0, min(shape) / 100.0)
+    radii = [_effective_radius_px(c) for c in cells]
+    radius = float(np.median(radii)) if radii else max(4.0, min(shape) / 100.0)
+    free_fraction = 1.0 - float(mask.mean())
+    if free_fraction < WARN_FREE_FRACTION:
+        warnings.append(
+            f"Crowded field: only {free_fraction:.1%} of pixels are clear of cells, so background and "
+            "thresholds are less certain; consider diluting the sample"
+        )
 
     n_outside = sum(not (0 <= c.x < shape[1] and 0 <= c.y < shape[0]) for c in cells)
     if n_outside:
         warnings.append(f"{n_outside} cells lie outside the fluorescence image; check channel alignment")
 
     measured: Dict[str, List[ChannelMeasurement]] = {}
-    models: Dict[str, Tuple[BackgroundModel, float]] = {}
+    fixed: List[Dict[str, Any]] = []
     for spec, img in channels:
         bg = estimate_background(img, radius, mask)
         thr = _threshold(spec, bg)
+        if spec.threshold is None and thr <= 0.0:
+            warnings.append(f"{spec.name}: auto threshold is {thr:g}, so background would count as positive")
         weight = LOCAL_BACKGROUND_WEIGHT
         shading = float(np.percentile(bg.field, 98)) - bg.level
         if shading > max(spec.auto_threshold_sigma, spec.min_snr) * bg.noise_sigma:
             weight = 1.0  # shading alone could pass the threshold, so rely on local background
             warnings.append(f"{spec.name}: strong uneven illumination; using local background only")
         measured[spec.name] = _measure_channel(img, cells, mask, bg, thr, weight)
-        models[spec.name] = (bg, thr)
+        saturated = float(np.mean(img == np.iinfo(img.dtype).max)) if img.dtype.kind in "iu" else 0.0
+        if saturated > 0.01:
+            warnings.append(f"{spec.name}: {saturated:.1%} of pixels are saturated; intensities are clipped")
+        fixed.append(
+            dict(
+                name=spec.name,
+                color=spec.color,
+                threshold=thr,
+                threshold_is_auto=spec.threshold is None,
+                background_level=bg.level,
+                noise_sigma=bg.noise_sigma,
+                saturated_pixel_fraction=saturated,
+            )
+        )
 
     names = [spec.name for spec, _ in channels]
     results = []
@@ -475,63 +665,7 @@ def _score_cells(
             )
         )
 
-    counted = [r for r in results if r.is_included]
-    total = len(counted)
-    live = sum(r.is_live for r in counted)
-
-    def conc(count: int) -> Optional[float]:
-        return None if cells_per_ml_per_count is None else count * cells_per_ml_per_count
-
-    channel_summaries: Dict[str, ChannelSummary] = {}
-    for spec, img in channels:
-        bg, thr = models[spec.name]
-        meas = [r.channels[spec.name] for r in counted]
-        pos = [m for m in meas if m.is_positive]
-        n_live_pos = sum(r.is_live and r.channels[spec.name].is_positive for r in counted)
-        saturated = float(np.mean(img == np.iinfo(img.dtype).max)) if img.dtype.kind in "iu" else 0.0
-        if saturated > 0.01:
-            warnings.append(f"{spec.name}: {saturated:.1%} of pixels are saturated; intensities are clipped")
-        channel_summaries[spec.name] = ChannelSummary(
-            name=spec.name,
-            color=spec.color,
-            positive_count=len(pos),
-            positive_percent=_percent(len(pos), total),
-            positive_live_count=n_live_pos,
-            live_positive_percent=_percent(n_live_pos, live),
-            positive_concentration_per_ml=conc(len(pos)),
-            mean_intensity=float(np.mean([m.signal for m in pos])) if pos else 0.0,
-            median_intensity=float(np.median([m.signal for m in pos])) if pos else 0.0,
-            mean_snr=float(np.mean([m.snr for m in pos])) if pos else 0.0,
-            median_snr=float(np.median([m.snr for m in pos])) if pos else 0.0,
-            threshold=thr,
-            threshold_is_auto=spec.threshold is None,
-            background_level=bg.level,
-            noise_sigma=bg.noise_sigma,
-            saturated_pixel_fraction=saturated,
-            histogram=_histogram(np.array([m.signal for m in meas]), thr),
-        )
-
-    coexpression: List[CoexpressionClass] = []
-    if len(names) >= 2:
-        by_label = Counter(r.phenotype for r in counted)
-        combos = [[n for b, n in enumerate(names) if bits >> b & 1] for bits in range(2 ** len(names))]
-        # Single positives first, then doubles/triples, with the negative class last
-        for combo in sorted(combos, key=lambda c: len(c) or MAX_CHANNELS + 1):
-            n = by_label[_phenotype(combo)]
-            coexpression.append(
-                CoexpressionClass(_phenotype(combo), combo, n, _percent(n, total), conc(n))
-            )
-
-    summary = FluorescenceSummary(
-        mode=mode,
-        total_count=total,
-        live_count=live,
-        total_concentration_per_ml=conc(total),
-        channels=channel_summaries,
-        coexpression=coexpression,
-        warnings=warnings,
-    )
-    return results, summary
+    return results, _summarize(results, fixed, cells_per_ml_per_count, mode, warnings)
 
 
 # ---- Mode A: brightfield + fluorescence ----

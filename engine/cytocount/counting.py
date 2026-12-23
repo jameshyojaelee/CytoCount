@@ -5,8 +5,11 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from scipy.special import stdtrit
+
 from .models import (
     CLIP_COVERAGE,
+    SCALE_ESTIMATED_WARNING,
     ChamberType,
     CountSummary,
     DetectionParams,
@@ -15,7 +18,11 @@ from .models import (
     GridMode,
     SeedingPlan,
     SquareCount,
+    rotate_offset,
 )
+
+# Exact two-sided 95% Poisson upper limit for zero counted cells: -ln(0.025)
+ZERO_COUNT_UPPER_95 = -math.log(0.025)
 
 
 class CountingEngine:
@@ -34,23 +41,39 @@ class CountingEngine:
         - In CENTER_5X5_SUBSQUARES mode: returns 0..24 (row-major 5x5) if inside [origin, origin + 1000um), else None.
         - In FREE_FOV mode: returns 0 (all cells in FOV count toward calibrated area).
         - On a partial grid: returns the row-major index of the sub-square, else None.
+
+        On a tilted grid the cell is first turned back by ``-rotation_deg`` about the center of the grid.
         """
         if calibration.grid_mode == GridMode.FREE_FOV:
             return 0
+
+        def straighten(origin_x: float, origin_y: float, width: float, height: float) -> Tuple[float, float]:
+            """Cell position relative to the grid's top-left corner, along the grid's own axes."""
+            if calibration.rotation_deg == 0.0:
+                return x_px - origin_x, y_px - origin_y
+            half_w, half_h = 0.5 * width, 0.5 * height
+            dx, dy = rotate_offset(x_px - origin_x - half_w, y_px - origin_y - half_h, -calibration.rotation_deg)
+            return dx + half_w, dy + half_h
+
         if calibration.is_partial_grid:
-            col = math.floor(round((x_px - calibration.sub_square_origin_x) / calibration.sub_square_step_x, 9))
-            row = math.floor(round((y_px - calibration.sub_square_origin_y) / calibration.sub_square_step_y, 9))
+            step_x, step_y = calibration.sub_square_step_x, calibration.sub_square_step_y
+            u_px, v_px = straighten(
+                calibration.sub_square_origin_x, calibration.sub_square_origin_y,
+                calibration.sub_grid_cols * step_x, calibration.sub_grid_rows * step_y,
+            )
+            col = math.floor(round(u_px / step_x, 9))
+            row = math.floor(round(v_px / step_y, 9))
             inside = 0 <= col < calibration.sub_grid_cols and 0 <= row < calibration.sub_grid_rows
             return row * calibration.sub_grid_cols + col if inside else None
 
         ppm = max(calibration.px_per_micron, 1e-6)
-        # Rounding to 1e-6 um keeps float noise from moving a cell across an exact border
-        u_um = round((x_px - calibration.origin_x) / ppm, 6)
-        v_um = round((y_px - calibration.origin_y) / ppm, 6)
-
         n_squares = calibration.grid_mode.squares_per_side
         square_um = calibration.grid_mode.square_um
         span_um = square_um * n_squares
+        u_px, v_px = straighten(calibration.origin_x, calibration.origin_y, span_um * ppm, span_um * ppm)
+        # Rounding to 1e-6 um keeps float noise from moving a cell across an exact border
+        u_um = round(u_px / ppm, 6)
+        v_um = round(v_px / ppm, 6)
 
         # Standard hemocytometer border rule: include top (v == 0) & left (u == 0),
         # exclude bottom (v >= span) & right (u >= span)
@@ -88,19 +111,23 @@ class CountingEngine:
         return [i for i in range(n * n) if i not in clipped] or default
 
     @staticmethod
-    def robust_inliers(values: List[float], threshold: float = 2.5) -> List[bool]:
-        """Modified Z-score (MAD) outlier mask for >= 4 squares."""
+    def robust_inliers(
+        values: List[float], threshold: float = 2.5, per_count: Optional[List[float]] = None
+    ) -> List[bool]:
+        """Modified Z-score (MAD) outlier mask for >= 4 squares.
+
+        The spread is never taken as smaller than Poisson counting noise at the median, so [50, 51, 52, 56]
+        has no outlier and [50, 50, 50, 500] has one. ``per_count`` is what one counted cell adds to each
+        value (default 1); pass it if the values are not plain counts.
+        """
         n = len(values)
-        if n == 0:
-            return []
         if n < 4:
             return [True] * n
         med = CountingEngine._median(values)
-        devs = [abs(v - med) for v in values]
-        mad = CountingEngine._median(devs)
-        if mad <= 1e-9:
-            return [True] * n
-        return [abs(0.6745 * (v - med) / mad) <= threshold for v in values]
+        mad_sigma = CountingEngine._median([abs(v - med) for v in values]) / 0.6745
+        # A count N worth k each has variance N * k^2 = median * k; at least one cell's worth of noise
+        floors = [math.sqrt(k * max(med, k)) for k in (per_count or [1.0] * n)]
+        return [abs(v - med) <= threshold * max(mad_sigma, floor) for v, floor in zip(values, floors)]
 
     @staticmethod
     def summarize(
@@ -123,8 +150,8 @@ class CountingEngine:
         if len(coverages) != total_squares:
             coverages = [1.0] * total_squares
         clipped = {i for i, c in enumerate(coverages) if c < CLIP_COVERAGE}
-        # An intact square counts in full, a clipped one only for its visible part (floored so slivers stay sane)
-        weight = [max(c, 0.05) if i in clipped else 1.0 for i, c in enumerate(coverages)]
+        # Every square counts only for its visible part (floored so slivers stay sane)
+        weight = [min(max(c, 0.05), 1.0) for c in coverages]
         if viability_available is None:
             viability_available = not CountingEngine._cells_are_colorless(cells)
 
@@ -153,7 +180,9 @@ class CountingEngine:
         selected_indices = sorted(selected_set)
         selected_totals = [(live_by_sq[i] + dead_by_sq[i]) / weight[i] for i in selected_indices]
         # Partial-grid squares hold too few cells for the MAD test, which would often fire by chance
-        inlier_mask = [True] * len(selected_indices) if partial else CountingEngine.robust_inliers(selected_totals, threshold=2.8)
+        inlier_mask = [True] * len(selected_indices) if partial else CountingEngine.robust_inliers(
+            selected_totals, threshold=2.8, per_count=[1.0 / weight[i] for i in selected_indices]
+        )
         outlier_set = {idx for idx, ok in zip(selected_indices, inlier_mask) if not ok}
 
         per_square: List[SquareCount] = []
@@ -176,6 +205,8 @@ class CountingEngine:
                 )
             )
 
+        # Outliers are flagged and still counted, in every mode: dropping them hides uneven loading and biases the
+        # mean. Counts, viability, CV and CI below therefore all describe the same selected squares.
         included_live = sum(live_by_sq[i] for i in selected_indices)
         included_dead = sum(dead_by_sq[i] for i in selected_indices)
         included_total = included_live + included_dead
@@ -190,45 +221,39 @@ class CountingEngine:
             mean_per_mm2 = mean_per_sq
             squares_counted = 1
         else:
-            # Use all selected squares (with outlier warning if any) — or exclude single extreme outlier if >=4 squares
-            # 5x5 mode only flags outliers: with 5 small squares, about 1 in 4 evenly mixed samples trips the
-            # MAD test by chance, and dropping that square makes the estimate noisier.
-            dropped = set() if mode == GridMode.CENTER_5X5_SUBSQUARES else outlier_set
-            used = [i for i in selected_indices if i not in dropped]
-            if len(used) < 2:
-                used = selected_indices
-            visible_squares = sum(weight[i] for i in used)
-            mean_per_sq = sum(live_by_sq[i] + dead_by_sq[i] for i in used) / visible_squares
+            visible_squares = sum(weight[i] for i in selected_indices)
+            mean_per_sq = included_total / visible_squares
             mean_per_mm2 = mean_per_sq / square_area
-            squares_counted = len(used)
+            squares_counted = len(selected_indices)
             counted_area = visible_squares * square_area
             if partial:
                 mean_per_sq = mean_per_mm2  # sub-squares are too small to judge density by; report per 1x1 mm
 
         # Concentration (cells/mL) = cells per mm^2 / (depth in mm / 1000 mm^3 per mL) * dilution_factor
         depth_mm = params.effective_depth_mm
-        conc = mean_per_mm2 * (1000.0 / depth_mm) * params.dilution_factor
+        per_mm2_to_ml = (1000.0 / depth_mm) * params.dilution_factor
+        conc = mean_per_mm2 * per_mm2_to_ml
 
-        # Viability (%) based on included cells (fallback to total detected if none inside grid)
-        v_live = included_live if included_total > 0 else total_live
-        v_dead = included_dead if included_total > 0 else total_dead
-        v_tot = v_live + v_dead
-        viability = (100.0 * v_live / v_tot) if v_tot > 0 else 0.0
+        # Viability (%) of the counted cells only; 0 if there are none
+        viability = (100.0 * included_live / included_total) if included_total > 0 else 0.0
 
         # Poisson counting uncertainty (CV% = 100 / sqrt(N_counted)) and 95% confidence interval
-        n_eff = max(included_total, 0)
-        if n_eff > 0:
-            cv_pct = 100.0 / math.sqrt(n_eff)
-            se_conc = conc / math.sqrt(n_eff)
+        if included_total > 0:
+            cv_pct = 100.0 / math.sqrt(included_total)
+            se_conc = conc / math.sqrt(included_total)
             ci_low = max(0.0, conc - 1.96 * se_conc)
             ci_high = conc + 1.96 * se_conc
         else:
+            # Seeing no cells still allows up to 3.69 expected cells in the counted area
             cv_pct = 0.0
             ci_low = 0.0
-            ci_high = 0.0
+            ci_high = ZERO_COUNT_UPPER_95 / counted_area * per_mm2_to_ml
 
         # Density guidance
         warnings: List[str] = []
+        if mode != GridMode.FREE_FOV and not calibration.auto_detected and params.manual_px_per_micron is None:
+            warnings.append(SCALE_ESTIMATED_WARNING)
+        warnings.extend(w for w in calibration.warnings if w not in warnings)
         # 5x5 mode is for small, dense cells: a standard 1:200 red cell count gives about 100 per 0.2 mm square
         low, high, ideal = (5, 150, "10–120") if mode == GridMode.CENTER_5X5_SUBSQUARES else (20, 200, "25–150")
         if mean_per_sq == 0:
@@ -243,11 +268,11 @@ class CountingEngine:
             density_status = "optimal"
 
         if outlier_set:
-            warnings.append(f"Uneven distribution: square(s) {sorted(outlier_set)} flagged as MAD outlier(s); resuspend gently before loading.")
-        if mode == GridMode.CENTER_5X5_SUBSQUARES and abs(calibration.rotation_deg) >= 1.0:
+            warnings.append(f"Uneven distribution: square(s) {sorted(outlier_set)} flagged as MAD outlier(s) but still counted; resuspend gently before loading.")
+        if (partial or mode == GridMode.CENTER_5X5_SUBSQUARES) and abs(calibration.rotation_deg) >= 1.0:
             warnings.append(
-                f"Grid is tilted {calibration.rotation_deg:.1f}°, so cells may be assigned to a neighboring 0.2 mm square. "
-                "Straighten the photo or mark the grid corners."
+                f"Grid is tilted {calibration.rotation_deg:.1f}°; the small squares were tilted to match. "
+                "Straighten the photo if cells near the lines look misplaced."
             )
         if partial:
             size_mm = [s / (calibration.px_per_micron * 1000.0) for s in (calibration.sub_square_step_x, calibration.sub_square_step_y)]
@@ -255,11 +280,6 @@ class CountingEngine:
             warnings.append(
                 f"Partial grid: counted {squares_counted} complete {size} mm sub-squares ({counted_area:.2f} mm²); clipped edges excluded."
             )
-            if abs(calibration.rotation_deg) >= 1.0:
-                warnings.append(
-                    f"Grid is tilted {calibration.rotation_deg:.1f}°, so sub-squares do not line up exactly with the ruling. "
-                    "Straighten the photo to match them."
-                )
         elif clipped.intersection(selected_indices):
             warnings.append(
                 f"Clipped grid: square(s) {sorted(clipped.intersection(selected_indices))} are cut off by the image or eyepiece edge; "
@@ -268,7 +288,7 @@ class CountingEngine:
         elif clipped.intersection(mode.resolve_selected_squares(params.selected_squares)):
             warnings.append(
                 f"Clipped grid: square(s) {sorted(clipped)} are cut off by the image or eyepiece edge and were excluded; "
-                f"counted {squares_counted} intact square(s) {used} ({counted_area:.2f} mm²)."
+                f"counted {squares_counted} intact square(s) {selected_indices} ({counted_area:.2f} mm²)."
             )
         if not viability_available:
             warnings.append("Viability unavailable: the image has no color, so Trypan Blue staining cannot be seen.")
@@ -385,20 +405,34 @@ def pool_replicate_summaries(summaries: Sequence[CountSummary], sample_name: str
     """Pool separate photos of one sample into a single result.
 
     The concentration is the plain mean over all photos. MAD outliers (needs >= 4 photos) are flagged,
-    not dropped; the mean without them is reported alongside. ``cv_percent`` is the between-photo CV,
-    while the 95% CI covers Poisson counting error only.
+    not dropped; the mean without them is reported alongside. ``cv_percent`` is the between-photo CV.
+    The 95% CI is the wider of Student's t on the between-photo SD and Poisson counting error, so photos
+    that disagree widen it and photos that agree by luck do not make it narrower than counting allows.
     """
     if not summaries:
         raise ValueError("pool_replicate_summaries needs at least one CountSummary")
     n = len(summaries)
     concs = [s.concentration_per_ml for s in summaries]
-    inliers = CountingEngine.robust_inliers(concs, threshold=2.8)
+    # Concentration that one counted cell stands for, in each photo
+    per_cell = [
+        c / s.included_total if s.included_total > 0 and c > 0
+        else s.dilution_factor * 1000.0 / (s.chamber_depth_mm * s.counted_area_mm2)
+        for c, s in zip(concs, summaries)
+    ]
+    inliers = CountingEngine.robust_inliers(concs, threshold=2.8, per_count=per_cell)
     mean = sum(concs) / n
     sd = math.sqrt(sum((c - mean) ** 2 for c in concs) / (n - 1)) if n > 1 else None
     cv = 100.0 * sd / mean if sd is not None and mean > 0 else None
 
-    # Each photo's c = count * k, so Var(c) = c^2 / count. Handles photos with unequal volume or dilution.
-    se = math.sqrt(sum(c * c / s.included_total for c, s in zip(concs, summaries) if s.included_total > 0)) / n
+    # Each photo's c = count * k, so Var(c) = c * k. Handles photos with unequal volume or dilution.
+    half_width = 1.96 * math.sqrt(sum(c * k for c, k in zip(concs, per_cell))) / n
+    if sd is not None:
+        half_width = max(half_width, float(stdtrit(n - 1, 0.975)) * sd / math.sqrt(n))
+    if mean > 0:
+        ci_low, ci_high = max(0.0, mean - half_width), mean + half_width
+    else:
+        # No cells in any photo: the photos add up to one larger empty volume
+        ci_low, ci_high = 0.0, ZERO_COUNT_UPPER_95 / sum(1.0 / k for k in per_cell)
 
     stained = [s for s in summaries if s.viability_available]
     live = sum(s.included_live for s in stained)
@@ -432,8 +466,8 @@ def pool_replicate_summaries(summaries: Sequence[CountSummary], sample_name: str
         "concentration_per_ml": round(mean, 1),
         "sd_per_ml": round(sd, 1) if sd is not None else None,
         "cv_percent": round(cv, 2) if cv is not None else None,
-        "ci95_low": round(max(0.0, mean - 1.96 * se), 1),
-        "ci95_high": round(mean + 1.96 * se, 1),
+        "ci95_low": round(ci_low, 1),
+        "ci95_high": round(ci_high, 1),
         "concentration_per_ml_without_outliers": round(sum(kept) / len(kept), 1),
         "outlier_photos": outliers,
         "per_photo": [

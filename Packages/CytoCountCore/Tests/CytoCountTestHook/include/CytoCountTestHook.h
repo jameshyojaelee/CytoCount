@@ -1,0 +1,1 @@
+/* Runs the unit tests where XCTest is not installed. See FallbackXCTest.swift. */

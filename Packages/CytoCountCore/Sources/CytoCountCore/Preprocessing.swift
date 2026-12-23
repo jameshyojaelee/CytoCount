@@ -18,22 +18,28 @@ public struct PreprocessedFrame: Sendable {
     public let illuminationUniformity: Double
     public let vignetteDetected: Bool
     public let fovCoverage: Double
+    /// True when the photo carries no color information: black and white, or seen through one color filter.
+    public let isGrayscale: Bool
+
+    /// Smallest side in working pixels that can be analyzed.
+    static let minimumSide = 16
 }
 
 public enum ImagePreprocessor {
-    public static func preprocess(_ image: RGBImageBuffer, maxDim: Int = 960) -> PreprocessedFrame {
-        let origW = image.width
-        let origH = image.height
-        let longSide = max(origW, origH)
+    public static func preprocess(_ image: RGBImageBuffer, maxDim: Int = 1280) -> PreprocessedFrame {
+        let origW = image.sourceWidth
+        let origH = image.sourceHeight
+        let longSide = max(image.width, image.height)
         let scale: Double
         let work: RGBImageBuffer
         if longSide > maxDim {
-            scale = Double(maxDim) / Double(longSide)
-            let nw = max(1, Int((Double(origW) * scale).rounded()))
-            let nh = max(1, Int((Double(origH) * scale).rounded()))
+            let shrink = Double(maxDim) / Double(longSide)
+            let nw = max(1, Int((Double(image.width) * shrink).rounded()))
+            let nh = max(1, Int((Double(image.height) * shrink).rounded()))
             work = image.resized(toWidth: nw, height: nh)
+            scale = shrink * Double(longSide) / Double(max(origW, origH, 1))
         } else {
-            scale = 1.0
+            scale = Double(longSide) / Double(max(origW, origH, 1))
             work = image
         }
 
@@ -43,6 +49,17 @@ public enum ImagePreprocessor {
         var luma = [Float](repeating: 0, count: count)
         for i in 0 ..< count {
             luma[i] = 0.2126 * work.r[i] + 0.7152 * work.g[i] + 0.0722 * work.b[i]
+        }
+
+        // Too small for corner sampling or background estimation. The detector reports such photos as failed.
+        guard min(w, h) >= PreprocessedFrame.minimumSide else {
+            let flat = [Float](repeating: 1, count: count)
+            return PreprocessedFrame(
+                width: w, height: h, originalWidth: origW, originalHeight: origH, scaleFactor: scale, luma: luma,
+                flatR: flat, flatG: flat, flatB: flat, flatLuma: flat, illumination: luma,
+                fovMask: [Bool](repeating: true, count: count), focusScore: 0, glareRatio: 0, illuminationUniformity: 1,
+                vignetteDetected: false, fovCoverage: 1, isGrayscale: false
+            )
         }
 
         let (fovMask, vignetteDetected) = detectEyepieceFOV(luma: luma, width: w, height: h)
@@ -73,8 +90,32 @@ public enum ImagePreprocessor {
             glareRatio: glare,
             illuminationUniformity: uniformity,
             vignetteDetected: vignetteDetected,
-            fovCoverage: fovCoverage
+            fovCoverage: fovCoverage,
+            isGrayscale: _isGrayscale(work, flat: (flatR, flatG, flatB), fovMask: fovMask)
         )
+    }
+
+    /// True if the pixels inside the field of view carry no color, so Trypan Blue cannot be seen. A few stained
+    /// cells cover too little area to change this, so the caller must also check that no cell was called dead.
+    static func _isGrayscale(_ image: RGBImageBuffer, flat: (r: [Float], g: [Float], b: [Float]), fovMask: [Bool]) -> Bool {
+        let step = max(1, fovMask.count / 100_000)
+        let samples = stride(from: 0, to: fovMask.count, by: step).filter { fovMask[$0] }
+        guard samples.count >= 64 else { return false }
+        func spread(_ a: Float, _ b: Float, _ c: Float) -> Float { max(a, max(b, c)) - min(a, min(b, c)) }
+
+        // Black and white: the 99th percentile of the RGB spread is within 3 of 255 levels.
+        let raw = samples.map { spread(image.r[$0], image.g[$0], image.b[$0]) }.sorted()
+        if FloatImageOps.percentile(raw, p: 99) <= 3.5 / 255 { return true }
+
+        // Tinted: a strong overall color that every pixel shares. Lamp colors are weaker (about 0.1) and must not
+        // count, because a clean color photo without dead cells also has a single hue.
+        let levels = [image.r, image.g, image.b].map { c in FloatImageOps.median(samples.map { c[$0] }) }
+        guard let brightest = levels.max(), let darkest = levels.min(), brightest > 0.12 else { return false }
+        guard (brightest - darkest) / brightest >= 0.25 else { return false }
+        // Stain is judged from blue against red, so without signal in either one it cannot be seen.
+        if min(levels[0], levels[2]) < 0.06 { return true }
+        let balanced = samples.map { spread(flat.r[$0], flat.g[$0], flat.b[$0]) }.sorted()
+        return FloatImageOps.percentile(balanced, p: 95) < 0.02 + 1.5 / 255 / darkest
     }
 
     private static func detectEyepieceFOV(luma: [Float], width w: Int, height h: Int) -> ([Bool], Bool) {

@@ -1,6 +1,6 @@
 /**
  * Unit, biological-scenario, reversibility, and JS-Python parity tests for
- * `web/engine/fl-compensation.js`.
+ * `web/engine/fl-compensation.js`, plus tests for `fluorescence.js` and `tiff-decoder.js`.
  *
  * Run with:
  *   node --check web/engine/fl-compensation.js && node web/engine/test_fl_compensation.mjs
@@ -21,7 +21,17 @@ import {
   medianMad,
   restoreRawIntensities,
 } from "./fl-compensation.js";
-import { gateCells } from "./fluorescence.js";
+import { analyzeRGBA, defaultParams } from "./cv-core.js";
+import {
+  analyzeFluorescenceChannels,
+  gateCells,
+  interpolationGain,
+  measureCells,
+  refreshFluorescence,
+  runFluorescenceJob,
+  runFluorescenceTask,
+} from "./fluorescence.js";
+import { decodeTIFF, isTIFF } from "./tiff-decoder.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -59,7 +69,7 @@ function test(name, fn) {
   console.log(`  PASS  ${name}`);
 }
 
-console.log("Running JS tests for web/engine/fl-compensation.js ...");
+console.log("Running JS tests for fl-compensation.js, fluorescence.js, and tiff-decoder.js ...");
 
 // ---------- 1. Primitives & Edge Cases ----------
 
@@ -148,7 +158,7 @@ test("WT control gating locks FP <= 1% on WT and achieves > 98% recall on transd
   assert.ok(negFpRate <= 0.02, `Expected negative FP <= 2%, got ${(negFpRate * 100).toFixed(2)}%`);
 });
 
-test("Small-N and zero-cell controls cannot collapse thresholds to 0", () => {
+test("Small-N controls keep a floor and zero-cell controls lock no gate", () => {
   const zeroControl = [
     { id: 1, is_included: true, fl: { GFP: 0.0, RFP: 0.0 } },
     { id: 2, is_included: true, fl: { GFP: 0.0, RFP: 0.0 } },
@@ -167,8 +177,34 @@ test("Small-N and zero-cell controls cannot collapse thresholds to 0", () => {
 
   const calEmpty = calibrateFromControl([], ["GFP"], { min_sigma_floor: 3.0 });
   assert.equal(calEmpty.n_cells, 0);
-  approxEqual(calEmpty.thresholds.GFP, 0.75, 1e-12);
-  assert.ok(calEmpty.warnings.length >= 1);
+  assert.equal(calSmall.valid, true);
+  for (const empty of [calEmpty, calibrateFromControl([{ is_included: false, fl: { GFP: 9 } }], ["GFP"])]) {
+    assert.equal(empty.valid, false);
+    assert.deepEqual(empty.thresholds, {}, "an empty control must not lock a gate");
+    assert.match(empty.warnings[0], /no gate was locked/);
+  }
+});
+
+test("Bright debris in the control is trimmed, but a labeled population is not", () => {
+  const rng = makeRng(77);
+  const control = (n, nBright) => [
+    ...Array.from({ length: n - nBright }, () => ({ fl: { GFP: rng.normal(0.5, 1.6) } })),
+    ...Array.from({ length: nBright }, () => ({ fl: { GFP: 240 } })),
+  ];
+  const trimmed = calibrateFromControl(control(300, 6), ["GFP"], { white_level: 4095, bit_depth: 16 });
+  assert.ok(trimmed.thresholds.GFP > 4 && trimmed.thresholds.GFP < 8, `gate ${trimmed.thresholds.GFP}`);
+  assert.equal(trimmed.channels.GFP.n_outliers, 6);
+  assert.ok(trimmed.channels.GFP.control_fp_percent >= 2, "trimmed cells still count as false positives");
+  assert.ok(trimmed.warnings.some((w) => /left 6 of 300/.test(w)));
+  assert.deepEqual([trimmed.white_level, trimmed.bit_depth], [4095, 16]);
+
+  const population = calibrateFromControl(control(300, 15), ["GFP"]); // exactly 5%
+  assert.equal(population.channels.GFP.n_outliers, 0);
+  assert.equal(population.thresholds.GFP, 240);
+  assert.ok(population.warnings.some((w) => /may contain labeled cells/.test(w)));
+
+  const clean = calibrateFromControl(control(300, 0), ["GFP"]);
+  assert.deepEqual([clean.warnings, clean.channels.GFP.n_outliers, clean.white_level], [[], 0, null]);
 });
 
 // ---------- 2. 15% GFP->RFP Bleed-Through Scenario ----------
@@ -382,8 +418,9 @@ test("Reversibility: slider updates accumulate zero drift and toggling off resto
 });
 
 test("Zero em dashes in source module and emitted warnings", () => {
-  const src = fs.readFileSync(path.join(__dirname, "fl-compensation.js"), "utf8");
-  assert.equal(src.includes("\u2014"), false, "fl-compensation.js must contain zero em dashes");
+  for (const file of ["fl-compensation.js", "fluorescence.js", "tiff-decoder.js"]) {
+    assert.equal(fs.readFileSync(path.join(__dirname, file), "utf8").includes("\u2014"), false, `${file} must contain zero em dashes`);
+  }
 
   const calWarn = calibrateFromControl([{ id: 1, fl: { GFP: 0 } }], ["GFP"]).warnings;
   const smWarn = buildSpilloverMatrix(["GFP", "RFP"], { "GFP->RFP": 0.9, "RFP->GFP": 0.9, "X->Y": 0.1 }).warnings;
@@ -525,6 +562,329 @@ print(json.dumps({
       approxEqual(jsComp[i].fl[ch], py.comp[i][ch], 1e-10, `comp[${i}].${ch}`);
     }
   }
+});
+
+// ---------- 6. TIFF Decoder ----------
+
+/** Little-endian TIFF whose pages all point at the same strip. */
+function makeTIFF({ w, h, data, bits = 16, spp = 1, pages = 1, compression = 1, description = "", version = 42, subfiles = [], extra = null }) {
+  const text = description ? description + "\0" : "";
+  const nTags = 10 + (text ? 1 : 0) + (extra === null ? 0 : 1);
+  const ifdSize = 2 + nTags * 12 + 4;
+  const textAt = 8 + pages * ifdSize, dataAt = textAt + text.length + (text.length & 1);
+  const out = new Uint8Array(dataAt + data.byteLength);
+  const v = new DataView(out.buffer);
+  out[0] = out[1] = 0x49;
+  v.setUint16(2, version, true);
+  v.setUint32(4, 8, true);
+  for (let page = 0; page < pages; page++) {
+    const tags = [
+      [254, 4, subfiles[page] || 0], [256, 4, w], [257, 4, h], [258, 3, bits], [259, 3, compression], [262, 3, 1],
+      ...(text ? [[270, 2, textAt, text.length]] : []),
+      [273, 4, dataAt], [277, 3, spp], [278, 4, h], [279, 4, data.byteLength],
+      ...(extra === null ? [] : [[338, 3, extra]]),
+    ];
+    let o = 8 + page * ifdSize;
+    v.setUint16(o, nTags, true);
+    o += 2;
+    for (const [tag, type, value, count = 1] of tags) {
+      v.setUint16(o, tag, true);
+      v.setUint16(o + 2, type, true);
+      v.setUint32(o + 4, count, true);
+      if (type === 3) v.setUint16(o + 8, value, true);
+      else v.setUint32(o + 8, value, true);
+      o += 12;
+    }
+    v.setUint32(o, page < pages - 1 ? 8 + (page + 1) * ifdSize : 0, true);
+  }
+  for (let i = 0; i < text.length; i++) out[textAt + i] = text.charCodeAt(i);
+  out.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), dataAt);
+  return out;
+}
+
+/** 12-bit brightfield frame: dark rims around bright cores on a noisy background. */
+function brightfield16(nCells, contrast = 1) {
+  const rng = makeRng(5), w = 700, h = 600;
+  const plane = Float32Array.from({ length: w * h }, () => rng.normal(1800, 22 * contrast));
+  const cells = [];
+  while (cells.length < nCells) {
+    const c = { x: 40 + rng.rand() * (w - 80), y: 40 + rng.rand() * (h - 80) };
+    if (cells.every((o) => Math.hypot(o.x - c.x, o.y - c.y) > 30)) cells.push(c);
+  }
+  for (const c of cells) {
+    for (let y = Math.floor(c.y - 25); y < c.y + 25; y++) {
+      for (let x = Math.floor(c.x - 25); x < c.x + 25; x++) {
+        const d = Math.hypot(x - c.x, y - c.y) / 8;
+        plane[y * w + x] += contrast * (800 * Math.exp(-((d / 0.5) ** 2)) - 900 * Math.exp(-(((d - 0.95) / 0.22) ** 2)));
+      }
+    }
+  }
+  return { w, h, data: Uint16Array.from(plane, (v) => Math.max(0, Math.min(4095, Math.round(v)))) };
+}
+
+test("16-bit TIFF: hot pixels do not flatten the image, and few cells are not stretched into noise", () => {
+  const countCells = (image) => {
+    const t = decodeTIFF(makeTIFF(image));
+    const params = defaultParams({ grid_mode: "free_fov", manual_px_per_micron: 1, enable_grid_suppression: false });
+    return { t, n: analyzeRGBA(t.rgba, t.width, t.height, params, false).cells.length };
+  };
+  const image = brightfield16(60);
+  const clean = countCells(image);
+  image.data[1234] = 20000;
+  image.data[4321] = 0;
+  const hot = countCells(image);
+  assert.equal(clean.n, 60);
+  assert.equal(hot.n, 60);
+  assert.ok(hot.t.displayMax < 3000 && hot.t.displayMin > 500, `range ${hot.t.displayMin} to ${hot.t.displayMax}`);
+  assert.equal(hot.t.samples[1234], 20000, "measurements keep the camera values");
+  assert.deepEqual([hot.t.whiteLevel, hot.t.bitDepth, hot.t.pageCount], [4095, 16, 1]);
+
+  const faint = brightfield16(60, 0.15); // about 250 counts from rim to core, 1% of the hot pixel
+  faint.data[1234] = 20000;
+  assert.equal(countCells(faint).n, 60, "faint cells survive a hot pixel");
+
+  const sparse = countCells(brightfield16(3));
+  assert.equal(sparse.n, 3);
+  assert.ok(sparse.t.displayMax - sparse.t.displayMin > 800, "a sparse field keeps its cells in range");
+
+  const constant = decodeTIFF(makeTIFF({ w: 32, h: 32, data: new Uint16Array(1024).fill(700) }));
+  assert.deepEqual([constant.displayMin, constant.displayMax], [700, 700]);
+});
+
+test("Stacks are rejected; thumbnails, masks, and alpha are not mistaken for planes", () => {
+  const base = { w: 32, h: 32, data: new Uint16Array(3 * 1024).fill(500) };
+  const planes = (n) => new RegExp(`Multi-page TIFF \\(${n} planes\\) is not supported yet; export single-channel 2D TIFFs`);
+  assert.throws(() => decodeTIFF(makeTIFF({ ...base, pages: 3 })), planes(3));
+  assert.throws(() => decodeTIFF(makeTIFF({ ...base, spp: 3 })), planes(3));
+  assert.throws(() => decodeTIFF(makeTIFF({ ...base, spp: 2, extra: 0 })), planes(2));
+  assert.throws(() => decodeTIFF(makeTIFF({ ...base, description: "ImageJ=1.53\nimages=7\nslices=7\n" })), planes(7));
+
+  assert.equal(decodeTIFF(makeTIFF({ ...base, description: "ImageJ=1.53\nunit=um\n" })).width, 32);
+  assert.equal(decodeTIFF(makeTIFF({ ...base, pages: 3, subfiles: [0, 1, 4] })).width, 32);
+  assert.equal(decodeTIFF(makeTIFF({ ...base, spp: 2, extra: 2 })).channels, 1);
+  const loop = makeTIFF(base);
+  new DataView(loop.buffer).setUint32(8 + 2 + 10 * 12, 8, true); // next directory = this one
+  assert.equal(decodeTIFF(loop).width, 32);
+  const stray = makeTIFF(base);
+  new DataView(stray.buffer).setUint32(8 + 2 + 10 * 12, 0x7fffffff, true);
+  assert.equal(decodeTIFF(stray).width, 32);
+});
+
+test("Tiny malformed TIFFs are rejected before anything large is allocated, and BigTIFF says so", () => {
+  const tiny = { data: new Uint8Array(270), compression: 5 };
+  const cases = [
+    [{ w: 10900, h: 10900 }, /too large.*50 megapixels/],
+    [{ w: 7000, h: 7000 }, /too large.*256 MB/],
+    [{ w: 6000, h: 3000 }, /truncated/],
+    [{ w: 6000, h: 3000, compression: 1 }, /truncated/],
+    [{ w: 6000, h: 3000, compression: 32773 }, /truncated/],
+  ];
+  for (const [size, message] of cases) {
+    const file = makeTIFF({ ...tiny, ...size });
+    assert.ok(file.length <= 420, `${file.length} bytes`);
+    const before = process.memoryUsage().arrayBuffers;
+    assert.throws(() => decodeTIFF(file), message);
+    assert.ok(process.memoryUsage().arrayBuffers - before < 2 ** 20, "allocated before checking");
+  }
+  const big = makeTIFF({ w: 8, h: 8, data: new Uint16Array(64), version: 43 });
+  assert.equal(isTIFF(big), true, "BigTIFF must reach decodeTIFF for its message");
+  assert.throws(() => decodeTIFF(big), { message: "BigTIFF files are not supported" });
+  assert.throws(() => decodeTIFF(new Uint8Array(16)), /Not a TIFF/);
+});
+
+// ---------- 7. Fluorescence Engine ----------
+
+/** 8-bit field of flat round cells (radius 8 px at 1 px/um) on a hexagonal lattice. */
+function flField({ pitch, positive, amp = 60, noise = 2, auto = 0.6, seed = 11, w = 600, h = 480 }) {
+  const rng = makeRng(seed), R = 8;
+  const plane = new Float32Array(w * h).fill(20), cells = [];
+  for (let j = 0, y = 14; y < h - 14; y = 14 + ++j * pitch * 0.866) {
+    for (let x = 14 + (j & 1) * pitch * 0.5; x < w - 14; x += pitch) {
+      const truth = rng.rand() < positive;
+      cells.push({ x, y, radius_px: R * 0.7, outer_radius_px: R * 1.3, is_included: true, truth });
+      const a = truth ? amp * Math.exp(rng.normal(0, 0.25)) : auto;
+      for (let py = Math.max(0, Math.floor(y - 18)); py < Math.min(h, y + 18); py++) {
+        for (let px = Math.max(0, Math.floor(x - 18)); px < Math.min(w, x + 18); px++) {
+          plane[py * w + px] += a / (1 + Math.exp((Math.hypot(px - x, py - y) / R - 0.95) * 9));
+        }
+      }
+    }
+  }
+  return { w, h, cells, plane: Float32Array.from(plane, (v) => Math.max(0, Math.min(255, Math.round(v + rng.normal(0, noise))))) };
+}
+
+function scoreField(f, params = {}) {
+  const r = analyzeFluorescenceChannels(f.cells, [{ key: "GFP", data: f.plane, white: 255 }], { width: f.w, height: f.h, px_per_micron: 1, ...params });
+  const called = (c) => c.fl.GFP >= r.thresholds.GFP;
+  const pos = f.cells.filter((c) => c.truth), neg = f.cells.filter((c) => !c.truth);
+  return { r, recall: pos.length ? pos.filter(called).length / pos.length : 1, fp: neg.filter(called).length };
+}
+
+test("fluorescence_demo stays exact: 180/180 cells and every call right", () => {
+  const { data } = runFluorescenceTask("fluorescence_demo", { params: {} });
+  const f = data.result.summary.fluorescence;
+  assert.deepEqual([f.total, f.by_channel.GFP.positive, f.by_channel.RFP.positive, f.coexpression[0].positive], [180, 112, 63, 40]);
+  assert.deepEqual(f.warnings, []);
+});
+
+test("Crowded 85% positive fields: noise and gate match a sparse field", () => {
+  const crowded = scoreField(flField({ pitch: 19, positive: 0.85 }));
+  assert.ok(crowded.recall > 0.99 && crowded.fp === 0, `recall ${crowded.recall}, false positives ${crowded.fp}`);
+  approxEqual(crowded.r.info.GFP.background_sigma, 2, 0.4, "camera noise");
+  assert.ok(crowded.r.warnings.some((w) => /little background is left/.test(w)));
+  const sparse = scoreField(flField({ pitch: 40, positive: 0.85 }));
+  assert.ok(sparse.recall === 1 && sparse.fp === 0);
+  approxEqual(sparse.r.info.GFP.background_sigma, 2, 0.2, "camera noise");
+  assert.deepEqual(sparse.r.warnings, []);
+});
+
+test("Crowded fields without brightfield: cells are found, and a merged sheet is reported", () => {
+  const run = (pitch) => {
+    const f = flField({ pitch, positive: 0.85 });
+    const { result } = runFluorescenceJob({ bf: null, channels: [{ key: "GFP", data: f.plane, white: 255 }], width: f.w, height: f.h, params: { px_per_micron: 1 } });
+    return { share: result.summary.fluorescence.total / f.cells.filter((c) => c.truth).length, warnings: result.summary.fluorescence.warnings };
+  };
+  const crowded = run(22);
+  assert.ok(crowded.share > 0.97 && crowded.share < 1.03, `found ${crowded.share}`);
+  assert.equal(crowded.warnings.some((w) => /too dense/.test(w)), false);
+  assert.ok(run(17.5).warnings.some((w) => /too dense/.test(w)));
+});
+
+test("Low-noise images: autofluorescence stays negative at noise 0.5 and below", () => {
+  for (const noise of [0.5, 0.2]) {
+    const { r, fp } = scoreField(flField({ pitch: 40, positive: 0, noise, auto: 1.5 }));
+    assert.equal(fp, 0, `noise ${noise}: ${fp} false positives`);
+    assert.ok(r.info.GFP.background_sigma >= 0.5);
+    assert.ok(r.info.GFP.auto_threshold >= 1.9);
+  }
+});
+
+test("Low-noise images without brightfield: unlabeled cells and a black background add nothing", () => {
+  for (const positive of [0, 0.5]) {
+    for (const black of [0, 20]) {
+      const f = flField({ pitch: 40, positive, noise: 0.2, auto: 1.5 });
+      const data = f.plane.map((v) => Math.max(0, v - black));
+      const { result } = runFluorescenceJob({ bf: null, channels: [{ key: "GFP", data, white: 255 }], width: f.w, height: f.h, params: { px_per_micron: 1 } });
+      assert.equal(result.summary.fluorescence.total, f.cells.filter((c) => c.truth).length);
+    }
+  }
+});
+
+test("The automatic gate is the same for an image and its downsampled copy", () => {
+  const f = flField({ pitch: 40, positive: 0.5, w: 1000, h: 800 });
+  const file = makeTIFF({ w: f.w, h: f.h, data: Uint16Array.from(f.plane) });
+  const threshold = (maxSide, pass) => {
+    const t = runFluorescenceTask("decode_tiff", { buffer: file.slice().buffer, maxSide }).data;
+    const s = t.width / f.w;
+    const cells = f.cells.map((c) => ({ ...c, x: c.x * s, y: c.y * s, radius_px: c.radius_px * s, outer_radius_px: c.outer_radius_px * s }));
+    const channel = { key: "GFP", data: t.plane, white: t.white, ...pass(t) };
+    return analyzeFluorescenceChannels(cells, [{ ...channel, bit_depth: t.bit_depth }], { width: t.width, height: t.height, px_per_micron: s }).info.GFP;
+  };
+  const full = threshold(1000, () => ({}));
+  approxEqual(full.background_sigma, 2, 0.2, "full-size noise");
+  approxEqual(threshold(617, () => ({})).background_sigma, 2, 0.35, "reduced, inferred gain");
+  approxEqual(threshold(617, (t) => ({ noise_gain: t.noise_gain })).background_sigma, 2, 0.35, "reduced, reported gain");
+  const rounded = (t) => ({ data: t.plane.map(Math.round), noise_gain: interpolationGain(1000, 617) * interpolationGain(800, 494) });
+  approxEqual(threshold(617, rounded).background_sigma, 2, 0.35, "reduced and rounded, as from a canvas");
+  approxEqual(threshold(500, (t) => ({ noise_gain: t.noise_gain })).background_sigma, 2, 0.35, "halved, reported gain");
+  assert.deepEqual([full.white_level, full.bit_depth], [1023, 16]);
+});
+
+test("The local ring starts outside outer_radius_px", () => {
+  const w = 120, h = 120, plane = new Float32Array(w * h);
+  // A 14 px cell body whose brightfield core is only 5 px: a ring from the core would lie on the body.
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (Math.hypot(x - 60, y - 60) <= 14) plane[y * w + x] = 100;
+  const core = { x: 60, y: 60, radius_px: 5 };
+  const [body] = measureCells([{ ...core, outer_radius_px: 15 }], { GFP: plane }, w, h, 0.5);
+  const [coreOnly] = measureCells([{ ...core }], { GFP: plane }, w, h, 0.5);
+  assert.equal(body.fl.GFP, 100);
+  assert.ok(coreOnly.fl.GFP < 75, "without the outer radius the ring reads the cell itself");
+  const [smaller] = measureCells([{ ...core, outer_radius_px: 3 }], { GFP: plane }, w, h, 0.5);
+  assert.equal(smaller.fl.GFP, coreOnly.fl.GFP, "an outer radius below the core is ignored");
+});
+
+test("Saturation: one hot pixel neither hides nor fakes it", () => {
+  const w = 400, h = 300, n = w * h;
+  const image = (value) => {
+    const rng = makeRng(3), data = Uint16Array.from({ length: n }, () => rng.normal(300, 10));
+    const cells = [];
+    for (let y = 40; y < h - 30; y += 60) for (let x = 40; x < w - 30; x += 60) {
+      cells.push({ x, y, radius_px: 8, is_included: true });
+      for (let py = y - 9; py <= y + 9; py++) for (let px = x - 9; px <= x + 9; px++) if (Math.hypot(px - x, py - y) <= 9) data[py * w + px] = value;
+    }
+    return { data, cells };
+  };
+  const saturated = ({ data, cells }) => {
+    const t = runFluorescenceTask("decode_tiff", { buffer: makeTIFF({ w, h, data }).buffer, maxSide: 1600 }).data;
+    return { white: t.white, percent: analyzeFluorescenceChannels(cells, [{ key: "GFP", data: t.plane, white: t.white }], { width: w, height: h, px_per_micron: 1 }).info.GFP.saturated_percent };
+  };
+  const clipped = image(4095);
+  clipped.data[77] = 20000;
+  assert.deepEqual(saturated(clipped), { white: 4095, percent: 100 });
+  const dim = image(2000);
+  for (const c of dim.cells) dim.data[c.y * w + c.x] = 4095; // one hot pixel in the middle of each cell
+  assert.deepEqual(saturated(dim), { white: 4095, percent: 0 });
+});
+
+test("Without brightfield, totals follow the active threshold and come back", () => {
+  const f = flField({ pitch: 40, positive: 1, amp: 50 });
+  const job = (params) => runFluorescenceJob({ bf: null, channels: [{ key: "GFP", data: f.plane, white: 255 }], width: f.w, height: f.h, params: { px_per_micron: 1, ...params } }).result;
+  const { summary, cells } = job({});
+  const before = structuredClone(summary);
+  assert.equal(before.fluorescence.total, f.cells.length);
+
+  const cut = cells.map((c) => c.fl.GFP).sort((a, b) => a - b)[Math.floor(cells.length / 2)];
+  const above = cells.filter((c) => c.fl.GFP >= cut).length;
+  summary.fluorescence.thresholds.GFP = cut;
+  for (let i = 0; i < 3; i++) refreshFluorescence(summary, cells); // slider steps must not compound
+  assert.equal(summary.fluorescence.total, above);
+  assert.equal(summary.included_total, above);
+  assert.equal(summary.fluorescence.by_channel.GFP.percent, 100);
+  approxEqual(summary.concentration_per_ml / before.concentration_per_ml, above / cells.length, 1e-3, "concentration");
+  approxEqual(summary.fluorescence.by_channel.GFP.concentration_per_ml, summary.concentration_per_ml, 0.2, "positive concentration");
+  assert.ok(summary.concentration_ci95_low < summary.concentration_per_ml && summary.concentration_ci95_high > summary.concentration_per_ml);
+
+  summary.fluorescence.thresholds.GFP = before.fluorescence.thresholds.GFP;
+  refreshFluorescence(summary, cells);
+  for (const k of ["included_total", "concentration_per_ml", "concentration_ci95_low", "concentration_ci95_high", "mean_per_large_square", "poisson_cv_percent"]) {
+    approxEqual(summary[k], before[k], 1e-9, k);
+  }
+  assert.equal(job({ thresholds: { GFP: cut } }).summary.fluorescence.total, above, "a gate carried into the job counts the same");
+
+  summary.fluorescence.thresholds.GFP = 1e6;
+  refreshFluorescence(summary, cells);
+  assert.deepEqual([summary.fluorescence.total, summary.concentration_per_ml], [0, 0]);
+  cells[0].is_manual = true;
+  assert.equal(refreshFluorescence(summary, cells).fluorescence.total, 1, "hand-added cells always count");
+});
+
+test("Without brightfield, touching cells of different colors are flagged", () => {
+  const w = 400, h = 300;
+  const disk = (list) => {
+    const rng = makeRng(21), plane = Float32Array.from({ length: w * h }, () => Math.round(rng.normal(20, 1.5)));
+    for (const [cx, cy] of list) for (let y = cy - 9; y <= cy + 9; y++) for (let x = cx - 9; x <= cx + 9; x++) if (Math.hypot(x - cx, y - cy) <= 8) plane[y * w + x] += 80;
+    return plane;
+  };
+  const run = (gfp, rfp) => runFluorescenceJob({
+    bf: null, channels: [{ key: "GFP", data: disk(gfp), white: 255 }, { key: "RFP", data: disk(rfp), white: 255 }], width: w, height: h, params: { px_per_micron: 1 },
+  }).result;
+  const near = run([[100, 100], [300, 200]], [[109, 100], [60, 220]]);
+  assert.equal(near.cells.length, 4);
+  assert.equal(near.cells.filter((c) => c.shares_core).length, 2);
+  assert.ok(near.summary.fluorescence.warnings.some((x) => /^2 cells overlap a cell of another color/.test(x)));
+  const apart = run([[100, 100]], [[100, 100], [200, 100]]);
+  assert.equal(apart.cells.length, 2);
+  assert.equal(apart.cells.some((c) => c.shares_core), false);
+});
+
+test("A guessed image scale is always announced", () => {
+  const message = "Image scale unknown; cell size and concentration are estimated. Set scale in Settings.";
+  const f = flField({ pitch: 40, positive: 1 });
+  const channels = [{ key: "GFP", data: f.plane, white: 255 }];
+  const warningsFor = (px_per_micron) => runFluorescenceJob({ bf: null, channels, width: f.w, height: f.h, params: { px_per_micron } }).result.summary.fluorescence.warnings;
+  assert.equal(warningsFor(null).filter((x) => x === message).length, 1);
+  assert.equal(warningsFor(1).includes(message), false);
+  assert.ok(scoreField(f, { px_per_micron: null }).r.warnings.includes(message));
 });
 
 console.log(`\nAll ${passed} JS tests passed.`);
