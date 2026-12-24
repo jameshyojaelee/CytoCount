@@ -32,7 +32,7 @@
           <span class="brand-title">CytoCount</span>
         </div>
         <div class="divider-v"></div>
-        <input id="sampleNameInput" class="sample-title-input" type="text" value="Sample 1" placeholder="Untitled" aria-label="Sample name" />
+        <input id="sampleNameInput" class="sample-title-input" type="text" value="Sample 1" placeholder="Sample name" aria-label="Sample name" />
       </div>
 
       <div class="topbar-center">
@@ -79,6 +79,19 @@
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <div class="dropdown-menu dropdown-menu-right">
+            <button class="dropdown-item" data-export="share-csv">
+              <span>Share CSV</span>
+              <small>Text, email or AirDrop</small>
+            </button>
+            <button class="dropdown-item" data-export="share-pdf">
+              <span>Share PDF Report</span>
+              <small>Send annotated report</small>
+            </button>
+            <button class="dropdown-item" data-export="email">
+              <span>Email Summary</span>
+              <small>Open mail with count &amp; CSV</small>
+            </button>
+            <div class="dropdown-divider" role="separator"></div>
             <button class="dropdown-item" data-export="pdf">PDF Report</button>
             <button class="dropdown-item" data-export="summary">Summary CSV</button>
             <button class="dropdown-item" data-export="detections">Cell List CSV</button>
@@ -435,6 +448,7 @@
         </div>
         <div class="save-bar">
           <button id="copySummaryBtn" class="btn btn-secondary" disabled title="Copy tab-separated summary row">Copy</button>
+          <button id="shareSummaryBtn" class="btn btn-secondary" disabled title="Share CSV via text, email or AirDrop">Share</button>
           <button id="saveSampleBtn" class="btn btn-primary" disabled>Save</button>
         </div>
 
@@ -724,6 +738,7 @@
     <div class="drawer-header">
       <h2>History</h2>
       <div class="drawer-actions">
+        <button class="btn btn-secondary" id="shareHistoryBtn" disabled title="Share history CSV via text or email">Share</button>
         <button class="btn btn-secondary" id="exportHistoryBtn" disabled>Export CSV</button>
         <button class="icon-btn" id="closeHistoryBtn" aria-label="Close history">✕</button>
       </div>

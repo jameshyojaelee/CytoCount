@@ -30,6 +30,7 @@ test-js:
 	node web/engine/test_fl_compensation.mjs
 	node web/engine/test_lab_math.mjs
 	node web/engine/test_bench_assist.mjs
+	node web/engine/test_export.mjs
 
 test: test-python test-swift test-js
 

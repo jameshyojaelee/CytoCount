@@ -64,6 +64,9 @@ import {
 import {
   CHAMBERS,
   buildBulkHistoryCSV,
+  buildEmailExport,
+  buildHistoryShareText,
+  buildShareSummaryText,
   buildSummaryCSV,
   buildDetectionsCSV,
   buildPDFBlob,
@@ -72,11 +75,13 @@ import {
   drawSquares,
   effectiveQuality,
   isGrayscale,
+  openMailto,
   poolBlocker,
   pooledName,
   poolReplicateRecords,
   renderAnnotatedCanvas,
   replicateNotes,
+  shareOrDownloadFile,
   triggerDownload,
   viabilityOf,
 } from "./export.js";
@@ -560,6 +565,7 @@ function bindEvents() {
 
   $("#saveSampleBtn").addEventListener("click", saveCurrentSample);
   $("#copySummaryBtn").addEventListener("click", copySummaryRow);
+  $("#shareSummaryBtn").addEventListener("click", () => triggerExport("share-csv"));
   $("#historyBtn").addEventListener("click", openHistory);
   $("#closeHistoryBtn").addEventListener("click", closeHistory);
   $("#historyBackdrop").addEventListener("click", closeHistory);
@@ -2810,6 +2816,8 @@ function renderSaveButton() {
   btn.disabled = !state.analysis || (!!state.saved && !state.dirty);
   const copyBtn = $("#copySummaryBtn");
   if (copyBtn) copyBtn.disabled = !state.analysis;
+  const shareBtn = $("#shareSummaryBtn");
+  if (shareBtn) shareBtn.disabled = !state.analysis;
 }
 
 async function copySummaryRow() {
@@ -3137,10 +3145,34 @@ function bindHistoryEvents() {
   });
   $("#exportHistoryBtn").addEventListener("click", () => {
     const records = (selectedHistory().length ? selectedHistory() : visibleHistory()).slice().reverse();
+    if (!records.length) return;
     // The byte order mark makes Excel read names such as "Ångström" correctly.
     const csv = "\uFEFF" + buildBulkHistoryCSV(records);
     triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `cytocount_history_${new Date().toISOString().slice(0, 10)}.csv`);
     toast(`Exported ${records.length} ${records.length === 1 ? "count" : "counts"}`);
+  });
+  $("#shareHistoryBtn").addEventListener("click", async () => {
+    if (shareInFlight) return;
+    const records = (selectedHistory().length ? selectedHistory() : visibleHistory()).slice().reverse();
+    if (!records.length) return;
+    const date = new Date().toISOString().slice(0, 10);
+    const csv = "\uFEFF" + buildBulkHistoryCSV(records);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const text = buildHistoryShareText(records);
+    const n = records.length;
+    shareInFlight = true;
+    try {
+      const res = await shareOrDownloadFile(blob, `cytocount_history_${date}.csv`, {
+        title: `CytoCount History (${n} ${n === 1 ? "count" : "counts"})`,
+        text,
+      });
+      if (res.method === "share") toast(`Shared ${n} ${n === 1 ? "count" : "counts"}`);
+      else if (res.method !== "cancelled") toast(`Native share unavailable here; downloaded ${n} ${n === 1 ? "count" : "counts"}`);
+    } catch (err) {
+      toast(`Share failed: ${err?.message || "unknown error"}`);
+    } finally {
+      shareInFlight = false;
+    }
   });
   $("#poolSelectedBtn").addEventListener("click", () => {
     history.poolOpen = !history.poolOpen;
@@ -3331,7 +3363,10 @@ function renderHistorySelection() {
   all.indeterminate = on > 0 && on < visible.length;
   all.disabled = !visible.length;
   $("#selectAllLabel").textContent = n ? `${n} selected` : "Select all";
-  $("#exportHistoryBtn").disabled = !n && !visible.length;
+  const noneToExport = !n && !visible.length;
+  $("#exportHistoryBtn").disabled = noneToExport;
+  const shareHistBtn = $("#shareHistoryBtn");
+  if (shareHistBtn) shareHistBtn.disabled = noneToExport;
   $("#poolSelectedBtn").classList.toggle("hidden", n < 2);
   if (n < 2) history.poolOpen = false;
   renderHistoryPool();
@@ -3482,15 +3517,20 @@ async function openHistoryRecord(id) {
   toast(`Loaded ${item.name}`);
 }
 
-const fileName = (name) => name.replace(/[^a-zA-Z0-9_-]/g, "_");
+const fileName = (name) => name.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+$/, "") || "sample";
+let shareInFlight = false;
 
 async function triggerExport(kind) {
   if (!state.analysis) return;
+  const isShareKind = kind === "share-csv" || kind === "share-pdf";
+  if (isShareKind && shareInFlight) return;
   const { analysis, baseCanvas } = state;
   const sampleName = $("#sampleNameInput").value.trim() || "sample";
   const stem = fileName(sampleName);
   // The report keeps the name as typed. Only the file name is limited to safe characters.
   const meta = { ...recordMeta(), sampleName, created_at: state.saved?.created_at || analysis.created_at || null, spillover: analysis.params.spillover };
+  const isEst = !analysis.summary?.fluorescence && analysis.calibration?.scale_estimated === true;
+  if (isShareKind) shareInFlight = true;
   try {
     if (kind === "summary") {
       const csv = "\uFEFF" + buildSummaryCSV(analysis, meta);
@@ -3504,9 +3544,34 @@ async function triggerExport(kind) {
     } else if (kind === "pdf") {
       const blob = await buildPDFBlob(baseCanvas, analysis, meta);
       triggerDownload(blob, `${stem}_report.pdf`);
+    } else if (kind === "share-csv") {
+      const csv = "\uFEFF" + buildSummaryCSV(analysis, meta);
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const text = buildShareSummaryText(analysis, meta);
+      const res = await shareOrDownloadFile(blob, `${stem}_summary.csv`, { title: `CytoCount: ${sampleName}`, text });
+      if (res.method === "share") {
+        toast(isEst ? "Shared CSV (estimated concentration: grid not found)" : "Shared CSV");
+      } else if (res.method !== "cancelled") {
+        toast(isEst ? "Native share unavailable here; downloaded CSV (est)" : "Native share unavailable here; downloaded CSV");
+      }
+    } else if (kind === "share-pdf") {
+      const blob = await buildPDFBlob(baseCanvas, analysis, meta);
+      const text = buildShareSummaryText(analysis, meta);
+      const res = await shareOrDownloadFile(blob, `${stem}_report.pdf`, { title: `CytoCount Report: ${sampleName}`, text });
+      if (res.method === "share") {
+        toast(isEst ? "Shared PDF (estimated concentration: grid not found)" : "Shared PDF report");
+      } else if (res.method !== "cancelled") {
+        toast("Native share unavailable here; downloaded PDF report");
+      }
+    } else if (kind === "email") {
+      const { url } = buildEmailExport(analysis, meta);
+      openMailto(url);
+      toast(isEst ? "Opened email draft (estimated concentration: grid not found)" : "Opened email draft");
     }
   } catch (err) {
     toast(`Export failed: ${err?.message || "unknown error"}`);
+  } finally {
+    if (isShareKind) shareInFlight = false;
   }
 }
 

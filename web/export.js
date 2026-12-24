@@ -805,3 +805,198 @@ export function triggerDownload(blob, filename) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+const cleanInline = (v) => String(v ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+
+/** Plain-text concentration string suited for SMS, email, and lab notes. */
+export function formatConcPlain(v) {
+  if (!Number.isFinite(v) || v < 0) return "--";
+  if (v === 0) return "0";
+  if (v >= 1e5) return v.toExponential(2).replace("+", "");
+  return Math.round(v).toLocaleString("en-US");
+}
+
+/** Concise plain-text count summary for native share sheets and email bodies. */
+export function buildShareSummaryText(analysis, { sampleName = "Sample", project = "", operator = "", notes = "" } = {}) {
+  if (!analysis || !analysis.summary) return "";
+  const s = analysis.summary;
+  const f = s.fluorescence;
+  const cal = analysis.calibration || {};
+  const name = cleanInline(sampleName) || "Sample";
+  const lines = [`Sample: ${name}`];
+
+  if (f) {
+    const conc = f.scale_known ? `${formatConcPlain(s.concentration_per_ml)} cells/mL` : "Scale not set";
+    lines.push(`Concentration: ${conc} (${f.total} total cells)`);
+    for (const k of f.channels || []) {
+      const ch = f.by_channel?.[k];
+      if (!ch) continue;
+      lines.push(`${k}+: ${Number(ch.percent || 0).toFixed(1)}% (${ch.positive}/${f.total})`);
+    }
+    if (f.negative) {
+      lines.push(`Unlabeled: ${Number(f.negative.percent || 0).toFixed(1)}% (${f.negative.positive}/${f.total})`);
+    }
+  } else {
+    const eq = analysis.quality ? effectiveQuality(analysis) : null;
+    const est = eq ? eq.scaleEstimated : cal.scale_estimated === true;
+    const gray = isGrayscale(s);
+    const viab = viabilityOf(s);
+    const total = Number(s.included_total || 0);
+    const countDetail = total === 0
+      ? "(0 cells counted)"
+      : gray
+        ? `(${total} cells counted, grayscale)`
+        : `(${total} counted: ${s.included_live} live, ${s.included_dead} dead)`;
+    const concStr = `${formatConcPlain(s.concentration_per_ml)} cells/mL${est ? " (ESTIMATE - grid not found)" : ""}`;
+    lines.push(`Concentration: ${concStr} ${countDetail}`);
+    lines.push(`Viability: ${viab === null ? (gray ? "N/A (grayscale)" : "N/A") : `${viab.toFixed(1)}%`}`);
+    const chamberName = CHAMBERS[s.chamber_type]?.name || s.chamber_type || "Custom";
+    const depth = chamberDepth(s.chamber_type, s.custom_depth_mm);
+    const area = Number.isFinite(s.counted_area_mm2) && s.counted_area_mm2 > 0 ? `${s.counted_area_mm2.toFixed(3)} mm2` : "--";
+    lines.push(`Chamber: ${chamberName}${depth ? ` (${depth} mm)` : ""} | Dilution: ${s.dilution_factor ?? 1}x | Area: ${area}`);
+    const status = (eq?.status || analysis.quality?.qc_status || "pass").toUpperCase();
+    if (est) {
+      lines.push("QC: FAIL (grid not found; align scale before using concentration)");
+    } else if (eq?.warnings?.length) {
+      lines.push(`QC: ${status} (${cleanInline(eq.warnings[0])})`);
+    } else {
+      lines.push(`QC: ${status}`);
+    }
+    if (s.density_status === "high" && !lines[lines.length - 1].toLowerCase().includes("high density")) {
+      const unit = s.is_partial_grid || s.grid_mode === "free_fov" ? "mm2" : "sq";
+      lines.push(`Note: High density (${Math.round(s.mean_per_large_square || 0)}/${unit}); consider diluting.`);
+    }
+  }
+
+  const metaParts = [];
+  if (cleanInline(project)) metaParts.push(`Project: ${cleanInline(project)}`);
+  if (cleanInline(operator)) metaParts.push(`Operator: ${cleanInline(operator)}`);
+  if (metaParts.length) lines.push(metaParts.join(" | "));
+  const cleanNotes = cleanInline(notes);
+  if (cleanNotes) lines.push(`Notes: ${cleanNotes.length > 200 ? `${cleanNotes.slice(0, 197)}...` : cleanNotes}`);
+  return lines.join("\n");
+}
+
+/** Compact plain-text summary accompanying a shared History CSV. */
+export function buildHistoryShareText(records) {
+  const usable = (records || []).filter((r) => r && typeof r === "object");
+  if (!usable.length) return "";
+  const lines = [`CytoCount History (${usable.length} ${usable.length === 1 ? "count" : "counts"})`];
+  const preview = usable.slice(0, 5);
+  for (const r of preview) {
+    const a = r.analysis || {};
+    const s = a.summary || {};
+    const f = s.fluorescence;
+    const name = cleanInline(r.name || "Untitled");
+    if (f) {
+      const conc = f.scale_known ? `${formatConcPlain(s.concentration_per_ml)}/mL` : `${f.total} cells`;
+      lines.push(`- ${name}: ${conc}`);
+    } else {
+      const est = a.calibration?.scale_estimated === true ? " (est)" : "";
+      const viab = viabilityOf(s);
+      const vStr = viab === null ? "viab N/A" : `${viab.toFixed(1)}% viable`;
+      lines.push(`- ${name}: ${formatConcPlain(s.concentration_per_ml)}/mL${est}, ${vStr}`);
+    }
+  }
+  if (usable.length > preview.length) {
+    lines.push(`... and ${usable.length - preview.length} more in attached CSV`);
+  }
+  return lines.join("\n");
+}
+
+/** Build a safe mailto: URI, capping body length so mobile mail clients never drop it. */
+export function buildMailtoURL({ subject = "CytoCount", body = "", maxBodyChars = 1800 } = {}) {
+  const cleanSub = cleanInline(subject) || "CytoCount";
+  let safeBody = String(body ?? "").replace(/\r\n/g, "\n");
+  if (safeBody.length > maxBodyChars) {
+    const suffix = "\n...(truncated; use Share CSV for full file)";
+    safeBody = safeBody.slice(0, Math.max(0, maxBodyChars - suffix.length)).trimEnd() + suffix;
+  }
+  return `mailto:?subject=${encodeURIComponent(cleanSub)}&body=${encodeURIComponent(safeBody)}`;
+}
+
+/** Build email subject, body (human summary + Summary CSV), and mailto: URL for an open analysis. */
+export function buildEmailExport(analysis, meta = {}) {
+  const sampleName = cleanInline(meta.sampleName) || "Sample";
+  const subject = `CytoCount: ${sampleName}`;
+  const summary = buildShareSummaryText(analysis, meta);
+  const csv = buildSummaryCSV(analysis, meta).replace(/^\uFEFF/, "").trim();
+  const body = csv ? `${summary}\n\nSummary CSV:\n${csv}` : summary;
+  return { subject, body, url: buildMailtoURL({ subject, body }) };
+}
+
+/** Open a mailto: link via an anchor click so PWAs and SPAs never navigate away. */
+export function openMailto(url, doc = globalThis.document) {
+  if (!String(url).startsWith("mailto:")) throw new Error("Invalid mailto URL");
+  const a = doc.createElement("a");
+  a.href = url;
+  a.style.display = "none";
+  doc.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function tryCanShare(nav, payload) {
+  try {
+    return typeof nav?.canShare === "function" && Boolean(nav.canShare(payload));
+  } catch {
+    return false;
+  }
+}
+
+/** True when the current browser supports native Web Share with file attachments. */
+export function canShareFiles(nav = globalThis.navigator, filename = "cytocount.csv", mimeType = "text/csv") {
+  if (!nav || typeof nav.share !== "function" || typeof nav.canShare !== "function" || typeof File !== "function") {
+    return false;
+  }
+  const baseType = String(mimeType || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+  try {
+    const probe = new File(["a"], safeFilename(filename), { type: baseType });
+    return tryCanShare(nav, { files: [probe] });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Share a generated file via the OS Share Sheet (Messages, Mail, AirDrop, etc.) when supported,
+ * falling back cleanly to a direct file download on browsers without file-share support.
+ * Returns { method: "share" | "cancelled" | "download" | "download_fallback", filename }.
+ */
+export async function shareOrDownloadFile(
+  blob,
+  filename,
+  { title = "", text = "", nav = globalThis.navigator, download = triggerDownload } = {}
+) {
+  const safeName = safeFilename(filename);
+  const baseType = String(blob?.type || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+  if (nav && typeof nav.share === "function" && typeof nav.canShare === "function" && typeof File === "function") {
+    let file = null;
+    try {
+      file = new File([blob], safeName, { type: baseType });
+    } catch {
+      file = null;
+    }
+    if (file) {
+      const candidates = [];
+      if (title && text) candidates.push({ files: [file], title, text });
+      if (title) candidates.push({ files: [file], title });
+      candidates.push({ files: [file] });
+      const payload = candidates.find((p) => tryCanShare(nav, p));
+      if (payload) {
+        try {
+          await nav.share(payload);
+          return { method: "share", filename: safeName };
+        } catch (err) {
+          if (err?.name === "AbortError") {
+            return { method: "cancelled", filename: safeName };
+          }
+          download(blob, safeName);
+          return { method: "download_fallback", filename: safeName, error: err };
+        }
+      }
+    }
+  }
+  download(blob, safeName);
+  return { method: "download", filename: safeName };
+}

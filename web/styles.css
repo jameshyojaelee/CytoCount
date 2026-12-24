@@ -361,6 +361,11 @@ html, body {
 }
 .dropdown-item:hover { background: var(--control-bg); }
 .dropdown-item small { color: var(--text-secondary); font-size: 11px; }
+.dropdown-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
+}
 
 /* Main 2-Pane Layout */
 .workbench {
@@ -1346,7 +1351,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 #tab-results:not(.active) + .save-bar { display: none; }
 .save-bar .btn { margin: 0; border-radius: 10px; min-height: 38px; font-weight: 600; }
 #saveSampleBtn { flex: 1; }
-#copySummaryBtn { flex: 0 0 auto; padding-inline: 14px; font-weight: 500; }
+#copySummaryBtn, #shareSummaryBtn { flex: 0 0 auto; padding-inline: 14px; font-weight: 500; }
 .save-bar .btn:disabled { background: var(--control-bg); color: var(--text-secondary); opacity: 1; }
 
 /* Auto-save voice subrow */
@@ -1594,6 +1599,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   [data-mode="fluorescence"] .topbar-left { margin-right: max(0px, calc(104px - (100vw - 32px) / 4)); }
   [data-mode="fluorescence"] #demoDropdown .dropdown-menu { left: 75%; }
   .empty-actions .btn { font-size: 12px; padding-inline: 12px; }
+  .drawer-header .btn { padding-inline: 9px; font-size: 12px; }
+  .save-bar #copySummaryBtn, .save-bar #shareSummaryBtn { padding-inline: 12px; }
   .stage-pane { height: 45svh; }
   .empty-card p { max-width: 255px; font-size: 13px; }
   .stage-note { margin-top: 16px; font-size: 11px; }
@@ -1606,6 +1613,11 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 }
 @media (max-width: 360px) {
   :root { --gutter: 12px; }
+  .drawer { width: 100vw; border-left: none; }
+  .drawer-header { padding-inline: 12px; gap: 6px; }
+  .drawer-header h2 { font-size: 14px; }
+  .drawer-actions { gap: 4px; }
+  .drawer-header .btn { padding-inline: 7px; font-size: 11px; }
   .brand { gap: 4px; }
   .brand-title { font-size: 13px; }
   .seg-btn { padding-inline: 7px; }
@@ -1641,6 +1653,12 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 
   /* iOS zooms the page when a focused field is under 16px. */
   .text-input, .select-input, .chip-num-input, .sample-title-input { font-size: 16px; }
+  /* Show the sample name field as an obvious editable input when hover is unavailable. */
+  .sample-title-input {
+    background: var(--control-bg);
+    border-color: var(--border);
+    padding-inline: 8px;
+  }
   .chip-num-input { width: 72px; }
   .batch-row .chip-num-input { width: 60px; }
 

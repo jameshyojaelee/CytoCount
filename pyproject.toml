@@ -1,6 +1,6 @@
 [project]
 name = "cytocount"
-version = "2.7.1"
+version = "2.7.2"
 description = "Laboratory-grade automated hemocytometer cell counting & Trypan Blue viability engine, web lab app, and benchmark suite."
 readme = "README.md"
 license = { file = "LICENSE" }

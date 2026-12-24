@@ -1,6 +1,6 @@
 """CytoCount 2.7: On-device hemocytometer cell counting & viability engine."""
 
-__version__ = "2.7.1"
+__version__ = "2.7.2"
 
 from .counting import CountingEngine, pool_replicate_summaries
 from .detector import CellDetector
