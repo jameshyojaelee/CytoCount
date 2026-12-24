@@ -540,6 +540,61 @@ console.log(
   console.log("  30 s in place with tremor, flicker, and noise: 1 capture; next square: 1 capture");
 }
 
+// 9) AE exposure flicker invariance & dark eyepiece rim masking in computeFrameMotion
+{
+  const vigSlide = generateSyntheticSlide({
+    width: 640, height: 640, grid_mode: "single_square_1mm", numLive: 32, numDead: 8, vignette: true, seed: 314,
+  }).rgba;
+  const baseThumb = computeFrameSharpness(vigSlide, 640, 640).lumaThumb;
+  const flickerUp = exposeRGBA(vigSlide, 1.08);
+  const flickerDn = exposeRGBA(vigSlide, 0.92);
+  const upThumb = computeFrameSharpness(flickerUp, 640, 640).lumaThumb;
+  const dnThumb = computeFrameSharpness(flickerDn, 640, 640).lumaThumb;
+  const motionUp = computeFrameMotion(baseThumb, upThumb);
+  const motionDn = computeFrameMotion(baseThumb, dnThumb);
+  const motionSwing = computeFrameMotion(dnThumb, upThumb);
+  assert.ok(motionUp < 0.01, `Expected +8% AE flicker motion < 0.01, got ${motionUp.toFixed(5)}`);
+  assert.ok(motionDn < 0.01, `Expected -8% AE flicker motion < 0.01, got ${motionDn.toFixed(5)}`);
+  assert.ok(motionSwing < 0.012, `Expected +/-8% AE swing motion < 0.012, got ${motionSwing.toFixed(5)}`);
+
+  // Simulate slight dark eyepiece rim shift (4 px) while cells remain stationary
+  const rimJittered = new Uint8ClampedArray(vigSlide);
+  const cx = 320 + 4;
+  const cy = 320 - 3;
+  const maxR = 640 * 0.44;
+  for (let y = 0; y < 640; y++) {
+    for (let x = 0; x < 640; x++) {
+      if (Math.hypot(x - cx, y - cy) > maxR) {
+        const p = (y * 640 + x) << 2;
+        rimJittered[p] = 4;
+        rimJittered[p + 1] = 4;
+        rimJittered[p + 2] = 4;
+      }
+    }
+  }
+  const rimThumb = computeFrameSharpness(rimJittered, 640, 640).lumaThumb;
+  const rimMotion = computeFrameMotion(baseThumb, rimThumb);
+  assert.ok(rimMotion < 0.018, `Expected dark eyepiece rim jitter motion < 0.018, got ${rimMotion.toFixed(5)}`);
+
+  // Verify Auto-Snap still reaches "ready" cleanly under alternating +/-8% AE flicker
+  const aeMonitor = createAutoSnapMonitor({
+    minSharpness: 18, maxMotion: 0.018, stableFramesRequired: 4, burstCount: 3, cooldownMs: 1500,
+  });
+  let readyUnderAe = false;
+  const seq = [vigSlide, flickerUp, flickerDn, vigSlide, flickerUp, flickerDn, vigSlide, flickerUp, flickerDn];
+  for (let i = 0; i < seq.length; i++) {
+    const out = aeMonitor.pushFrame(seq[i], 640, 640, 5000 + i * 100);
+    if (out.status === "ready") {
+      readyUnderAe = true;
+      break;
+    }
+  }
+  assert.equal(readyUnderAe, true, "Auto-Snap must reach ready despite +/-8% AE exposure flicker");
+  console.log(
+    `  AE +/-8% flicker motion=${motionSwing.toFixed(5)}, rim jitter motion=${rimMotion.toFixed(5)}; Auto-Snap triggered cleanly`
+  );
+}
+
 // ---------- Test 3: pickSharpestFrame ----------
 
 console.log("\n=== Test 3: pickSharpestFrame ===");
@@ -754,6 +809,27 @@ console.log("\n=== Test 6: Registration, Gain Matching & Single-Frame Fallback =
     assert.deepEqual(count(three.rgba), count(base), `${name}: count differs from the sharp plane`);
   }
   console.log("  30 px shift, another scene, and 2 degree turn are rejected; fewer than 2 frames falls back");
+
+  // Partial-plane drop warning when fewer than half of the stack aligns (e.g. 2 of 5 planes)
+  const badRot = gaussianBlurRGBA(rotateRGBA(base, SIDE, SIDE, 2), SIDE, SIDE, 0.8);
+  const badShift = gaussianBlurRGBA(view(slide, 30, 4), SIDE, SIDE, 0.8);
+  const badScene = gaussianBlurRGBA(view(makeSlide(77, false), 3, 3), SIDE, SIDE, 0.8);
+  const partial5 = fuseFocusStack([badRot, base, soft, badShift, badScene], SIDE, SIDE);
+  assert.equal(partial5.fallback_single_frame, false);
+  assert.equal(partial5.frame_count, 2);
+  assert.equal(
+    partial5.warning,
+    "Only 2 of 5 focus planes aligned; hold steady or use single shot."
+  );
+  assert.equal(partial5.warning.includes("\u2014"), false, "Warning must not contain an em dash");
+
+  // Healthy majority alignment (3 of 5 planes) should not emit a warning
+  const soft2 = gaussianBlurRGBA(view(slide, -4, 4), SIDE, SIDE, 1.4);
+  const majority5 = fuseFocusStack([badRot, base, soft, soft2, badShift], SIDE, SIDE);
+  assert.equal(majority5.fallback_single_frame, false);
+  assert.equal(majority5.frame_count, 3);
+  assert.equal(majority5.warning, null);
+  console.log("  partial alignment (2 of 5) emits warning; majority alignment (3 of 5) stays clean");
 }
 
 console.log("\nALL TESTS PASSED!");

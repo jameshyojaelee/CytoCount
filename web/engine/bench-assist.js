@@ -106,8 +106,10 @@ export function formatConcentrationSpeech(concPerMl) {
 /**
  * Format a concise, calm bench-ready spoken summary for brightfield, pooled replicates,
  * or fluorescence counts. Zero em dashes, zero robotic jargon.
+ * When a brightfield capture has an estimated scale or failed QC, refuses to speak
+ * the guessed concentration as a confirmed result.
  */
-export function formatSpokenSummary({ sampleName, summary, poolSummary } = {}) {
+export function formatSpokenSummary({ sampleName, summary, poolSummary, calibration, quality } = {}) {
   const cleanName = sanitizeSpokenText(sampleName).replace(/\.+$/, "");
   const namePrefix = cleanName ? `${cleanName}.` : "";
 
@@ -170,6 +172,13 @@ export function formatSpokenSummary({ sampleName, summary, poolSummary } = {}) {
       parts.push(`${channelPhrases.join(", ")}.`);
     }
     return parts.filter(Boolean).join(" ");
+  }
+
+  // Never speak a guessed or QC-failed brightfield concentration as a confirmed reading.
+  const scaleEstimated = Boolean(calibration?.scale_estimated === true || summary.scale_estimated === true);
+  const qcFailed = quality?.qc_status === "fail" || summary.qc_status === "fail";
+  if (scaleEstimated || qcFailed) {
+    return [namePrefix, "Grid not found. Align scale before reading concentration."].filter(Boolean).join(" ");
   }
 
   // Standard brightfield readout
@@ -527,8 +536,9 @@ const NO_BLUE_CELL = "Tap a blue-stained dead cell (no blue cell found at tap)."
 const TOO_PALE = "This cell is too pale to calibrate from. Tap a darker blue dead cell.";
 const DARK_CONTRAST = -0.04; // same darkness test as cv-core.js
 const MIN_DEAD_TO_LIVE = 1.5; // b* units
-const LAB_B_LIMITS = [-11.0, -2.5];
-const BLUE_EXCESS_LIMITS = [0.015, 0.12];
+// Cap tightening so a single tap on an intensely stained dead cell never suppresses moderate dead cells on later slides.
+const LAB_B_LIMITS = [-6.5, -2.5];
+const BLUE_EXCESS_LIMITS = [0.015, 0.06];
 const DEFAULT_LAB_B = -4.5; // cv-core.js default threshold
 
 /** Inverse of rgbToLabSample for LAB values inside the sRGB gamut. Returns [r, g, b] in 0..1. */
@@ -621,6 +631,10 @@ function calibrationFeatures(cell, image) {
  * usable blue-stained cell. The tapped cell may be one that cv-core.js called live, because fixing that
  * is what calibration is for. `flatRGB` (or `tappedCell.flatRGB`) optionally gives the tapped core color
  * relative to the background; see calibrationFeatures for the other color sources.
+ *
+ * Profile contract: cv-core.js already performs per-channel local flat-field white balance, so saved
+ * profiles apply only `blue_lab_b_threshold` and `blue_excess_threshold` (matching app.js:profileParams),
+ * alongside diagnostic lamp metadata (`lamp_type`, `bg_rgb`).
  */
 export function calibrateMicroscopeProfile({
   name,
@@ -709,7 +723,6 @@ export function calibrateMicroscopeProfile({
     created_at: new Date().toISOString(),
     lamp_type: illuminant.lampType,
     bg_rgb: illuminant.bgRgb,
-    wb_gains: illuminant.wbGains,
     dead_lab_b: deadLabBRounded,
     live_lab_b: liveLabBRounded,
     blue_lab_b_threshold: blueLabBThreshold,

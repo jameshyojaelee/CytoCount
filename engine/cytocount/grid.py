@@ -21,6 +21,91 @@ from .models import (
 MAX_SUB_SQUARE_RATIO = 0.48
 # Typical width of the 1 mm square, as a fraction of the shorter image side, in a 10x photo
 TYPICAL_LARGE_SQUARE_RATIO = 0.75
+# Triple rulings mark 1 mm. Their outer lines lie this far from the middle one, as a fraction of the line pitch
+TRIPLE_SIDE = (0.065, 0.16)
+# A wide view of a 4 x 4 mm Fuchs-Rosenthal grid shows 250 um as little as this fraction of the field
+MIN_FULL_GRID_RATIO = 0.026
+# Lines further apart than this fraction of the view are too few to tell 0.25 mm from 1 mm
+ZOOMED_SPACING_RATIO = 0.34
+
+
+class RulingTrace:
+    """Course of one family of rulings (axis 0: vertical lines, axis 1: horizontal lines) through the photo.
+
+    A phone held to an eyepiece bends the rulings and makes them converge, by more than their own width over
+    the field. Every line of the family is described by one smooth map: the line crossing the image center row
+    (or column) at ``u`` lies at ``u + shift(t, u)``, where ``t`` runs along the line.
+    """
+
+    def __init__(self, axis: int, shape: Tuple[int, int], slope: float = 0.0):
+        self.axis = axis
+        self.length, self.width = shape if axis == 0 else shape[::-1]
+        self.half = 0.5 * min(shape)
+        self.coeffs = np.zeros(7)
+        self.coeffs[0] = slope * self.half
+
+    @property
+    def is_bent(self) -> bool:
+        """True if the lines converge or curve, as they do in a photo taken by hand through an eyepiece."""
+        return bool(np.any(self.coeffs[1:]))
+
+    @staticmethod
+    def basis(t: np.ndarray, x: np.ndarray) -> Tuple[np.ndarray, ...]:
+        """Tilt, convergence, and the bending terms of lens distortion. All vanish on the center row, t = 0."""
+        return t, t * x, t * t, t * t * x, t ** 3, t * x * x, t ** 3 * x
+
+    def normalize(self, along: np.ndarray, across: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        return (along - 0.5 * (self.length - 1)) / self.half, (across - 0.5 * (self.width - 1)) / self.half
+
+    def shift(self, along: np.ndarray, across: np.ndarray) -> np.ndarray:
+        return sum(c * f for c, f in zip(self.coeffs, self.basis(*self.normalize(along, across))) if c)
+
+    def to_photo(self, along: np.ndarray, across: np.ndarray) -> np.ndarray:
+        """Photo coordinate across the lines for straightened position ``across``."""
+        return across + self.shift(along, across)
+
+    def to_straight(self, along: np.ndarray, photo_across: np.ndarray) -> np.ndarray:
+        """Inverse of ``to_photo``; the map is close to the identity, so a few fixed-point steps suffice."""
+        across = photo_across
+        for _ in range(4):
+            across = photo_across - self.shift(along, across)
+        return across
+
+    def across_map(self) -> np.ndarray:
+        """``to_straight`` for every photo pixel [H, W]. The map is smooth, so it is interpolated from every 8th pixel."""
+        along, across = (np.arange(0, n + 8, 8, dtype=np.float32) for n in (self.length, self.width))
+        offset = self.to_straight(along[:, None], np.broadcast_to(across, (along.size, across.size))) - across
+        fine = [np.arange(n, dtype=np.float32) / 8.0 for n in (self.length, self.width)]
+        lo = [np.minimum(f.astype(np.intp), len(c) - 2) for f, c in zip(fine, (along, across))]
+        part = [(f - i).astype(np.float32) for f, i in zip(fine, lo)]
+        rows = offset[lo[0]] * (1.0 - part[0][:, None]) + offset[lo[0] + 1] * part[0][:, None]
+        full = rows[:, lo[1]] * (1.0 - part[1]) + rows[:, lo[1] + 1] * part[1] + np.arange(self.width, dtype=np.float32)
+        full = full.astype(np.float32)
+        return full if self.axis == 0 else full.T
+
+    def straighten(self, image: np.ndarray, step: int = 1, cval: float = 0.0) -> np.ndarray:
+        """Image with the lines of this family made exactly vertical, every ``step``-th row along them."""
+        source = image if self.axis == 0 else image.T
+        along = np.arange(0, self.length, step, dtype=np.float32)[:, None]
+        across = np.arange(self.width, dtype=np.float32)[None, :]
+        cols = np.broadcast_to(self.to_photo(along, across), (along.size, self.width))
+        return ndimage.map_coordinates(
+            source, [np.broadcast_to(along, cols.shape), cols], order=1, mode="constant", cval=cval
+        )
+
+
+@dataclass
+class RulingLayer:
+    """Everything needed to take the rulings out of any channel of the photo."""
+
+    traces: Tuple[RulingTrace, RulingTrace]
+    fov_mask: np.ndarray
+    pitch: float                  # distance between neighboring rulings, at most 250 um (working px)
+    across: List[np.ndarray]      # per axis: straightened position of every photo pixel
+    levels: List[np.ndarray]      # per axis: flat [H, W] indices of the pixels on its rulings
+    crossing: np.ndarray          # flat indices of the pixels where the lines themselves cross
+    near_crossing: np.ndarray     # ... and of those on a ruling a little way around the crossings
+    core_mask: np.ndarray         # bool [H, W] the lines themselves, without halos and enclosed channels
 
 
 @dataclass
@@ -29,6 +114,8 @@ class GridAnalysis:
     grid_mask: np.ndarray         # bool [H, W] detected ruling lines (working coords)
     inpainted_luma: np.ndarray    # float32 [H, W] flat_luma with ruling lines gently removed
     rotation_deg: float
+    rulings: Optional[RulingLayer] = None  # None without a detected ruling
+    large_areas: int = 0  # dark areas far larger than a cell, counted during cell detection
 
 
 class GridDetector:
@@ -44,72 +131,79 @@ class GridDetector:
         auto_deskew: bool = True,
         scale_factor: float = 1.0,
         chamber_type: ChamberType = ChamberType.NEUBAUER_IMPROVED,
+        min_px_per_um: float = 0.0,
     ) -> GridAnalysis:
+        """Calibrate, and separate the rulings from the cells.
+
+        At a working scale below ``min_px_per_um`` the caller only wants the scale, so the rulings stay in.
+        """
         h, w = flat_luma.shape
 
-        # Dark line contrast map: ruling lines are darker than flat-fielded background (~1.0)
-        # Also detect bright phase-contrast lines via abs deviation if dark lines aren't found
-        dark_dev = np.clip(1.0 - flat_luma, 0.0, 1.0) * fov_mask.astype(np.float32)
+        # Etched lines are dark. Metallic, phase-contrast and molded plastic lines are bright, or bright and
+        # dark side by side, so the deviation in either direction is kept as well.
+        fov_f = fov_mask.astype(np.float32)
+        dark_dev = np.clip(1.0 - flat_luma, 0.0, 1.0) * fov_f
+        bright_dev = np.clip(flat_luma - 1.0, 0.0, 1.0) * fov_f
+        any_dev = np.maximum(dark_dev, bright_dev)
 
         # 1) Estimate small tilt angle (-10..+10 deg) using directional projection variance
         rotation_deg = 0.0
         if auto_deskew:
             rotation_deg = GridDetector._estimate_tilt_angle(dark_dev, fov_mask)
-
-        # Rotate dark_dev if tilt is noticeable so line profiles are crisp
-        if abs(rotation_deg) >= 0.35:
-            work_dark = ndimage.rotate(dark_dev, -rotation_deg, reshape=False, order=1, mode="constant", cval=0.0)
-            work_fov = ndimage.rotate(fov_mask.astype(np.float32), -rotation_deg, reshape=False, order=0, mode="constant", cval=0.0) > 0.5
-        else:
+            if rotation_deg == 0.0:
+                rotation_deg = GridDetector._estimate_tilt_angle(any_dev, fov_mask)
+        if abs(rotation_deg) < 0.35:
             rotation_deg = 0.0
-            work_dark = dark_dev
-            work_fov = fov_mask
 
-        # 2) Detect continuous horizontal & vertical ruling lines
+        # 2) Follow both sets of rulings through the photo and detect them on the straightened image
         spec = chamber_type.spec
+        slope = float(np.tan(np.deg2rad(rotation_deg)))
+        traces: Optional[Tuple[RulingTrace, RulingTrace]] = (RulingTrace(0, (h, w), slope), RulingTrace(1, (h, w), -slope))
+        if auto_deskew and grid_mode != GridMode.FREE_FOV:  # a photo without a grid has nothing to follow
+            traces = tuple(GridDetector._trace_rulings(flat_luma, fov_mask, trace) for trace in traces)
         # Double lines are only 50 um apart, closer than the normal minimum separation in a 3x3 mm view
-        min_sep = {axis: max(4, n // 200) if spec.double_line_um else None for axis, n in ((1, h), (0, w))}
-        h_lines, h_strength = GridDetector._find_axis_lines(work_dark, work_fov, axis=1, min_sep=min_sep[1])
-        v_lines, v_strength = GridDetector._find_axis_lines(work_dark, work_fov, axis=0, min_sep=min_sep[0])
+        min_sep = [max(4, n // 200) if spec.double_line_um else None for n in (w, h)]
+        found = []
+        for axis in (0, 1):
+            fov_s = traces[axis].straighten(fov_f) > 0.5
+            dark, both = (
+                GridDetector._find_axis_lines(traces[axis].straighten(dev), fov_s, axis=0, min_sep=min_sep[axis])
+                for dev in (dark_dev, any_dev)
+            )
+            found.append(both if both[1] > 1.1 * dark[1] and len(both[0]) >= len(dark[0]) else dark)
+        (v_lines, v_strength), (h_lines, h_strength) = found
+        detected = ([float(x) for x in v_lines], [float(y) for y in h_lines])
+        confirmed: Tuple[List[float], List[float]] = ([], [])
         if not h_lines and not v_lines:
             # No ruling to be tilted: the angle came from cells or dust
-            rotation_deg, work_fov = 0.0, fov_mask
+            rotation_deg, traces = 0.0, None
 
-        # Build thin line mask in deskewed space (expanding across adjacent triple-ruling lines!)
-        grid_mask_rot = np.zeros((h, w), dtype=bool)
-        line_half_width = max(1, int(round(min(h, w) / 420.0)))
-        triple_search = max(4, int(round(min(h, w) / 140.0)))
-        for y in h_lines:
-            # Capture main line AND any closely spaced triple-ruling companion lines
-            y_lo = max(0, y - triple_search)
-            y_hi = min(h, y + triple_search + 1)
-            row_prof = np.mean(work_dark[y_lo:y_hi, :], axis=1)
-            peak_val = float(row_prof[y - y_lo])
-            for yy in range(y_lo, y_hi):
-                if abs(yy - y) <= line_half_width or row_prof[yy - y_lo] >= peak_val * 0.42:
-                    grid_mask_rot[max(0, yy - 1):min(h, yy + 2), :] = True
-        for x in v_lines:
-            x_lo = max(0, x - triple_search)
-            x_hi = min(w, x + triple_search + 1)
-            col_prof = np.mean(work_dark[:, x_lo:x_hi], axis=0)
-            peak_val = float(col_prof[x - x_lo])
-            for xx in range(x_lo, x_hi):
-                if abs(xx - x) <= line_half_width or col_prof[xx - x_lo] >= peak_val * 0.42:
-                    grid_mask_rot[:, max(0, xx - 1):min(w, xx + 2)] = True
-        grid_mask_rot &= work_fov
+        # Shorter side of the area that shows the slide; black borders around an eyepiece view do not count
+        ys, xs = np.nonzero(fov_mask)
+        view_dim = float(min(np.ptp(ys), np.ptp(xs)) + 1) if ys.size else float(min(h, w))
+        # Triple rulings are the 1 mm borders. Where they are resolved they settle the origin and the scale.
+        box: Optional[Tuple[float, float, float, float]] = None
+        if traces is not None and not spec.double_line_um and spec.ruling_um == (250.0,) and grid_mode in (
+            GridMode.SINGLE_SQUARE_1MM, GridMode.FULL_GRID_3MM
+        ):
+            smallest = 0.8 * MIN_FULL_GRID_RATIO * view_dim if grid_mode == GridMode.FULL_GRID_3MM else 0.06 * view_dim
+            gaps = [GridDetector._estimate_spacing(found, max(h, w), smallest=smallest) for found in (v_lines, h_lines)]
+            pitches = [g for g in gaps if g is not None]
+            lattices = [
+                GridDetector._lattice_lines(flat_luma, fov_mask, trace, min(pitches)) if pitches else None for trace in traces
+            ]
+            if all(lattice is not None for lattice in lattices):
+                box = GridDetector._box_between_triples(lattices, traces, fov_mask, grid_mode, chamber_type)
+            if box is not None:
+                # Tilt of the counting box itself, which on a distorted photo is not that of the whole field
+                v_lines, h_lines = ([float(c) for c in lattice[0]] for lattice in lattices)
+                confirmed = (v_lines, h_lines)
+                rotation_deg = box[3]
 
-        if abs(rotation_deg) >= 0.35:
-            grid_mask = ndimage.rotate(
-                grid_mask_rot.astype(np.float32),
-                rotation_deg,
-                reshape=False,
-                order=0,
-                mode="constant",
-                cval=0.0,
-            ) > 0.5
-            grid_mask &= fov_mask
+        if rotation_deg != 0.0:
+            work_fov = ndimage.rotate(fov_f, -rotation_deg, reshape=False, order=0, mode="constant", cval=0.0) > 0.5
         else:
-            grid_mask = grid_mask_rot
+            work_fov = fov_mask
 
         # Double rulings are measured between pair centers. The mask above still covers both lines.
         double_lines = False
@@ -117,8 +211,10 @@ class GridDetector:
             h_lines, v_lines, double_lines = GridDetector._merge_double_lines(h_lines, v_lines)
 
         # 3) Estimate spacing & px_per_micron
-        spacing_h = GridDetector._estimate_spacing(h_lines, h)
-        spacing_v = GridDetector._estimate_spacing(v_lines, w)
+        # In a wide view 250 um can be less than the usual minimum gap between two separate lines
+        wide_view = {"smallest": 0.8 * MIN_FULL_GRID_RATIO * view_dim} if grid_mode == GridMode.FULL_GRID_3MM else {}
+        spacing_h = GridDetector._estimate_spacing(h_lines, h, **wide_view)
+        spacing_v = GridDetector._estimate_spacing(v_lines, w, **wide_view)
         spacings = [s for s in (spacing_h, spacing_v) if s is not None]
         sub_spacing_work = float(np.median(spacings)) if spacings else None
 
@@ -141,11 +237,18 @@ class GridDetector:
                         f"{manual_px_per_micron:.4f} to {px_per_um_orig:.4f} px/um. If it was cropped instead, enter the scale."
                     )
             large_sq_work = (1000.0 * px_per_um_orig) * scale_factor
+        elif box is not None:
+            large_sq_work = box[2]
+            px_per_um_orig = (large_sq_work * inv_scale) / 1000.0
+            auto_detected = True
+            confidence = float(np.clip(0.5 * (h_strength + v_strength), 0.0, 1.0))
         elif sub_spacing_work is not None and len(h_lines) >= 2 and len(v_lines) >= 2:
             # Determine whether detected spacing is a 250um sub-square (4 per 1mm) or 1000um large square
             # In single_square_1mm mode, a 1mm large square spans ~55-95% of the FOV,
             # so 250um sub-squares span ~14-24% of min(h, w).
             min_dim = float(min(h, w))
+            if grid_mode == GridMode.FULL_GRID_3MM and view_dim < 0.72 * max(h, w):
+                min_dim = view_dim
             ratio = sub_spacing_work / min_dim
             if grid_mode == GridMode.CENTER_5X5_SUBSQUARES:
                 if double_lines:
@@ -204,8 +307,8 @@ class GridDetector:
                         # The two lines of one double line, or fine lines, could look the same
                         scale_warnings.append(GridDetector._ambiguous(250.0, (spec.double_line_um,)))
             elif grid_mode == GridMode.FULL_GRID_3MM:
-                if 0.05 <= ratio <= 0.14:
-                    # 250 um sub-squares inside 3x3 mm grid (12 per 3mm)
+                if MIN_FULL_GRID_RATIO <= ratio <= 0.14:
+                    # 250 um sub-squares inside a 3x3 mm grid (12 across) or a 4x4 mm one (16 across)
                     large_sq_work = sub_spacing_work * 4.0
                 else:
                     # 1000 um large squares (3 per 3mm)
@@ -227,13 +330,21 @@ class GridDetector:
             confidence = float(np.clip(0.5 * (h_strength + v_strength), 0.0, 1.0))
         else:
             # Sensible fallback based on grid mode & FOV bounds
-            ys, xs = np.where(fov_mask)
-            fov_span = float(min(ys.max() - ys.min() + 1, xs.max() - xs.min() + 1)) if ys.size else float(min(h, w))
+            fov_span = view_dim
             if grid_mode == GridMode.FULL_GRID_3MM:
                 large_sq_work = (fov_span * 0.90) / 3.0
             else:
                 large_sq_work = fov_span * 0.82
             px_per_um_orig = (large_sq_work * inv_scale) / 1000.0
+
+        # With only a few lines in view, nothing shows whether they are 0.25 mm or 1 mm apart
+        if (
+            auto_detected and manual_px_per_micron is None and box is None and not scale_warnings
+            and grid_mode == GridMode.SINGLE_SQUARE_1MM and ruling_um == (250.0,)
+            and (max(len(h_lines), len(v_lines)) <= 3 or sub_spacing_work > ZOOMED_SPACING_RATIO * view_dim)
+        ):
+            read_as = 1000.0 if large_sq_work < 1.5 * sub_spacing_work else 250.0
+            scale_warnings.append(GridDetector._ambiguous(read_as, (250.0 if read_as == 1000.0 else 1000.0,)))
 
         # Determine grid origin & total grid size in original pixels. The line positions are those of the
         # straightened image, so the origin is too; it is moved into the photo's own frame at the end.
@@ -245,7 +356,10 @@ class GridDetector:
         orig_w = w * inv_scale
         orig_h = h * inv_scale
 
-        if auto_detected and comb_squares:
+        if box is not None:
+            # Also with a scale entered by hand: the triple lines still show where the square starts
+            origin_x, origin_y = box[0] * inv_scale, box[1] * inv_scale
+        elif auto_detected and comb_squares:
             # Trusting the outermost line would shift every cell by a whole square if one line were missed
             origin_x = combs[0][0] * inv_scale if combs[0] else max(0.0, (orig_w - grid_w_orig) * 0.5)
             origin_y = combs[1][0] * inv_scale if combs[1] else max(0.0, (orig_h - grid_h_orig) * 0.5)
@@ -275,11 +389,12 @@ class GridDetector:
             origin_x = max(0.0, (orig_w - grid_w_orig) * 0.5)
             origin_y = max(0.0, (orig_h - grid_h_orig) * 0.5)
 
-        # 4) Gently inpaint thin ruling lines in flat_luma so dark lines don't cause false positives
-        if enable_suppression and np.any(grid_mask):
-            inpainted = GridDetector._inpaint_grid_lines(flat_luma, grid_mask)
-        else:
-            inpainted = flat_luma.copy()
+        # 4) Mark the rulings and take them out of flat_luma so they don't cause false positives
+        rulings, grid_mask = None, np.zeros((h, w), dtype=bool)
+        if traces is not None and px_per_um_orig * scale_factor >= min_px_per_um:
+            pitch = max(min([0.25 * large_sq_orig * scale_factor, *spacings]), 12.0)
+            rulings, grid_mask = GridDetector._find_rulings(flat_luma, fov_mask, traces, pitch, detected, confirmed)
+        inpainted = GridDetector.remove_rulings(flat_luma, rulings if enable_suppression else None)
 
         calibration = GridCalibration(
             px_per_micron=round(float(px_per_um_orig), 5),
@@ -309,6 +424,7 @@ class GridDetector:
             grid_mask=grid_mask,
             inpainted_luma=inpainted,
             rotation_deg=rotation_deg,
+            rulings=rulings,
         )
 
     @staticmethod
@@ -473,6 +589,421 @@ class GridDetector:
         return best_deg if best_score >= zero_score * 1.12 else 0.0
 
     @staticmethod
+    def _trace_rulings(flat_luma: np.ndarray, fov_mask: np.ndarray, trace: RulingTrace) -> RulingTrace:
+        """Follow the rulings of one axis through the photo. ``trace`` stays as it is if nothing better fits."""
+        axis = trace.axis
+        # Lines count by contrast, dark or bright. The clip keeps cells and dirt from dominating.
+        contrast = np.clip(np.abs(flat_luma - ndimage.gaussian_filter(flat_luma, 6.0)), 0.0, 0.3).astype(np.float32)
+        contrast *= fov_mask
+        fov = fov_mask.astype(np.float32)
+        seen = np.flatnonzero(fov_mask.any(axis=1 - axis))
+        if seen.size < 64:
+            return trace
+        n = int(np.clip(seen.size // 24, 8, 60))
+        edges = np.linspace(seen[0], seen[-1] + 1, n + 1)
+        centers = (0.5 * (edges[:-1] + edges[1:]))[:, None]
+        across = np.arange(trace.width, dtype=np.float32)[None, :]
+        rows_in = (edges[:-1, None] + (edges[1] - edges[0]) * (np.arange(8) + 0.5) / 8.0).ravel()[:, None]
+
+        def strips(sigma: float) -> np.ndarray:
+            """Mean contrast of each strip, sampled along the current course of the lines."""
+            cols = np.broadcast_to(trace.to_photo(rows_in, across), (rows_in.size, trace.width))
+            at = [np.broadcast_to(rows_in, cols.shape), cols]
+            values, weight = (
+                ndimage.map_coordinates(a if axis == 0 else a.T, at, order=1, mode="constant").reshape(n, 8, -1).sum(axis=1)
+                for a in (contrast, fov)
+            )
+            mean = np.where(weight >= 4.0, values / np.maximum(weight, 1.0), 0.0)
+            mean = np.clip(mean - ndimage.gaussian_filter1d(mean, 12.0, axis=1), 0.0, None)
+            return ndimage.gaussian_filter1d(mean, sigma, axis=1)
+
+        def sharpness(profiles: np.ndarray) -> float:
+            return float(np.sum(profiles.sum(axis=0) ** 2))
+
+        straight = trace.coeffs.copy()
+        start = sharpness(strips(1.0))
+        if start <= 0.0:
+            return trace
+
+        # 1) Tilt and convergence by direct search: the two axes of a photo taken at an angle tilt differently
+        t, x = trace.normalize(centers, across)
+        profiles = strips(4.0)[:, ::2]
+        index = np.broadcast_to(np.arange(n)[:, None], profiles.shape)
+
+        def moved(tilt: float, converge: float) -> float:
+            cols = np.broadcast_to(across[:, ::2] + tilt * t + converge * t * x[:, ::2], profiles.shape) * 0.5
+            return sharpness(ndimage.map_coordinates(profiles, [index, cols], order=1, mode="constant"))
+
+        reach = 0.05 * trace.half
+        options = [(moved(a, b) * (1.0 - 0.02 * (abs(a) + abs(b)) / reach), a, b)
+                   for a in np.linspace(-reach, reach, 17) for b in np.linspace(-0.6 * reach, 0.6 * reach, 7)]
+        _, tilt, converge = max(options)
+        trace.coeffs[0] += tilt
+        trace.coeffs[1] += converge
+
+        # 2) Local shifts of small blocks against the common profile, smoothed by the low-order map
+        block = max(48, int(0.2 * trace.half))
+        starts = np.arange(0, trace.width - block, block // 2)
+        window = np.hanning(block)
+        for search, sigma, terms in ((12, 2.5, 2), (10, 2.0, 4), (8, 1.5, 5), (6, 1.0, 7), (4, 1.0, 7), (3, 0.7, 7)):
+            profiles = strips(sigma)
+            common = profiles.mean(axis=0)
+            padded = np.pad(profiles, ((0, 0), (search, search)))
+            shifts = np.arange(-search, search + 1)
+            scores = np.stack([
+                np.stack([(padded[:, b + search + d:b + search + d + block] * common[b:b + block] * window).sum(axis=1) for b in starts], axis=1)
+                for d in shifts
+            ], axis=2)  # strip, block, shift
+            peak = scores.argmax(axis=2)
+            best = scores.max(axis=2)
+            gain = best - np.median(scores, axis=2)
+            inner = np.clip(peak, 1, shifts.size - 2)
+            grid_rows, grid_cols = np.indices(peak.shape)
+            left, mid, right = (scores[grid_rows, grid_cols, inner + d] for d in (-1, 0, 1))
+            bend = left - 2.0 * mid + right
+            fine = np.where(bend < 0.0, 0.5 * (left - right) / np.where(bend < 0.0, bend, 1.0), 0.0)
+            found = shifts[inner] + np.clip(fine, -0.5, 0.5)
+            weight = np.where((peak > 0) & (peak < shifts.size - 1), np.clip(gain, 0.0, None), 0.0)
+            if not weight.any():
+                break
+            weight = np.minimum(weight, np.percentile(weight[weight > 0.0], 90)).ravel()
+            bt, bx = trace.normalize(centers, starts[None, :] + 0.5 * block)
+            columns = np.column_stack([np.broadcast_to(f, found.shape).ravel() for f in trace.basis(bt, bx)[:terms]])
+            # The common profile fixes the lines only up to a shift that is the same in every strip
+            columns = np.column_stack([columns, np.ones(columns.shape[0]), np.broadcast_to(bx, found.shape).ravel()])
+            target = found.ravel()
+            robust = np.ones(target.size)
+            for _ in range(4):
+                w = np.sqrt(weight * robust)
+                ridge = 1e-3 * np.sqrt(np.sum(w * w)) * np.eye(columns.shape[1])
+                fit = np.linalg.lstsq(np.vstack([columns * w[:, None], ridge]), np.r_[target * w, np.zeros(len(ridge))], rcond=None)[0]
+                miss = np.abs(target - columns @ fit)
+                robust = 1.0 / np.maximum(1.0, miss / 1.0) ** 2
+            trace.coeffs[:terms] += fit[:terms]
+        if sharpness(strips(1.0)) < 1.03 * start:
+            trace.coeffs = straight
+        return trace
+
+    @staticmethod
+    def _extend(values: np.ndarray, valid: np.ndarray, axis: int) -> np.ndarray:
+        """Replace invalid entries by the last valid one before them along ``axis``, or else the next one after."""
+        n = values.shape[axis]
+        index = np.arange(n).reshape((-1, 1) if axis == 0 else (1, -1))
+        before = np.maximum.accumulate(np.where(valid, index, -1), axis=axis)
+        after = np.flip(np.minimum.accumulate(np.flip(np.where(valid, index, n), axis), axis=axis), axis)
+        return np.take_along_axis(values, np.where(before >= 0, before, np.where(after < n, after, 0)), axis=axis)
+
+    @staticmethod
+    def _axial_level(channel: np.ndarray, fov_mask: np.ndarray, trace: RulingTrace, pitch: float) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Brightness of the rulings relative to the background beside them, how much it scatters along the line
+        beyond the noise of the background, and the row spacing of both.
+
+        The median over one line pitch along the ruling is its typical level at each distance from its middle:
+        dark edges, bright grooves and halos alike. Cells cover too little of that length to change it, and
+        where a ruling ends the median drops back to the background.
+        """
+        reach = 0.5 * float(np.clip(pitch, 48.0, 180.0))
+        step = max(1, int(round(reach / 15.0)))
+        values = trace.straighten(channel, step)
+        seen = trace.straighten(fov_mask.astype(np.float32), step) > 0.99
+        # Outside the field of view, repeat the nearest visible pixel along the line
+        n = len(values)
+        values = GridDetector._extend(values, seen, axis=0)
+
+        half, every = int(round(reach / step)), 4
+        padded = np.pad(values, ((half, half + every), (0, 0)), mode="edge")
+        level, scatter = [], []
+        for i in range(0, n + every - 1, every):
+            window = padded[i:i + 2 * half + 1]
+            level.append(np.median(window, axis=0))
+            scatter.append(np.median(np.abs(window - level[-1]), axis=0) * 1.4826)
+        level = np.stack(level)
+        # Rulings take up less than half of any stretch one pitch wide. Smooth shading passes through the median
+        # unchanged, also at the rim of an eyepiece, where the last visible value is repeated outward.
+        visible = seen[np.minimum(np.arange(len(level)) * every, n - 1)]
+        coarse = GridDetector._extend(level, visible, axis=1)[:, ::3]
+        background = ndimage.median_filter(coarse, size=(1, max(3, int(pitch / 3.0) | 1)), mode="nearest")
+        fine, knots = np.arange(level.shape[1]), np.arange(0, level.shape[1], 3)
+        background = np.stack([np.interp(fine, knots, row) for row in background])
+        ratio = np.where(visible, np.clip(level / np.maximum(background, 0.1), 0.2, 1.8), 1.0).astype(np.float32)
+        scatter = np.stack(scatter) / np.maximum(background, 0.1)
+        off_line = np.abs(ratio - 1.0) < 0.03
+        noise = float(np.median(scatter[off_line])) if off_line.any() else 0.0
+        return ratio, np.maximum(scatter - 1.3 * noise, 0.0).astype(np.float32), float(step * every)
+
+    @staticmethod
+    def _find_rulings(
+        flat_luma: np.ndarray, fov_mask: np.ndarray, traces: Tuple[RulingTrace, RulingTrace], pitch: float,
+        lines: Tuple[List[float], List[float]], lattice: Tuple[List[float], List[float]],
+    ) -> Tuple[RulingLayer, np.ndarray]:
+        """Mark all pixels on rulings. The mask spans whole bands, with the channels inside triple lines.
+
+        Only bands around a detected line or a line of the confirmed ``lattice`` count, or those that cross a good
+        part of the view. The rim of an eyepiece also looks like a line where it runs along one of the axes.
+        """
+        h, w = flat_luma.shape
+        rows, cols = np.ogrid[:h, :w]
+        bands, cores, across = [], [], []
+        padded = np.pad(fov_mask, 1, constant_values=bool(fov_mask.all()))
+        interior = (ndimage.distance_transform_edt(padded)[1:-1, 1:-1] > 0.25 * pitch if not fov_mask.all() else fov_mask).astype(np.float32)
+        for trace, known, confirmed in zip(traces, lines, lattice):
+            ratio, _, step = GridDetector._axial_level(flat_luma, fov_mask, trace, pitch)
+            deviation = np.abs(ratio - 1.0)
+            line = deviation > 0.03
+            core = line & (deviation > 0.07)
+            # Shading along the rim of an eyepiece must not count, so lines have to show up away from it
+            inner = trace.straighten(interior, step=int(step))[:len(core)] > 0.5
+            rows_in = inner.sum(axis=0)
+            share = (core[:len(inner)] & inner).sum(axis=0) / np.maximum(rows_in, 1)
+            is_ruling = (share >= 0.35) & (rows_in >= 0.2 * len(core))
+            nearby = np.zeros(trace.width, dtype=bool)
+            for c in known:
+                nearby |= np.abs(np.arange(trace.width) - c) <= 0.3 * pitch
+            is_ruling |= nearby & (share >= 0.1) & (rows_in >= 3)
+            for c in confirmed:
+                is_ruling |= np.abs(np.arange(trace.width) - c) <= 0.3 * pitch
+            if confirmed:  # the next line on either side can lie so close to the rim that the interior has none of it
+                visible = trace.straighten(fov_mask.astype(np.float32), step=int(step))[:len(core)] > 0.5
+                share = (core[:len(visible)] & visible).sum(axis=0) / np.maximum(visible.sum(axis=0), 1)
+                for c in (min(confirmed) - pitch, max(confirmed) + pitch):
+                    is_ruling |= (np.abs(np.arange(trace.width) - c) <= 0.3 * pitch) & (share >= 0.5)
+            core &= is_ruling
+            # Shading is wider than a triple line, and does not alternate between dark and bright
+            wide = np.ones((1, max(5, int(0.25 * pitch))))
+            one_way = ndimage.binary_opening(ratio < 0.97, structure=wide) | ndimage.binary_opening(ratio > 1.03, structure=wide)
+            core &= ~(one_way & ndimage.binary_opening(line, structure=np.ones((1, max(5, int(0.45 * pitch))))))
+            band = ndimage.binary_dilation(core, structure=np.ones((1, 2 * max(2, int(0.06 * pitch)) + 1))) & line
+            band = ndimage.binary_closing(np.pad(band, ((0, 0), (40, 40))), structure=np.ones((1, 2 * int(0.05 * pitch) + 1)))[:, 40:-40]
+            band = ndimage.binary_dilation(band, structure=np.ones((5, 3)))  # lengthwise, to include the very ends
+            u = trace.across_map()
+            along = rows if trace.axis == 0 else cols
+            at = (
+                np.minimum(np.rint(along / step).astype(np.intp), len(ratio) - 1),
+                np.clip(np.rint(u), 0, trace.width - 1).astype(np.intp),
+            )
+            bands.append(band[at] & fov_mask)
+            cores.append(core[at] & fov_mask)
+            across.append(u)
+        disk = GridDetector._disk
+        crossing = ndimage.binary_dilation(cores[0] & cores[1], structure=disk(max(1, int(round(0.015 * pitch)))))
+        around = ndimage.binary_dilation(crossing, structure=disk(max(2, int(round(0.09 * pitch))))) & (bands[0] | bands[1])
+        layer = RulingLayer(
+            traces, fov_mask, pitch, across, [np.flatnonzero(b) for b in bands],
+            np.flatnonzero(crossing & fov_mask), np.flatnonzero(around & ~crossing), cores[0] | cores[1],
+        )
+        return layer, bands[0] | bands[1]
+
+    @staticmethod
+    def repeated_level(values: np.ndarray, layer: RulingLayer, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        """Typical value at the same place of the ruling pattern one to three squares further along each line.
+
+        The pattern repeats from square to square, crossings included, and cells do not. An object on a line is
+        therefore only what exceeds this level.
+        """
+        h, w = values.shape
+        near = ndimage.maximum_filter(values, size=3 + 2 * int(0.015 * layer.pitch))
+        out = np.zeros(rows.size)
+        for trace in layer.traces:
+            along, photo = (rows, cols) if trace.axis == 0 else (cols, rows)
+            across = trace.to_straight(along.astype(np.float64), photo.astype(np.float64))
+            samples = []
+            for k in (-3, -2, -1, 1, 2, 3):
+                there = along + k * layer.pitch
+                beside = trace.to_photo(there, across)
+                r, c = (there, beside) if trace.axis == 0 else (beside, there)
+                r, c = np.rint(r).astype(int), np.rint(c).astype(int)
+                valid = (r >= 0) & (r < h) & (c >= 0) & (c < w)
+                r, c = np.clip(r, 0, h - 1), np.clip(c, 0, w - 1)
+                samples.append(np.where(valid & layer.fov_mask[r, c], near[r, c], np.nan))
+            stack = np.sort(np.stack(samples), axis=0)  # NaN sorts last
+            count = np.isfinite(stack).sum(axis=0)
+            pick = np.maximum(count - 1, 0)
+            low, high = (np.take_along_axis(stack, i[None], axis=0)[0] for i in (pick // 2, (pick + 1) // 2))
+            out = np.maximum(out, np.where(count >= 2, 0.5 * (low + high), 0.0))
+        return out
+
+    @staticmethod
+    def _disk(radius: int) -> np.ndarray:
+        yy, xx = np.mgrid[-radius:radius + 1, -radius:radius + 1]
+        return xx * xx + yy * yy <= radius * radius
+
+    @staticmethod
+    def remove_rulings(channel: np.ndarray, layer: Optional[RulingLayer]) -> np.ndarray:
+        """Flat-fielded channel with the rulings divided out, which keeps the cells that lie on them.
+
+        An etched line dims whatever is on it, so at a crossing both lines apply. Molded and metallic lines do
+        not multiply there. If dividing by both leaves a pattern at the typical crossing, crossings are filled
+        with the background instead. What is left along a line is damped by its usual size along that line, so
+        a cell stands out against the residue of its own ruling.
+        """
+        if layer is None:
+            return channel.copy()
+        out = channel.copy()
+        flat = out.reshape(-1)
+        width = channel.shape[1]
+        damping = np.zeros(channel.size, dtype=np.float32)
+        on_band = np.zeros(channel.shape, dtype=bool)
+        for trace, across, pixels in zip(layer.traces, layer.across, layer.levels):
+            if not pixels.size:
+                continue
+            ratio, scatter, step = GridDetector._axial_level(channel, layer.fov_mask, trace, layer.pitch)
+            along = pixels // width if trace.axis == 0 else pixels % width
+            at = [along.astype(np.float32) / step, across.reshape(-1)[pixels]]
+            level = ndimage.map_coordinates(ratio, at, order=1, mode="nearest")
+            # The median flips from line to background a little beside the true end of a line. There, whichever
+            # of the levels before and after fits the pixel best applies.
+            around = np.stack([
+                ndimage.map_coordinates(ratio, [at[0] + d, at[1]], order=1, mode="nearest") for d in (-2.0, -1.0, 1.0, 2.0)
+            ])
+            ends = np.flatnonzero(np.ptp(around, axis=0) > 0.08)
+            if ends.size:
+                options = np.vstack([level[ends], around[:, ends]])
+                misfit = np.abs(flat[pixels[ends]] / options - 1.0)
+                level[ends] = options[misfit.argmin(axis=0), np.arange(ends.size)]
+            flat[pixels] /= level
+            damping[pixels] = np.maximum(damping[pixels], 2.0 * ndimage.map_coordinates(scatter, at, order=1, mode="nearest"))
+            on_band.reshape(-1)[pixels] = True
+        np.clip(out, 0.0, 2.0, out=out)
+        band = np.flatnonzero(on_band)
+        if not band.size:
+            return out
+        beside = (layer.fov_mask & ~on_band).astype(np.float32)
+        sigma = max(4.0, 0.09 * layer.pitch)
+        background = ndimage.gaussian_filter(channel * beside, sigma) / np.maximum(ndimage.gaussian_filter(beside, sigma), 1e-3)
+        background = np.where(background > 0.1, background, 1.0).astype(np.float32).reshape(-1)
+        if layer.crossing.size:
+            left_over = np.abs(flat[layer.crossing] - background[layer.crossing])
+            if np.percentile(left_over, 60) > 0.05:
+                flat[layer.crossing] = background[layer.crossing]
+                if layer.near_crossing.size:
+                    left_over = np.abs(flat[layer.near_crossing] - background[layer.near_crossing])
+                    damping[layer.near_crossing] = np.maximum(damping[layer.near_crossing], 1.2 * np.percentile(left_over, 75))
+        rest = flat[band] - background[band]
+        flat[band] = background[band] + np.sign(rest) * np.maximum(np.abs(rest) - damping[band], 0.0)
+        return out
+
+    @staticmethod
+    def _lattice_lines(
+        flat_luma: np.ndarray, fov_mask: np.ndarray, trace: RulingTrace, pitch: float
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Center, running number and triple flag of every ruling of one axis, or None without a regular lattice."""
+        luma = trace.straighten(flat_luma, step=3)
+        seen = trace.straighten(fov_mask.astype(np.float32), step=3) > 0.9
+        rows = seen.sum(axis=0)
+        width = int(pitch) | 1
+        background = ndimage.median_filter(np.where(seen, luma, 1.0), size=(1, width))
+        profile = (np.minimum(np.abs(luma - background), 0.2) * seen).sum(axis=0) / np.maximum(rows, 1)
+        profile = np.clip(profile - ndimage.median_filter(profile, size=width), 0.0, None)
+        # Smoothing over a triple line leaves one peak on its middle line
+        smooth = ndimage.gaussian_filter1d(profile, 0.08 * pitch)
+        peaks = np.flatnonzero(
+            (smooth == ndimage.maximum_filter1d(smooth, 2 * int(0.6 * pitch) + 1)) & (rows >= 0.2 * len(seen)) & (smooth > 0.0)
+        )
+        if peaks.size < 3:
+            return None
+        peaks = peaks[smooth[peaks] > 0.2 * np.percentile(smooth[peaks], 70)]
+
+        # Longest chain of evenly spaced lines. The step may drift by a few percent, as lenses distort.
+        best: List[Tuple[int, int]] = []
+        for first in range(len(peaks)):
+            chain, step = [(0, int(peaks[first]))], pitch
+            for c in peaks[first + 1:]:
+                gap = (c - chain[-1][1]) / step
+                k = int(round(gap))
+                if 1 <= k <= 2 and abs(gap - k) <= 0.14 * k:
+                    chain.append((chain[-1][0] + k, int(c)))
+                    step = 0.5 * step + 0.5 * (gap * step / k)
+            if len(chain) > len(best):
+                best = chain
+        if len(best) < 3:
+            return None
+        number, centers = (np.array(v) for v in zip(*best))
+        distance = np.abs(np.arange(profile.size)[None, :] - centers[:, None]) / pitch
+        beside = (distance > TRIPLE_SIDE[0]) & (distance < TRIPLE_SIDE[1])
+        center = distance < 0.045
+        ratio = (profile * beside).sum(axis=1) / beside.sum(axis=1) / np.maximum((profile * center).sum(axis=1) / center.sum(axis=1), 1e-6)
+        return centers.astype(np.float64), number, ratio > 0.62
+
+    @staticmethod
+    def _border_positions(
+        lattice: Tuple[np.ndarray, np.ndarray, np.ndarray], chamber_type: ChamberType
+    ) -> Optional[np.ndarray]:
+        """Straightened positions of all 1 mm borders of one axis, including one beyond either end of the view."""
+        centers, number, triple = lattice
+        marked = number[triple]
+        if not marked.size or triple.mean() > 0.6:
+            return None
+        per_mm = 4
+        if chamber_type == ChamberType.NEUBAUER_IMPROVED:
+            # 250 um lines in the corner squares, 200 um in the central one
+            gaps = np.diff(marked)
+            if not np.isin(gaps, (4, 5)).any():
+                return None
+            per_mm = 5 if (gaps == 5).sum() > (gaps == 4).sum() else 4
+        votes = np.bincount(marked % per_mm, minlength=per_mm)
+        phase = int(votes.argmax())
+        if votes[phase] < 0.6 * marked.size:
+            return None
+        curve = np.polyfit(number, centers, 2 if number.size >= 5 else 1)
+        borders = []
+        for n in range(int(number[0]) - per_mm, int(number[-1]) + per_mm + 1):
+            if n % per_mm == phase:
+                hit = np.flatnonzero(number == n)
+                borders.append(centers[hit[0]] if hit.size else np.polyval(curve, n))
+        return np.array(borders)
+
+    @staticmethod
+    def _photo_point(traces: Tuple[RulingTrace, RulingTrace], u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Where the vertical line ``u`` and the horizontal line ``v`` cross in the photo."""
+        x, y = u, v
+        for _ in range(6):
+            x, y = traces[0].to_photo(y, u), traces[1].to_photo(x, v)
+        return x, y
+
+    @staticmethod
+    def _box_between_triples(
+        lattices: List[Tuple[np.ndarray, np.ndarray, np.ndarray]],
+        traces: Tuple[RulingTrace, RulingTrace],
+        fov_mask: np.ndarray,
+        grid_mode: GridMode,
+        chamber_type: ChamberType,
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """The counting box between triple lines: x and y of its corner in the straightened image, 1 mm in
+        working px, and its tilt. The best visible box wins, then the most central one."""
+        borders = [GridDetector._border_positions(lattice, chamber_type) for lattice in lattices]
+        squares = 3 if grid_mode == GridMode.FULL_GRID_3MM else 1
+        if any(b is None or len(b) <= squares for b in borders):
+            return None
+        h, w = fov_mask.shape
+        ys, xs = np.nonzero(fov_mask)
+        middle = (xs.mean(), ys.mean())
+        f = (np.arange(30) + 0.5) / 30.0
+        best = None
+        for i in range(len(borders[0]) - squares):
+            for j in range(len(borders[1]) - squares):
+                u0, u1, v0, v1 = borders[0][i], borders[0][i + squares], borders[1][j], borders[1][j + squares]
+                x, y = GridDetector._photo_point(traces, *np.meshgrid(u0 + f * (u1 - u0), v0 + f * (v1 - v0)))
+                c, r = np.rint(x).astype(int), np.rint(y).astype(int)
+                inside = (c >= 0) & (c < w) & (r >= 0) & (r < h)
+                visible = float(np.mean(inside & fov_mask[np.clip(r, 0, h - 1), np.clip(c, 0, w - 1)]))
+                key = (round(min(visible, 0.98) * 25.0), -float(np.hypot(x.mean() - middle[0], y.mean() - middle[1])))
+                if best is None or key > best[0]:
+                    best = (key, (u0, u1, v0, v1))
+        x, y = GridDetector._photo_point(traces, best[1][0:2] * np.ones((2, 2)), np.array(best[1][2:4])[:, None] * np.ones((2, 2)))
+        # Mean side lengths and direction of the four-cornered outline
+        across = np.array([(x[:, 1] - x[:, 0]).mean(), (y[:, 1] - y[:, 0]).mean()])
+        down = np.array([(x[1] - x[0]).mean(), (y[1] - y[0]).mean()])
+        side = 0.5 * float(np.hypot(*across) + np.hypot(*down))
+        if side < 8.0 or abs(np.hypot(*across) / np.hypot(*down) - 1.0) > 0.12:
+            return None
+        tilt = float(np.rad2deg(0.5 * (np.arctan2(-across[1], across[0]) + np.arctan2(down[0], down[1]))))
+        tilt = round(tilt, 2) if abs(tilt) >= 0.35 else 0.0
+        # Into the image straightened by the tilt, where the calibration is worked out
+        cx, cy = 0.5 * (w - 1), 0.5 * (h - 1)
+        dx, dy = rotate_offset(float(x.mean()) - cx, float(y.mean()) - cy, -tilt)
+        return cx + dx - 0.5 * side, cy + dy - 0.5 * side, side / squares, tilt
+
+    @staticmethod
     def _find_axis_lines(
         dark_dev: np.ndarray,
         fov_mask: np.ndarray,
@@ -539,13 +1070,13 @@ class GridDetector:
         return lines, strength
 
     @staticmethod
-    def _estimate_spacing(lines: List[float], dim: int) -> Optional[float]:
+    def _estimate_spacing(lines: List[float], dim: int, smallest: Optional[float] = None) -> Optional[float]:
         """Estimate dominant regular spacing between detected grid lines."""
         if len(lines) < 2:
             return None
         diffs = np.diff(sorted(lines)).astype(np.float64)
         # Filter out tiny triple-line micro-gaps (< 3% of dim) and huge gaps (> 95% of dim)
-        valid = diffs[(diffs >= dim * 0.035) & (diffs <= dim * 0.92)]
+        valid = diffs[(diffs >= (dim * 0.035 if smallest is None else smallest)) & (diffs <= dim * 0.92)]
         if valid.size == 0:
             return None
         # Cluster around the most consistent spacing (mode via pairwise proximity)
@@ -779,22 +1310,3 @@ class GridDetector:
         if before:
             return last - size
         return first if after else None
-
-    @staticmethod
-    def _inpaint_grid_lines(flat_luma: np.ndarray, grid_mask: np.ndarray) -> np.ndarray:
-        """Replace thin dark ruling-line pixels with local non-grid background estimate."""
-        # Only inpaint pixels that are actually darker than background (ruling lines),
-        # preserving bright refractile live cells that overlap a grid line!
-        target = grid_mask & (flat_luma < 0.96)
-        if not np.any(target):
-            return flat_luma.copy()
-
-        valid = (~grid_mask).astype(np.float32)
-        num = ndimage.gaussian_filter(flat_luma * valid, sigma=3.5)
-        den = np.maximum(ndimage.gaussian_filter(valid, sigma=3.5), 1e-4)
-        bg_fill = num / den
-
-        out = flat_luma.copy()
-        # Gently lift dark ruling-line pixels toward local background
-        out[target] = np.maximum(flat_luma[target], bg_fill[target])
-        return out

@@ -270,6 +270,52 @@ test("formatSpokenSummary formats brightfield, grayscale, pooled, and fluorescen
   assertNoEmDash(sanitized, "sanitized summary");
 });
 
+test("formatSpokenSummary refuses guessed concentration when scale_estimated or qc_status is fail", () => {
+  const guessed = {
+    concentration_per_ml: 1420000,
+    viability_percent: 94.2,
+    included_total: 55,
+    viability_available: true,
+  };
+
+  const estWithName = formatSpokenSummary({
+    sampleName: "HEK P4 02",
+    summary: guessed,
+    calibration: { scale_estimated: true },
+    quality: { qc_status: "fail" },
+  });
+  assert.equal(estWithName, "HEK P4 02. Grid not found. Align scale before reading concentration.");
+  assert.equal(estWithName.includes("1.42"), false);
+  assert.equal(estWithName.includes("million"), false);
+  assertNoEmDash(estWithName, "estimated scale summary");
+
+  const estNoName = formatSpokenSummary({
+    summary: guessed,
+    calibration: { scale_estimated: true },
+    quality: { qc_status: "warn" },
+  });
+  assert.equal(estNoName, "Grid not found. Align scale before reading concentration.");
+  assertNoEmDash(estNoName, "estimated scale no name");
+
+  const qcFail = formatSpokenSummary({
+    sampleName: "Blurry slide",
+    summary: guessed,
+    calibration: { scale_estimated: false },
+    quality: { qc_status: "fail" },
+  });
+  assert.equal(qcFail, "Blurry slide. Grid not found. Align scale before reading concentration.");
+  assert.equal(qcFail.includes("1.42"), false);
+  assertNoEmDash(qcFail, "qc fail summary");
+
+  const ok = formatSpokenSummary({
+    sampleName: "HEK P4 02",
+    summary: guessed,
+    calibration: { scale_estimated: false },
+    quality: { qc_status: "pass" },
+  });
+  assert.equal(ok, "HEK P4 02. 1.42 million per mil, 94 percent viable, 55 cells.");
+});
+
 test("createSpeechAnnouncer is a safe no-op in Node and cancels stale utterances when active", () => {
   // Safe no-op in Node without globalThis.speechSynthesis
   const nodeAnnouncer = createSpeechAnnouncer();
@@ -465,20 +511,23 @@ test("Warm Yellow Halogen (3200 K) vs Cool LED (6500 K) illuminant & calibration
   assertNoEmDash(halProfile.summary_text, "halogen summary_text");
   assertNoEmDash(ledProfile.summary_text, "cool LED summary_text");
 
-  // Thresholds must be within safe clamps and distinctly tailored to each lamp
-  assert.ok(halProfile.blue_lab_b_threshold >= -18.0 && halProfile.blue_lab_b_threshold <= -1.0);
-  assert.ok(ledProfile.blue_lab_b_threshold >= -18.0 && ledProfile.blue_lab_b_threshold <= -1.0);
-  assert.ok(halProfile.blue_excess_threshold >= 0.01 && halProfile.blue_excess_threshold <= 0.25);
-  assert.ok(ledProfile.blue_excess_threshold >= 0.01 && ledProfile.blue_excess_threshold <= 0.25);
+  // Thresholds must obey tightening caps and remain distinctly tailored to each lamp
+  assert.equal("wb_gains" in halProfile, false, "profile must not carry unused wb_gains");
+  assert.equal("wb_gains" in ledProfile, false, "profile must not carry unused wb_gains");
+  assert.ok(halProfile.blue_lab_b_threshold >= -6.5 && halProfile.blue_lab_b_threshold <= -2.5);
+  assert.ok(ledProfile.blue_lab_b_threshold >= -6.5 && ledProfile.blue_lab_b_threshold <= -2.5);
+  assert.ok(halProfile.blue_excess_threshold >= 0.015 && halProfile.blue_excess_threshold <= 0.06);
+  assert.ok(ledProfile.blue_excess_threshold >= 0.015 && ledProfile.blue_excess_threshold <= 0.06);
   assert.ok(
-    Math.abs(halProfile.blue_lab_b_threshold - ledProfile.blue_lab_b_threshold) > 4.0,
+    ledProfile.blue_lab_b_threshold < halProfile.blue_lab_b_threshold &&
+      Math.abs(halProfile.blue_lab_b_threshold - ledProfile.blue_lab_b_threshold) > 1.0,
     `Expected distinct thresholds between lamps, got halogen=${halProfile.blue_lab_b_threshold} vs led=${ledProfile.blue_lab_b_threshold}`
   );
 
   // Verify 100% live vs dead separation on BOTH slides using each calibrated profile!
-  const verifySeparation = (slide, profile) => {
+  const verifySeparation = (slide, profile, illum) => {
     for (const c of slide.cells) {
-      const m = sampleWhiteBalancedCellCore(slide.rgba, slide.width, slide.height, c, profile.wb_gains);
+      const m = sampleWhiteBalancedCellCore(slide.rgba, slide.width, slide.height, c, illum.wbGains);
       const predDead =
         m.lab_b <= profile.blue_lab_b_threshold &&
         m.blue_excess >= profile.blue_excess_threshold;
@@ -491,8 +540,8 @@ test("Warm Yellow Halogen (3200 K) vs Cool LED (6500 K) illuminant & calibration
     }
   };
 
-  verifySeparation(halogenSlide, halProfile);
-  verifySeparation(coolLedSlide, ledProfile);
+  verifySeparation(halogenSlide, halProfile, halIllum);
+  verifySeparation(coolLedSlide, ledProfile, ledIllum);
 
   // Confirm clean JSON serializability
   const roundTripped = JSON.parse(JSON.stringify(halProfile));
@@ -605,7 +654,8 @@ test("calibrated thresholds keep pale dead cells when cv-core.js re-counts the s
   const profile = calibrateMicroscopeProfile({ rgba, width: w, height: w, tappedCell: darkest, cells: first.cells });
   assert.equal(profile.valid, true);
   assert.ok(darkest.lab_b < -20, `Setup: expected a very dark tap, got b* ${darkest.lab_b}`);
-  assert.ok(profile.blue_lab_b_threshold >= -11 && profile.blue_lab_b_threshold <= -2.5);
+  assert.ok(profile.blue_lab_b_threshold >= -6.5 && profile.blue_lab_b_threshold <= -2.5);
+  assert.ok(profile.blue_excess_threshold >= 0.015 && profile.blue_excess_threshold <= 0.06);
 
   const again = analyze({
     blue_lab_b_threshold: profile.blue_lab_b_threshold, blue_excess_threshold: profile.blue_excess_threshold,
@@ -617,6 +667,47 @@ test("calibrated thresholds keep pale dead cells when cv-core.js re-counts the s
   assert.ok(called(again, false) >= 0.9 * deadCells.length);
   assert.equal(called(again, true), 0, "no live cell may be called dead");
   console.log(`  tap b* ${darkest.lab_b} gives threshold ${profile.blue_lab_b_threshold}; ${called(again, false)}/${deadCells.length} dead found`);
+});
+
+test("single-tap dark dead cell calibration caps tightening to preserve moderate dead-cell recall", () => {
+  const liveCluster = [1, 2, 3, 4, 5].map((id) => ({
+    id, x: id * 40, y: 80, radius_px: 8, lab_b: -0.2, blue_excess: 0.005, core_contrast: 0.14,
+  }));
+  const veryDarkTap = {
+    id: 99, x: 160, y: 160, radius_px: 8, lab_b: -28.0, blue_excess: 0.25, core_contrast: -0.62,
+  };
+  const profile = calibrateMicroscopeProfile({
+    name: "Dark tap cap check",
+    tappedCell: veryDarkTap,
+    cells: liveCluster,
+  });
+  assert.equal(profile.valid, true);
+  assert.equal("wb_gains" in profile, false);
+  assert.ok(
+    profile.blue_lab_b_threshold >= -6.5,
+    `Expected blue_lab_b_threshold >= -6.5, got ${profile.blue_lab_b_threshold}`
+  );
+  assert.ok(
+    profile.blue_excess_threshold <= 0.06,
+    `Expected blue_excess_threshold <= 0.06, got ${profile.blue_excess_threshold}`
+  );
+
+  // Moderate dead cells on subsequent slides must still be recalled
+  const moderateDead = { lab_b: -8.5, blue_excess: 0.08 };
+  assert.equal(
+    moderateDead.lab_b <= profile.blue_lab_b_threshold &&
+      moderateDead.blue_excess >= profile.blue_excess_threshold,
+    true,
+    "Moderate dead cell must still classify as dead after a very dark calibration tap"
+  );
+  // Live cells must still stay live
+  const typicalLive = { lab_b: -1.0, blue_excess: 0.01 };
+  assert.equal(
+    typicalLive.lab_b <= profile.blue_lab_b_threshold &&
+      typicalLive.blue_excess >= profile.blue_excess_threshold,
+    false,
+    "Typical live cell must remain live"
+  );
 });
 
 // ---------- Test 3: Profile Storage CRUD Round-Trip ----------
@@ -634,11 +725,10 @@ test("load/save/deleteMicroscopeProfile CRUD round-trip with mock storage", () =
     created_at: "2026-12-22T10:00:00.000Z",
     lamp_type: "Warm halogen",
     bg_rgb: [230, 212, 168],
-    wb_gains: [0.9246, 1.0031, 1.2658],
     dead_lab_b: -7.5,
     live_lab_b: 0.1,
     blue_lab_b_threshold: -4.08,
-    blue_excess_threshold: 0.062,
+    blue_excess_threshold: 0.055,
     summary_text: "Warm halogen calibrated. Dead b* -7.5, live b* 0.1, threshold -4.08.",
   };
   const p2 = {
@@ -647,12 +737,11 @@ test("load/save/deleteMicroscopeProfile CRUD round-trip with mock storage", () =
     created_at: "2026-12-22T10:05:00.000Z",
     lamp_type: "Cool LED",
     bg_rgb: [195, 212, 232],
-    wb_gains: [1.0761, 0.9898, 0.9044],
     dead_lab_b: -24.1,
     live_lab_b: -0.3,
-    blue_lab_b_threshold: -13.39,
-    blue_excess_threshold: 0.195,
-    summary_text: "Cool LED calibrated. Dead b* -24.1, live b* -0.3, threshold -13.39.",
+    blue_lab_b_threshold: -6.5,
+    blue_excess_threshold: 0.06,
+    summary_text: "Cool LED calibrated. Dead b* -24.1, live b* -0.3, threshold -6.5.",
   };
 
   saveMicroscopeProfile(p1, storage);

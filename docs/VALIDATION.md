@@ -2,9 +2,11 @@
 
 **Status:** CytoCount `v2.6.0` has been evaluated against **114 real Thermo Fisher Countess 3 FL brightfield captures** (68,532 cells) and **62 held-out multi-channel fluorescence captures** (82 channels, 41,730 cells), plus **80 synthetic slides** in an ISO 20391-2-style in-silico study and an **8-scenario synthetic benchmark**. No paired wet-lab comparison against manual hemocytometer counting has been completed yet, and Countess 3 FL is treated as a commercial reference comparator rather than human ground truth. This document makes no claim of ISO 20391-2 conformity or clinical equivalence to any instrument.
 
+**Changes in `v2.7.0`** include bipolar and triple-line ruling suppression, QC warnings for ambiguous scale, ruling overlap and poor off-grid focus, and two-tap scale calibration for gloved use in the web app. The results below apply to `v2.6.0`. They do not measure the accuracy of these changes.
+
 ## Headline results (`v2.6.0`)
 
-- **Real Countess 3 FL brightfield (114 captures, true `1.1481 px/µm` optical scale, default settings):** `r = 0.998`, `R² = 0.996`, Lin's `ρc = 0.998`, Bland-Altman bias `+2.0%` (parametric 95% LoA `-8.7%` to `+12.7%`; empirical 2.5 to 97.5% limits `-8.6%` to `+12.5%`), MAPE `4.4%`, per-cell `F1 = 91.7%` (`90.9%` precision, `92.7%` recall). On the 64 held-out dates: `r = 1.000`, `R² = 0.999`, `ρc = 0.999`, bias `+3.3%`, `F1 = 91.6%` (micro-F1 `92.6%`).
+- **Real Countess 3 FL brightfield (114 grayscale captures, Python only, unruled `FREE_FOV`, fixed `1.1481 px/µm`):** `r = 0.998`, `R² = 0.996`, Lin's `ρc = 0.998`, Bland-Altman bias `+2.0%` (parametric 95% LoA `-8.7%` to `+12.7%`; empirical 2.5 to 97.5% limits `-8.6%` to `+12.5%`), MAPE `4.4%`, per-cell `F1 = 91.7%` (`90.9%` precision, `92.7%` recall). On the 64 held-out dates: `r = 1.000`, `R² = 0.999`, `ρc = 0.999`, bias `+3.3%`, `F1 = 91.6%` (micro-F1 `92.6%`).
 - **Real Countess 3 FL fluorescence (62 held-out captures, 82 channels: 62 CFP, 12 RFP, 8 GFP; 41,730 cells):** Conditional on Countess brightfield centroids and radii, Python achieves per-cell `F1 = 95.7%` (`R² = 0.976`, MAE `3.5 pp`), and JS achieves `F1 = 94.0%` (MAE `4.2 pp`, bias `+0.9 pp`). Running CytoCount's own brightfield detector end-to-end into JS fluorescence yields MAE `7.5 pp`.
 - **In-silico dilution & viability (80 synthetic slides, Python):** Dilution `R² = 0.9996`, OLS slope `0.992 [0.980, 1.002]`, WLS `1/x` slope `0.994`, PI `0.104 [0.037, 0.225]`, viability `R² = 0.9998` (MAE `0.26 pp`, max error `1.28 pp`), baseline `F1 = 99.7%`, and algorithm CV `< 10%` at every density (all three project targets met).
 - **Remaining weak spots:** Heavy defocus (`σ = 1.8 px`) drops synthetic recovery to `80%` (`F1 = 88.9%`), very small cells (`8 µm` at 4× `3×3` magnification) still miss live cells and trigger a low-pixel viability warning, and single-square counts at low density are dominated by Poisson sampling noise (`44.7%` at 5 cells/square).
@@ -32,6 +34,12 @@ Outputs go to `engine/benchmarks/results/` and `engine/benchmarks/countess_resul
 ## Part 1: Real Countess 3 FL brightfield concordance
 
 Engine hash `a6f9ba2fa61b` (`v2.6.0`), evaluated at the true optical scale (`1.1481 px/µm`, `2592×1944`, `2.26 × 1.69 mm`, `0.3823 µL` at `0.1 mm` depth = `2,616 cells/mL` per count).
+
+**Scope of the 114-capture comparison**
+
+- The [Python benchmark](../engine/benchmarks/countess_validation.py) used unruled `FREE_FOV` images at a fixed `1.1481 px/µm`, with grid suppression and deskew both off. This tests segmentation at a supplied scale. It gives no estimate of hemocytometer calibration error.
+- Brightfield captures were monochrome grayscale. They cannot test Trypan Blue viability. Part 2 evaluates fluorescence positivity separately.
+- The brightfield statistics are Python-only. JS and Swift brightfield parity checks use synthetic slides and local bench fixtures. Those checks do not establish equivalent performance on the 114 captures.
 
 **Important caveats:**
 - Countess 3 FL is a reference comparator, not human ground truth.

@@ -201,7 +201,7 @@ public struct DetectionParams: Codable, Equatable, Sendable {
         return chamberType.depthMm
     }
 
-    /// Longest side in pixels actually used. A 3×3 grid spreads the same photo over nine times the area, so
+    /// Base working limit before the single-square eyepiece adjustment. A 3×3 grid spreads the same photo over nine times the area, so
     /// its cells need more pixels to be resolved. A limit set below the default is respected.
     public var effectiveMaxProcessingDim: Int {
         gridMode == .fullGrid3mm && maxProcessingDim >= 1280 ? max(maxProcessingDim, 2048) : maxProcessingDim

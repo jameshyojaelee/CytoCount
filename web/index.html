@@ -155,6 +155,18 @@
             </div>
           </div>
 
+          <div class="two-tap-bar hidden bf-only" id="twoTapBar" role="region" aria-label="2-Tap Scale calibration">
+            <span class="two-tap-prompt" id="twoTapPrompt">Tap first grid line (0.25 mm)</span>
+            <div class="two-tap-controls">
+              <div class="segmented two-tap-span" role="radiogroup" aria-label="Grid square span">
+                <button class="seg-btn active" id="twoTapSpan250" data-span-um="250" type="button" role="radio" aria-checked="true">0.25 mm</button>
+                <button class="seg-btn" id="twoTapSpan1000" data-span-um="1000" type="button" role="radio" aria-checked="false">1.0 mm</button>
+              </div>
+              <button class="btn btn-secondary two-tap-action" id="twoTapAutoBtn" type="button" title="Reset scale to Auto">Auto</button>
+              <button class="btn btn-ghost two-tap-action" id="twoTapCancelBtn" type="button" title="Exit 2-Tap Scale">Done</button>
+            </div>
+          </div>
+
           <button class="btn btn-primary btn-lg next-photo hidden" id="nextPhotoBtn">Next photo</button>
 
           <div class="cell-tooltip hidden" id="cellTooltip"></div>
@@ -170,6 +182,7 @@
             </button>
             <button class="tool-btn" data-tool="lasso" title="Click or draw loop to remove (4)">Erase</button>
             <button class="tool-btn bf-only" data-tool="calibrate" title="Adjust counting box (5)">Grid</button>
+            <button class="tool-btn bf-only" id="twoTapScaleBtn" data-tool="two_tap_scale" title="Calibrate scale with 2 taps on grid lines (6)">2-Tap Scale</button>
             <div class="dock-sep"></div>
             <button class="tool-btn icon-only" id="undoBtn" disabled title="Undo (Cmd+Z)" aria-label="Undo">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
@@ -196,6 +209,13 @@
 
         <div class="tab-panel active" id="tab-results" role="tabpanel" aria-label="Count">
           <div class="summary-block">
+            <div class="qc-alert-banner hidden bf-only" id="qcAlertBanner" role="alert">
+              <div class="qc-alert-body">
+                <strong class="qc-alert-title" id="qcAlertTitle">Unverified count</strong>
+                <span class="qc-alert-text" id="qcAlertText">Grid not found. Tap 2-Tap Scale or drag grid to calibrate.</span>
+              </div>
+              <button class="btn qc-alert-btn" id="qcAlertCalBtn" type="button">2-Tap Scale</button>
+            </div>
             <div class="summary-top">
               <div>
                 <div class="field-caption">Concentration <span class="conc-unit">· cells/mL</span> <span id="dilutionHeroBadge" class="metric-pill" title="Active dilution factor">2×</span></div>
@@ -275,14 +295,15 @@
             </div>
           </details>
 
-          <div class="section-block fl-only">
+          <div class="section-block" id="scaleSection">
             <div class="section-head">
               <span class="section-title">Scale</span>
               <span class="muted" id="scaleSource">Not set</span>
             </div>
             <div class="scale-row">
               <input id="scaleInput" type="number" min="0.02" max="50" step="0.001" placeholder="--" class="chip-num-input mono" aria-label="Image scale in pixels per micron" />
-              <span class="muted">px/µm at full image size</span>
+              <span class="muted"><span class="bf-only">px/µm</span><span class="fl-only">px/µm at full image size</span></span>
+              <button class="btn btn-secondary scale-auto-btn" id="scaleAutoBtn" type="button" title="Reset scale to Auto" disabled>Auto</button>
             </div>
             <p class="hint-text" id="scaleHint">Cell size limits and concentration need the image scale.</p>
           </div>
@@ -310,6 +331,19 @@
             <div class="chip-row hidden" id="squareQuick">
               <button class="chip-btn chip-sm" data-squares="0,4,12,20,24">5 RBC</button>
               <button class="chip-btn chip-sm" data-squares="all">All 25</button>
+            </div>
+            <div class="grid-align-controls" id="gridAlignControls">
+              <div class="slider-field grid-rot-field">
+                <div class="slider-head">
+                  <label class="field-label" for="gridRotSlider">Grid rotation</label>
+                  <span class="grid-rot-meta">
+                    <span class="mono" id="gridRotVal">0.0°</span>
+                    <button class="link-btn" id="gridRotResetBtn" type="button" title="Reset grid rotation to 0">0°</button>
+                  </span>
+                </div>
+                <input id="gridRotSlider" type="range" min="-20" max="20" step="0.5" value="0" aria-label="Grid rotation in degrees" />
+              </div>
+              <button class="btn btn-secondary btn-full hidden" id="recountAlignedBtn" type="button" title="Re-detect cells at the aligned grid scale">Re-detect at aligned scale</button>
             </div>
             <p class="hint-text">Count top and left edges. Exclude bottom and right.</p>
           </div>

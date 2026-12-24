@@ -6,12 +6,13 @@ public typealias AuditCheck = (passed: Bool, message: String)
 
 /// Regression checks for the engine audit. The self-test and the unit tests both run them.
 public enum AuditScenario: String, CaseIterable {
-    case chamberScales, countessDefaults, partialCenterGrid, grayscale, tiltedGrid, tiltedBlank, wideGridRecall
+    case eyepiece, chamberScales, countessDefaults, partialCenterGrid, grayscale, tiltedGrid, tiltedBlank, wideGridRecall
     case estimatedScale, squareStatistics, pooledInterval, colorFringe, tinyImages, imageLoading, csv, savedFiles
 
     /// `size` scales the photos. Unoptimized builds are slow, so the unit tests use smaller ones than the self-test.
     public func run(size: Double = 1) -> [AuditCheck] {
         switch self {
+        case .eyepiece: return Self.checkEyepiece()
         case .chamberScales: return Self.checkChamberScales(size)
         case .countessDefaults: return Self.checkCountess()
         case .partialCenterGrid: return Self.checkPartialCenterGrid()
@@ -28,6 +29,75 @@ public enum AuditScenario: String, CaseIterable {
         case .csv: return Self.checkCSV()
         case .savedFiles: return Self.checkSavedFiles()
         }
+    }
+
+    /// Independent fixtures for optical failure modes. No microscope photos are stored in the package.
+    private static func checkEyepiece() -> [AuditCheck] {
+        let n = 640
+        let mask = [Bool](repeating: true, count: n * n)
+        func ruled(_ lines: [Int], triple: [Int] = []) -> [Float] {
+            var field = [Float](repeating: 1, count: n * n)
+            for p in lines {
+                let half = triple.contains(p) ? 7 : 1
+                for k in -half ... half {
+                    let value: Float = half == 1 || (abs(k) > 1 && abs(k) < 6) ? 1.18 : 0.72
+                    for j in 0 ..< n {
+                        // The last groove crosses the first without multiplying their brightnesses.
+                        field[(p + k) * n + j] = value
+                        field[j * n + p + k] = value
+                    }
+                }
+            }
+            return field
+        }
+        func grid(_ field: [Float], mode: GridMode = .singleSquare1mm) -> GridAnalysisResult {
+            GridDetector.analyze(
+                flatLuma: field, fovMask: mask, width: n, height: n, gridMode: mode, chamberType: .fuchsRosenthal
+            )
+        }
+        func gray(_ field: [Float]) -> RGBImageBuffer {
+            let channel = field.map { $0 * 0.75 }
+            return RGBImageBuffer(width: n, height: n, r: channel, g: channel, b: channel)
+        }
+        let bright = grid(ruled((0 ... 16).map { 160 + 20 * $0 }), mode: .fullGrid3mm)
+        let bands = grid(ruled([30, 130, 230, 330, 430, 530], triple: [130, 530]))
+        let crop = CellDetector.analyze(image: gray(ruled([60, 310, 560])))
+        let sharp = CellDetector.analyze(image: gray(ruled([80, 200, 320, 440, 560])))
+        var warm = RGBImageBuffer(
+            width: n, height: n, r: .init(repeating: 0.9, count: mask.count),
+            g: .init(repeating: 0.72, count: mask.count), b: .init(repeating: 0.5, count: mask.count)
+        )
+        let color = ImagePreprocessor.preprocess(warm)
+        for y in 0 ..< n {
+            for x in 0 ..< n {
+                let i = y * n + x
+                let soft = hypot(Double(x - 200), Double(y - 300)) <= 8
+                let fiber = abs(x - 350) <= 3 && abs(y - 300) < 60
+                let clipped = hypot(Double(x - 450), Double(y - 300)) <= 8
+                if soft || fiber || clipped {
+                    warm.r[i] *= 0.9
+                    warm.g[i] *= 0.94
+                    warm.b[i] *= 1.01
+                    if clipped { warm.b[i] = 1 }
+                }
+            }
+        }
+        let stain = CellDetector.analyze(image: warm, params: DetectionParams(gridMode: .freeFOV, manualPxPerMicron: 1))
+        return [
+            (bright.calibration.autoDetected && near(bright.calibration.pxPerMicron, 0.08, 0.01),
+             "Bright 250 µm lines at 3.125% of the field give the 4x scale"),
+            (bands.calibration.originX == 130 && bands.calibration.originY == 130,
+             "Triple borders anchor the square despite an earlier fine line"),
+            (bands.inpaintedLuma.allSatisfy { abs($0 - 1) < 0.04 },
+             "Dark edges, bright channels and nonmultiplicative crossings return to background"),
+            (crop.quality.status == .warn && crop.quality.warnings.contains { $0.contains("Ambiguous") },
+             "Three lines warn about pitch"),
+            (sharp.quality.status == .warn && sharp.quality.warnings.contains { $0.contains("away from rulings") },
+             "Sharp lines cannot hide a featureless background"),
+            (!color.isGrayscale, "A uniform warm lamp retains color information"),
+            (stain.cells.count == 1 && stain.cells.first?.isLive == false && abs((stain.cells.first?.x ?? 0) - 200) < 2,
+             "Only the pale blue disk survives the clipped-color and fiber controls"),
+        ]
     }
 
     // MARK: Helpers

@@ -1,6 +1,7 @@
 import Foundation
 
 public struct GridAnalysisResult: Sendable {
+    let ambiguousPitch: Bool
     public let calibration: GridCalibration
     public let gridMask: [Bool]
     public let inpaintedLuma: [Float]
@@ -115,80 +116,47 @@ public enum GridDetector {
                 scaleEstimated: !hasManualScale
             )
             return GridAnalysisResult(
-                calibration: calibration, gridMask: [Bool](repeating: false, count: count), inpaintedLuma: flatLuma
+                ambiguousPitch: false, calibration: calibration, gridMask: [Bool](repeating: false, count: count), inpaintedLuma: flatLuma
             )
         }
 
-        var darkDev = [Float](repeating: 0, count: count)
+        var deviation = [Float](repeating: 0, count: count)
         for i in 0 ..< count {
-            darkDev[i] = fovMask[i] ? max(0, min(1, 1.0 - flatLuma[i])) : 0
+            deviation[i] = fovMask[i] ? abs(1 - flatLuma[i]) : 0
         }
 
         // Straighten a tilted grid first. Everything up to the calibration is then in straightened pixels.
         let photoMask = fovMask
         var fovMask = fovMask
-        let tilt = autoDeskew ? estimateTilt(darkDev, fovMask: fovMask, width: w, height: h) : 0
+        let tilt = autoDeskew ? estimateTilt(deviation, fovMask: fovMask, width: w, height: h) : 0
         let rotationDeg = abs(tilt) >= 0.35 ? tilt : 0
         if rotationDeg != 0 {
-            darkDev = rotated(darkDev, width: w, height: h, degrees: -rotationDeg)
+            deviation = rotated(deviation, width: w, height: h, degrees: -rotationDeg)
             fovMask = rotated(fovMask, width: w, height: h, degrees: -rotationDeg)
         }
 
         // The dark eyepiece rim looks like a line where it runs along a row or column, so lines are looked for
         // away from it.
         let lineMask = photoMask.contains(false) ? erodedByDisc(fovMask, width: w, height: h) : fovMask
+        let visible = photoMask.reduce(0) { $0 + ($1 ? 1 : 0) }
+        let active = photoMask.contains(false) ? sqrt(4 * Double(visible) / .pi) : Double(min(w, h))
+        let full = gridMode == .fullGrid3mm
         let minSeparation = chamberType.hasDoubleRuling ? 0.01 : 1.0 / 45.0
-        let (hRaw, hStrength) = findAxisLines(
-            darkDev: darkDev, fovMask: lineMask, width: w, height: h, horizontal: true, minSeparation: minSeparation
-        )
-        let (vRaw, vStrength) = findAxisLines(
-            darkDev: darkDev, fovMask: lineMask, width: w, height: h, horizontal: false, minSeparation: minSeparation
-        )
-
-        // Build thin line mask expanding across triple-ruling companion lines
-        var gridMask = [Bool](repeating: false, count: count)
-        let lineHW = max(1, Int((Double(min(w, h)) / 420.0).rounded()))
-        let tripleSearch = max(4, Int((Double(min(w, h)) / 140.0).rounded()))
-
-        for y in hRaw {
-            let yLo = max(0, y - tripleSearch)
-            let yHi = min(h - 1, y + tripleSearch)
-            var rowProf = [Float](repeating: 0, count: yHi - yLo + 1)
-            for yy in yLo ... yHi {
-                var s: Float = 0
-                let base = yy * w
-                for x in 0 ..< w { s += darkDev[base + x] }
-                rowProf[yy - yLo] = s / Float(w)
-            }
-            let peakVal = rowProf[y - yLo]
-            for yy in yLo ... yHi {
-                if abs(yy - y) <= lineHW || rowProf[yy - yLo] >= peakVal * 0.42 {
-                    for ky in max(0, yy - 1) ... min(h - 1, yy + 1) {
-                        for x in 0 ..< w where fovMask[ky * w + x] {
-                            gridMask[ky * w + x] = true
-                        }
-                    }
-                }
-            }
+        let background = FloatImageOps.gaussianBlur(deviation, width: w, height: h, sigma: 4)
+        for i in deviation.indices { deviation[i] = lineMask[i] ? max(0, deviation[i] - background[i]) : 0 }
+        func axis(horizontal: Bool) -> Axis {
+            findAxisLines(
+                ridge: deviation, fovMask: lineMask, width: w, height: h, horizontal: horizontal,
+                active: active, minSeparation: minSeparation,
+                wideBands: gridMode == .singleSquare1mm && chamberType.rulingPitchUm?.short == 250
+                    && !chamberType.hasDoubleRuling
+            )
         }
-        for x in vRaw {
-            let xLo = max(0, x - tripleSearch)
-            let xHi = min(w - 1, x + tripleSearch)
-            var colProf = [Float](repeating: 0, count: xHi - xLo + 1)
-            for xx in xLo ... xHi {
-                var s: Float = 0
-                for y in 0 ..< h { s += darkDev[y * w + xx] }
-                colProf[xx - xLo] = s / Float(h)
-            }
-            let peakVal = colProf[x - xLo]
-            for xx in xLo ... xHi {
-                if abs(xx - x) <= lineHW || colProf[xx - xLo] >= peakVal * 0.42 {
-                    for kx in max(0, xx - 1) ... min(w - 1, xx + 1) {
-                        for y in 0 ..< h where fovMask[y * w + kx] {
-                            gridMask[y * w + kx] = true
-                        }
-                    }
-                }
+        let rows = axis(horizontal: true), cols = axis(horizontal: false)
+        var gridMask = [Bool](repeating: false, count: count)
+        for y in 0 ..< h {
+            for x in 0 ..< w where rows.mask[y] || cols.mask[x] {
+                gridMask[y * w + x] = fovMask[y * w + x]
             }
         }
 
@@ -198,11 +166,11 @@ public enum GridDetector {
             for i in 0 ..< count where !photoMask[i] { gridMask[i] = false }
         }
 
-        let hLines = chamberType.hasDoubleRuling ? mergingLinePairs(hRaw) : hRaw
-        let vLines = chamberType.hasDoubleRuling ? mergingLinePairs(vRaw) : vRaw
-        let minGap = gridMode == .center5x5Subsquares ? 0.022 : 0.035 // 50 µm squares can be this narrow
-        let spacingH = estimateSpacing(lines: hLines, dim: h, minGap: minGap)
-        let spacingV = estimateSpacing(lines: vLines, dim: w, minGap: minGap)
+        let hLines = chamberType.hasDoubleRuling ? mergingLinePairs(rows.lines) : rows.lines
+        let vLines = chamberType.hasDoubleRuling ? mergingLinePairs(cols.lines) : cols.lines
+        let minGap = full ? 0.026 : (gridMode == .center5x5Subsquares ? 0.022 : 0.035)
+        let spacingH = estimateSpacing(lines: hLines, dim: h, minimumSpan: active, minGap: minGap)
+        let spacingV = estimateSpacing(lines: vLines, dim: w, minimumSpan: active, minGap: minGap)
         let spacings = [spacingH, spacingV].compactMap { $0 }
         let subSpacingWork: Double? = spacings.isEmpty ? nil : spacings.reduce(0, +) / Double(spacings.count)
 
@@ -221,13 +189,13 @@ public enum GridDetector {
             )
         } else if !spacings.isEmpty, hLines.count >= 2, vLines.count >= 2 {
             let found = readRuling(
-                hLines: hLines, vLines: vLines, spacingH: spacingH, spacingV: spacingV, minDim: Double(min(w, h)),
+                hLines: hLines, vLines: vLines, spacingH: spacingH, spacingV: spacingV, minDim: max(1, active),
                 gridMode: gridMode, chamberType: chamberType
             )
             ruling = found
             pxPerUmOrig = found.pxPerUm * invScale
             autoDetected = true
-            confidence = max(0, min(1, 0.5 * (hStrength + vStrength)))
+            confidence = max(0, min(1, 0.5 * (rows.strength + cols.strength)))
         } else {
             let fovSpan = Double(min(w, h))
             let largeSqWork = gridMode == .fullGrid3mm ? (fovSpan * 0.90) / 3.0 : fovSpan * 0.82
@@ -267,6 +235,17 @@ public enum GridDetector {
             }
         }
 
+        var confirmedBorders = false
+        if gridMode == .singleSquare1mm, ruling != nil {
+            let span = largeSqOrig * scaleFactor
+            let x = cols.borderStart(span: span), y = rows.borderStart(span: span)
+            if let x { originX = x * invScale }
+            if let y { originY = y * invScale }
+            confirmedBorders = x != nil && y != nil
+        }
+        let ambiguousPitch = autoDetected && gridMode == .singleSquare1mm && !confirmedBorders
+            && (min(hLines.count, vLines.count) <= 3 || (subSpacingWork ?? 0) > active * 0.34)
+
         // Visible fraction of each counting square; 1×1 mm squares that are cut off fall back to small squares.
         let coverage = CoverageMap(mask: fovMask, width: w, height: h)
         var squareCoverages: [Double] = []
@@ -297,7 +276,10 @@ public enum GridDetector {
         }
 
         let inpainted = (enableSuppression && gridMask.contains(true))
-            ? inpaintGridLines(flatLuma: flatLuma, gridMask: gridMask, width: w, height: h)
+            ? removeRulings(
+                flatLuma, mask: gridMask, fov: photoMask, width: w, height: h,
+                rows: rows.mask, cols: cols.mask, tilt: rotationDeg, pxPerUm: pxPerUmOrig * scaleFactor
+            )
             : flatLuma
 
         // So far the photo was turned about its center. Give the grid as turned about its own center instead: find
@@ -338,7 +320,7 @@ public enum GridDetector {
             vLinePositions: vLines.map { Double($0) * invScale },
             subSpacingPx: subSpacingWork.map { $0 * invScale },
             largeSquarePx: largeSqOrig,
-            fovAreaFraction: Double(photoMask.reduce(0) { $0 + ($1 ? 1 : 0) }) / Double(count),
+            fovAreaFraction: Double(visible) / Double(count),
             isPartialGrid: lattice != nil,
             subGridRows: lattice?.rows ?? 0,
             subGridCols: lattice?.cols ?? 0,
@@ -351,7 +333,7 @@ public enum GridDetector {
             scaleEstimated: !autoDetected && !hasManualScale
         )
 
-        return GridAnalysisResult(calibration: cal, gridMask: gridMask, inpaintedLuma: inpainted)
+        return GridAnalysisResult(ambiguousPitch: ambiguousPitch, calibration: cal, gridMask: gridMask, inpaintedLuma: inpainted)
     }
 
     /// Works out how many µm lie between neighboring lines, and the scale in working pixels.
@@ -650,25 +632,34 @@ public enum GridDetector {
         return (origin, max(1, Int(((Double(dim) - origin) / step).rounded(.up))))
     }
 
-    private static func findAxisLines(
-        darkDev: [Float], fovMask: [Bool], width w: Int, height h: Int, horizontal: Bool,
-        minSeparation: Double
-    ) -> ([Int], Double) {
-        let n = horizontal ? h : w
-        let m = horizontal ? w : h
-        let minSpan = max(32.0, Double(m) * 0.28)
+    private struct Axis {
+        var mask: [Bool]
+        var lines: [Int] = []
+        var borders: [(center: Int, strength: Float)] = []
+        var strength = 0.0
 
-        // Compute 1D high-pass perpendicular to line direction
-        let bg = FloatImageOps.gaussianBlur(darkDev, width: w, height: h, sigma: 4.0)
-        var ridge = [Float](repeating: 0, count: w * h)
-        var fovRidges: [Float] = []
-        fovRidges.reserveCapacity((w * h) / 8)
-        for i in 0 ..< ridge.count {
-            let v = fovMask[i] ? max(0, darkDev[i] - bg[i]) : 0
-            ridge[i] = v
-            if fovMask[i] && (i & 7) == 0 { fovRidges.append(v) }
+        /// A wide line alone cannot distinguish which side of it is the counting square.
+        func borderStart(span: Double) -> Double? {
+            var best: (start: Int, strength: Float)?
+            for a in borders {
+                for b in borders where abs(Double(b.center - a.center) - span) <= max(3, span * 0.06) {
+                    let score = a.strength + b.strength
+                    if score > (best?.strength ?? 0) { best = (a.center, score) }
+                }
+            }
+            return best.map { Double($0.start) }
         }
-        guard fovRidges.count >= 64 else { return ([], 0) }
+    }
+
+    private static func findAxisLines(
+        ridge: [Float], fovMask: [Bool], width w: Int, height h: Int, horizontal: Bool,
+        active: Double, minSeparation: Double, wideBands: Bool
+    ) -> Axis {
+        let n = horizontal ? h : w
+        var axis = Axis(mask: [Bool](repeating: false, count: n))
+        let minSpan = max(32, active * 0.28)
+        let fovRidges = stride(from: 0, to: ridge.count, by: 8).compactMap { fovMask[$0] ? ridge[$0] : nil }
+        guard fovRidges.count >= 64 else { return axis }
         let rMed = FloatImageOps.median(fovRidges)
         let rMad = FloatImageOps.median(fovRidges.map { abs($0 - rMed) }) * 1.4826
         let pixThresh = max(Float(0.025), (rMad + 0.006) * 2.5)
@@ -705,7 +696,7 @@ public enum GridDetector {
             profile[idx] = p
             validProfiles.append(p)
         }
-        guard !validProfiles.isEmpty else { return ([], 0) }
+        guard !validProfiles.isEmpty else { return axis }
 
         // Smooth 1D profile
         var smooth = profile
@@ -716,7 +707,7 @@ public enum GridDetector {
         let med = FloatImageOps.median(validProfiles)
         let mad = FloatImageOps.median(validProfiles.map { abs($0 - med) }) * 1.4826
         let peakThresh = max(Float(0.012), med + max(5.0 * mad, 0.010))
-        let minSep = max(minSeparation < 0.02 ? 4 : 6, Int(Double(n) * minSeparation))
+        let minSep = max(minSeparation < 0.02 ? 4 : 6, Int(active * minSeparation))
 
         var lines: [Int] = []
         var contSum = 0.0
@@ -735,8 +726,27 @@ public enum GridDetector {
                 contSum += Double(continuity[i])
             }
         }
-        let strength = lines.count >= 2 ? min(1.0, (contSum / Double(lines.count)) * 1.5) : 0.0
-        return (lines, strength)
+        // Extend through companion ridges and fill the channels between them. Cap the search
+        // so adjacent small squares and the two sides of a Bürker pair remain distinct.
+        let reach = max(3, Int(active * (wideBands ? 0.032 : 0.009)))
+        // Curvature and perspective move the ends of an eyepiece ruling several pixels
+        // from the axial peak. Keep a narrow mask on thin, straight rulings.
+        let pad = max(1, Int((active * 0.0015).rounded()))
+        for peak in lines {
+            let floor = max(peakThresh * 0.55, smooth[peak] * 0.12)
+            let lo = max(0, peak - reach), hi = min(n - 1, peak + reach)
+            let left = (lo ... peak).first { smooth[$0] >= floor } ?? peak
+            let right = (peak ... hi).last { smooth[$0] >= floor } ?? peak
+            let margin = wideBands && right - left >= 5 ? max(pad, Int(active * 0.010)) : pad
+            for i in max(0, left - margin) ... min(n - 1, right + margin) { axis.mask[i] = true }
+            let wide = wideBands && right - left >= max(6, Int(active * 0.014))
+            let center = wide ? (left + right) / 2 : peak
+            if let last = axis.lines.last, center - last <= minSep { continue }
+            axis.lines.append(center)
+            if wide { axis.borders.append((center, smooth[left ... right].reduce(0, +))) }
+        }
+        axis.strength = lines.count >= 2 ? min(1, contSum / Double(lines.count) * 1.5) : 0
+        return axis
     }
 
     /// Start of a grid of width `size` whose outer lines lie outside the photo; nil if none are missing or it cannot be
@@ -770,13 +780,13 @@ public enum GridDetector {
         return starts.min { offCenter($0) < offCenter($1) }.map(Double.init)
     }
 
-    private static func estimateSpacing(lines: [Int], dim: Int, minGap: Double) -> Double? {
+    private static func estimateSpacing(lines: [Int], dim: Int, minimumSpan: Double, minGap: Double) -> Double? {
         guard lines.count >= 2 else { return nil }
         let sorted = lines.sorted()
         var diffs: [Double] = []
         for i in 1 ..< sorted.count {
             let d = Double(sorted[i] - sorted[i - 1])
-            if d >= Double(dim) * minGap && d <= Double(dim) * 0.92 {
+            if d >= minimumSpan * minGap && d <= Double(dim) * 0.92 {
                 diffs.append(d)
             }
         }
@@ -796,22 +806,45 @@ public enum GridDetector {
         return bestVal
     }
 
-    private static func inpaintGridLines(flatLuma: [Float], gridMask: [Bool], width w: Int, height h: Int) -> [Float] {
-        let count = w * h
-        var valid = [Float](repeating: 0, count: count)
-        var masked = [Float](repeating: 0, count: count)
-        for i in 0 ..< count {
-            if !gridMask[i] {
-                valid[i] = 1.0
-                masked[i] = flatLuma[i]
-            }
+    /// Estimate the ruling along its own axis. Crossings do not follow a product model.
+    /// Use the surrounding background there and wherever no cell extends beyond the band.
+    private static func removeRulings(
+        _ luma: [Float], mask: [Bool], fov: [Bool], width w: Int, height h: Int,
+        rows: [Bool], cols: [Bool], tilt: Double, pxPerUm: Double
+    ) -> [Float] {
+        var valid = [Float](repeating: 0, count: w * h)
+        var masked = valid
+        for i in luma.indices where fov[i] && !mask[i] {
+            valid[i] = 1
+            masked[i] = luma[i]
         }
         let num = FloatImageOps.gaussianBlur(masked, width: w, height: h, sigma: 3.5)
         let den = FloatImageOps.gaussianBlur(valid, width: w, height: h, sigma: 3.5)
-        var out = flatLuma
-        for i in 0 ..< count where gridMask[i] && flatLuma[i] < 0.96 {
-            let fill = num[i] / max(Float(1e-4), den[i])
-            out[i] = max(flatLuma[i], fill)
+        let a = tilt * .pi / 180, c = cos(a), s = sin(a)
+        let cx = Double(w - 1) / 2, cy = Double(h - 1) / 2
+        let step = min(28, max(5, pxPerUm * 20))
+        var out = luma
+        for i in luma.indices where mask[i] {
+            let x = Double(i % w), y = Double(i / w)
+            let gx = Int((cx + c * (x - cx) - s * (y - cy)).rounded())
+            let gy = Int((cy + s * (x - cx) + c * (y - cy)).rounded())
+            let around = den[i] > 0.01 ? num[i] / den[i] : 1
+            out[i] = min(1.03, max(0.97, around))
+            guard cols.indices.contains(gx), rows.indices.contains(gy), rows[gy] != cols[gx],
+                  den[i] > 0.01 else { continue }
+            let dx = rows[gy] ? c : s, dy = rows[gy] ? -s : c
+            var samples: [Float] = []
+            for k in [-3, -2, -1, 1, 2, 3] {
+                let u = Int((x + Double(k) * step * dx).rounded())
+                let v = Int((y + Double(k) * step * dy).rounded())
+                if u >= 0, u < w, v >= 0, v < h, fov[v * w + u] { samples.append(luma[v * w + u]) }
+            }
+            guard samples.count >= 4 else { continue }
+            let axial = FloatImageOps.median(samples)
+            let residual = luma[i] - axial
+            if abs(around - 1) > 0.035 || abs(residual) > 0.1 {
+                out[i] = 1 + min(0.4, max(-0.65, residual))
+            }
         }
         return out
     }

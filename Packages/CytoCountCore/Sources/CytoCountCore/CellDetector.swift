@@ -19,7 +19,7 @@ public enum CellDetector {
 
         let t0 = Date()
         let params = params.resolved(imageWidth: image.sourceWidth)
-        let prep = ImagePreprocessor.preprocess(image, maxDim: params.effectiveMaxProcessingDim)
+        let prep = ImagePreprocessor.preprocess(image, maxDim: ImagePreprocessor.workingDimension(image, params: params))
         timings["preprocess"] = Date().timeIntervalSince(t0) * 1000.0
 
         let t1 = Date()
@@ -51,7 +51,7 @@ public enum CellDetector {
             viabilityAvailable: !(prep.isGrayscale && cells.allSatisfy(\.isLive))
         )
         let quality = buildQuality(
-            prep: prep, params: params, calibration: grid.calibration, countWarnings: summary.warnings
+            prep: prep, params: params, grid: grid, cells: cells, countWarnings: summary.warnings
         )
         timings["counting"] = Date().timeIntervalSince(t3) * 1000.0
         timings["total"] = Date().timeIntervalSince(tStart) * 1000.0
@@ -100,19 +100,33 @@ public enum CellDetector {
         fovLumaSamples.reserveCapacity(count / 4)
 
         for i in 0 ..< count {
-            let bExc = max(Float(0), min(Float(1), prep.flatB[i] - prep.flatR[i]))
+            // Clipped channels and bright optical fringes cannot establish blue absorption.
+            let bExc = prep.clippedColor[i] || prep.flatLuma[i] > 1.02 ? 0 : max(0, min(1, prep.flatB[i] - prep.flatR[i]))
             blueExcess[i] = bExc
             let dark = max(Float(0), min(Float(1), 1.0 - luma[i]))
             let blueSig = min(Float(1), bExc * 2.5)
-            darkCombined[i] = max(dark, blueSig * 0.9)
-            if prep.fovMask[i] && (i & 3) == 0 {
+            // Preserve connected foreground for weakly stained disks even when their
+            // luma alone would leave gaps in the watershed mask.
+            let pale = bExc > 0.035 && dark > 0.035 && prep.flatB[i] > prep.flatG[i] + 0.025
+            darkCombined[i] = max(dark, blueSig * 0.9, pale ? 0.13 : 0)
+            if prep.fovMask[i] && !grid.gridMask[i] && (i & 3) == 0 {
                 fovLumaSamples.append(luma[i])
             }
         }
         guard fovLumaSamples.count >= 64 else { return [] }
         let bgMed = FloatImageOps.median(fovLumaSamples)
         let bgMad = FloatImageOps.median(fovLumaSamples.map { abs($0 - bgMed) }) * 1.4826
-        let noiseSigma = max(0.012, Double(bgMad))
+        // Broad shading inflates global MAD. Adjacent-pixel differences estimate the local
+        // noise independently of the gradient (variance of a difference is twice the noise variance).
+        var noiseSigma = max(0.012, Double(bgMad))
+        if prep.illuminationUniformity < 0.65 {
+            let deltas = stride(from: 0, to: count - 1, by: 8).compactMap { i -> Float? in
+                guard prep.fovMask[i], !grid.gridMask[i], i % w != w - 1 else { return nil }
+                return abs(luma[i] - luma[i + 1])
+            }
+            let local = Double(FloatImageOps.median(deltas)) * 1.4826 / sqrt(2)
+            noiseSigma = min(noiseSigma, max(0.025, local))
+        }
 
         // Multi-scale LoG sigmas
         let minSigma = max(0.85, (minR * 0.65) / sqrt(2.0))
@@ -166,6 +180,9 @@ public enum CellDetector {
         }
         darkFg = FloatImageOps.erodeMask(FloatImageOps.dilateMask(darkFg, width: w, height: h, iterations: 1), width: w, height: h, iterations: 1)
 
+        let large = removeLargeBlobs(
+            mask: &darkFg, luma: luma, width: w, height: h, maxArea: 10 * .pi * maxR * maxR
+        )
         let brightThresh = bgMed + Float(max(0.050 * sensScale, noiseSigma * 2.4))
         let foreground = (0 ..< count).map { darkFg[$0] || (prep.fovMask[$0] && luma[$0] > brightThresh) }
 
@@ -182,7 +199,7 @@ public enum CellDetector {
             for x in peakRadius ..< max(peakRadius, w - peakRadius) {
                 let idx = y * w + x
                 let val = Double(liveMax[idx])
-                if val < liveThresh || Double(luma[idx]) < liveCoreMin { continue }
+                if large[idx] || val < liveThresh || Double(luma[idx]) < liveCoreMin { continue }
                 if !isLocalMaximum(liveMax, width: w, height: h, x: x, y: y, radius: peakRadius) { continue }
                 let rEst = Double(liveBestSigma[idx]) * sqrt(2.0)
                 if rEst < minR * 0.60 || rEst > maxR * 1.25 { continue }
@@ -224,7 +241,6 @@ public enum CellDetector {
                 darkFg: darkFgClean,
                 darkMax: darkMax,
                 darkBestSigma: darkBestSigma,
-                blueExcess: blueExcess,
                 width: w,
                 height: h,
                 minR: minR,
@@ -261,6 +277,24 @@ public enum CellDetector {
         validatedLive = refineLiveCells(
             validatedLive, luma: luma, background: Double(bgMed), prep: prep, pxPerUm: pxPerUmWork, params: params
         )
+        // A bright ring can yield several small LoG peaks around a single dark cell.
+        validatedLive.removeAll { peak in
+            let onHalo = validatedDark.contains { body in
+                let d = hypot(peak.x - body.x, peak.y - body.y) / body.radiusPx
+                return d >= 0.8 && d <= 1.7 && peak.radiusPx <= body.radiusPx
+                    && peak.coreContrast < -body.coreContrast
+            }
+            guard onHalo, let outer = peak.outerRadiusPx else { return false }
+            // A touching live cell has its own dark rim on both sides of the peak.
+            var rim = 0
+            for k in 0 ..< 12 {
+                let a = Double(k) * .pi / 6
+                let x = Int(((peak.x + 0.8 * outer * cos(a)) * prep.scaleFactor).rounded())
+                let y = Int(((peak.y + 0.8 * outer * sin(a)) * prep.scaleFactor).rounded())
+                if x >= 0, x < w, y >= 0, y < h, luma[y * w + x] < bgMed - 0.06 { rim += 1 }
+            }
+            return rim < 7
+        }
         validatedDark = droppingRimFragments(validatedDark, live: validatedLive)
 
         var kept = nmsCircles(validatedLive + validatedDark, iouThreshold: params.nmsIoUThreshold)
@@ -332,13 +366,17 @@ public enum CellDetector {
         measured.sort { $0.cell.coreContrast > $1.cell.coreContrast }
         var kept: [(cell: DetectedCell, outer: Double)] = []
         for candidate in measured {
+            // A weak bright gap between two touching rims is not a third center.
+            var adjacentRims = 0
             let isGhost = kept.contains { strong in
                 let distance = hypot(candidate.cell.x - strong.cell.x, candidate.cell.y - strong.cell.y)
+                if distance < 1.4 * strong.outer, candidate.cell.radiusPx < 0.6 * strong.cell.radiusPx,
+                   candidate.cell.coreContrast < 0.5 * strong.cell.coreContrast { adjacentRims += 1 }
                 return distance < ghostCenterDistance * strong.outer
                     || (distance <= ghostFaintDistance * strong.outer
                         && candidate.cell.coreContrast < ghostFaintRatio * strong.cell.coreContrast)
             }
-            if !isGhost { kept.append(candidate) }
+            if !isGhost && adjacentRims < 2 { kept.append(candidate) }
         }
         return kept.map(\.cell)
     }
@@ -347,6 +385,13 @@ public enum CellDetector {
     /// fringes of the lens, not stained cells.
     private static func droppingRimFragments(_ dark: [DetectedCell], live: [DetectedCell]) -> [DetectedCell] {
         dark.filter { hit in
+            if !hit.isLive {
+                var neighbors = 0
+                for cell in live where hypot(hit.x - cell.x, hit.y - cell.y) < 1.2 * (cell.outerRadiusPx ?? cell.radiusPx) {
+                    neighbors += 1
+                    if neighbors >= 2 { return false }
+                }
+            }
             let reach = hit.isLive ? rimFragmentDistance : (hit.labB > fringeLabB ? 1.0 : 0.0)
             return reach == 0 || live.allSatisfy {
                 hypot(hit.x - $0.x, hit.y - $0.y) >= reach * ($0.outerRadiusPx ?? $0.radiusPx)
@@ -398,20 +443,20 @@ public enum CellDetector {
         }
     }
 
-    /// Connected components + priority-queue seeded watershed for touching cell clumps.
-    private static func detectDarkWithWatershed(
-        darkFg: [Bool],
-        darkMax: [Float],
-        darkBestSigma: [Float],
-        blueExcess: [Float],
-        width w: Int,
-        height h: Int,
-        minR: Double,
-        maxR: Double,
-        peakRadius: Int,
-        darkThresh: Double,
-        params: DetectionParams
-    ) -> [RawCandidate] {
+    /// Measure darkness relative to the local flat field. A dim side of a slide is not precipitate.
+    private static func removeLargeBlobs(
+        mask: inout [Bool], luma: [Float], width w: Int, height h: Int, maxArea: Double
+    ) -> [Bool] {
+        let dark = mask.indices.map { mask[$0] && luma[$0] < 0.91 }
+        let (_, areas) = components(dark, width: w, height: h)
+        var large = [Bool](repeating: false, count: mask.count)
+        for area in areas where Double(area.count) > maxArea {
+            for i in area { large[i] = true; mask[i] = false }
+        }
+        return large
+    }
+
+    private static func components(_ darkFg: [Bool], width w: Int, height h: Int) -> ([Int], [[Int]]) {
         let count = w * h
         // Connected components on darkFg
         var ccLabels = [Int](repeating: 0, count: count)
@@ -438,11 +483,30 @@ public enum CellDetector {
             ccPoints.append(pts)
         }
 
+        return (ccLabels, ccPoints)
+    }
+
+    /// Connected components + priority-queue seeded watershed for touching cell clumps.
+    private static func detectDarkWithWatershed(
+        darkFg: [Bool],
+        darkMax: [Float],
+        darkBestSigma: [Float],
+        width w: Int,
+        height h: Int,
+        minR: Double,
+        maxR: Double,
+        peakRadius: Int,
+        darkThresh: Double,
+        params: DetectionParams
+    ) -> [RawCandidate] {
+        let count = w * h
+        let (ccLabels, ccPoints) = components(darkFg, width: w, height: h)
+
         let minArea = max(5, Int(Double.pi * (minR * 0.55) * (minR * 0.55)))
         var out: [RawCandidate] = []
         var regionOf = [Int32](repeating: 0, count: count)
 
-        for ccID in 1 ..< ccCount + 1 {
+        for ccID in ccPoints.indices.dropFirst() {
             let pts = ccPoints[ccID]
             if pts.count < minArea { continue }
 
@@ -459,8 +523,7 @@ public enum CellDetector {
 
             // Check parent component shape to reject unsplit elongated dust fibers
             let (ccCirc, ccAspect) = shapeMetrics(points: pts, width: w)
-            let meanBlue = Double(pts.reduce(Float(0)) { $0 + blueExcess[$1] }) / Double(pts.count)
-            if meanBlue < params.blueExcessThreshold * 0.7 && ccAspect > 2.35 && ccCirc < 0.45 {
+            if ccAspect > 2.35 && ccCirc < 0.45 {
                 continue
             }
 
@@ -607,16 +670,18 @@ public enum CellDetector {
                     coreLumaSum += lv
                     if lv > coreMaxLuma { coreMaxLuma = lv }
                     if grid.gridMask[idx] { coreGridHits += 1 }
-                    let fr = Double(prep.flatR[idx]), fg = Double(prep.flatG[idx]), fb = Double(prep.flatB[idx])
-                    coreBlueExcessSum += (fb - fr)
-                    let nr = min(1.0, max(0.0, fr * 0.80))
-                    let ng = min(1.0, max(0.0, fg * 0.80))
-                    let nb = min(1.0, max(0.0, fb * 0.80))
-                    let hsv = ColorMath.rgbToHSV(r: nr, g: ng, b: nb)
-                    let lab = ColorMath.rgbToLAB(r: nr, g: ng, b: nb)
-                    coreHues.append(hsv.h)
-                    coreSatSum += hsv.s; coreValSum += hsv.v
-                    coreLabLSum += lab.l; coreLabASum += lab.a; coreLabBSum += lab.b
+                    if !prep.clippedColor[idx] {
+                        let fr = Double(prep.flatR[idx]), fg = Double(prep.flatG[idx]), fb = Double(prep.flatB[idx])
+                        coreBlueExcessSum += (fb - fr)
+                        let nr = min(1.0, max(0.0, fr * 0.80))
+                        let ng = min(1.0, max(0.0, fg * 0.80))
+                        let nb = min(1.0, max(0.0, fb * 0.80))
+                        let hsv = ColorMath.rgbToHSV(r: nr, g: ng, b: nb)
+                        let lab = ColorMath.rgbToLAB(r: nr, g: ng, b: nb)
+                        coreHues.append(hsv.h)
+                        coreSatSum += hsv.s; coreValSum += hsv.v
+                        coreLabLSum += lab.l; coreLabASum += lab.a; coreLabBSum += lab.b
+                    }
                 }
                 if dist >= ringLo && dist <= ringHi {
                     ringCount += 1
@@ -639,13 +704,14 @@ public enum CellDetector {
         let ringLuma = ringCount > 0 ? (ringLumaSum / Double(ringCount)) : bgLuma
         let haloContrast = coreLuma - ringLuma
 
-        let bExcess = coreBlueExcessSum / Double(coreCount)
+        let colorCount = Double(max(1, coreHues.count))
+        let bExcess = coreBlueExcessSum / colorCount
         let meanH = ColorMath.circularMeanDegrees(coreHues)
-        let meanS = coreSatSum / Double(coreCount)
-        let meanV = coreValSum / Double(coreCount)
-        let meanLabL = coreLabLSum / Double(coreCount)
-        let meanLabA = coreLabASum / Double(coreCount)
-        let meanLabB = coreLabBSum / Double(coreCount)
+        let meanS = coreSatSum / colorCount
+        let meanV = coreValSum / colorCount
+        let meanLabL = coreLabLSum / colorCount
+        let meanLabA = coreLabASum / colorCount
+        let meanLabB = coreLabBSum / colorCount
 
         let hueInBlue = params.blueHueMin <= params.blueHueMax
             ? (meanH >= params.blueHueMin && meanH <= params.blueHueMax)
@@ -655,7 +721,9 @@ public enum CellDetector {
         let isBlueHSV = hueInBlue && meanS >= params.minBlueSaturation
         let isDarkInterior = coreContrast < -0.04
         let blueVotes = (isBlueLab ? 1 : 0) + (isBlueRGB ? 1 : 0) + (isBlueHSV ? 1 : 0)
-        let isDead = isDarkInterior && (blueVotes >= 2 || (isBlueLab && isBlueRGB))
+        let paleBlue = isBlueRGB && meanLabB <= -3 && hueInBlue
+        let isDead = isDarkInterior && coreHues.count * 2 >= coreCount && (blueVotes >= 2 || paleBlue)
+        let softStain = isDead && isBlueRGB && meanLabB <= -3
 
         if cand.isBrightChannel && !isDead {
             if coreContrast < max(0.032 * sensScale, noiseSigma * 1.6) { return nil }
@@ -663,7 +731,16 @@ public enum CellDetector {
             let darkSectors = ringSectorMin.filter { $0 < secThresh }.count
             if darkSectors < 6 { return nil }
         } else {
-            if -coreContrast < max(0.09 * sensScale, noiseSigma * 3.2) { return nil }
+            let minimum = softStain ? max(0.04, noiseSigma * 1.6) : max(0.09 * sensScale, noiseSigma * 3.2)
+            if -coreContrast < minimum { return nil }
+            if !params.splitClumps && isDead {
+                var points: [Int] = []
+                for y in y0 ... y1 {
+                    for x in x0 ... x1 where foreground[y * w + x] { points.append(y * w + x) }
+                }
+                let shape = shapeMetrics(points: points, width: w)
+                if shape.aspect > 2.35 && shape.circularity < 0.45 { return nil }
+            }
             if !isDead {
                 for lc in liveWorkCircles {
                     if hypot(cx - lc.x, cy - lc.y) < (lc.r + rW) * 0.95 { return nil }
@@ -677,7 +754,7 @@ public enum CellDetector {
                 if (wide ?? 99) > 1.75 { return nil }
                 if -coreContrast < max(0.16 * sensScale, noiseSigma * 4.8) { return nil }
             }
-            let outerThresh = coreLuma + max(0.075 * sensScale, noiseSigma * 2.5)
+            let outerThresh = coreLuma + (softStain ? minimum * 0.8 : max(0.075 * sensScale, noiseSigma * 2.5))
             let brightSectors = bgSectorMax.filter { $0 > outerThresh }.count
             if brightSectors < (isDead ? 5 : 7) { return nil }
         }
@@ -690,22 +767,33 @@ public enum CellDetector {
         var maxDev = 0.0
         for py in y0 ... y1 { for px in x0 ... x1 { maxDev = max(maxDev, deviation(px, py)) } }
         var bodyArea = 0.0, activePix = 0.0
-        var offLineSum = 0.0, offLineCount = 0
         for py in y0 ... y1 {
             for px in x0 ... x1 where hypot(Double(px) - cx, Double(py) - cy) <= bodyLim {
                 let idx = py * w + px
                 bodyArea += 1
                 if deviation(px, py) >= maxDev * 0.22 || foreground[idx] { activePix += 1 }
-                if !grid.gridMask[idx] {
-                    offLineSum += abs(Double(prep.flatLuma[idx]) - bgLuma)
-                    offLineCount += 1
-                }
             }
         }
-        // What is left of a ruling line or crossing: mostly on a line, with nothing beside it
-        if Double(coreGridHits) / Double(coreCount) > 0.45, coreContrast < 0.04, !isDead,
-           offLineCount == 0 || offLineSum / Double(offLineCount) < max(0.06, noiseSigma * 2.8) {
-            return nil
+        // A live center can be narrower than the ruling, so look for its surrounding rim too.
+        // Only contrast beyond the mask supports a body, even if the groove itself is blue.
+        if params.enableGridSuppression, Double(coreGridHits) / Double(coreCount) > 0.45 {
+            let extent = cand.isBrightChannel ? bgHi : bodyLim
+            let threshold = max(0.055, noiseSigma * 2.5)
+            var area = 0, offLineCount = 0, supported = 0
+            for py in y0 ... y1 {
+                for px in x0 ... x1 where hypot(Double(px) - cx, Double(py) - cy) <= extent {
+                    area += 1
+                    let idx = py * w + px
+                    if grid.gridMask[idx] { continue }
+                    offLineCount += 1
+                    if abs(Double(prep.flatLuma[idx]) - bgLuma) > threshold {
+                        supported += 1
+                    }
+                }
+            }
+            if offLineCount * 5 < area || supported * 4 < offLineCount {
+                return nil
+            }
         }
         let rawSolidity = min(1.0, activePix / max(bodyArea, 1.0))
         let solidity = cand.precomputedCirc != nil ? max(rawSolidity, 0.72) : rawSolidity
@@ -813,12 +901,37 @@ public enum CellDetector {
         return kept
     }
 
-    private static func buildQuality(
-        prep: PreprocessedFrame, params: DetectionParams, calibration: GridCalibration, countWarnings: [String]
+    static func buildQuality(
+        prep: PreprocessedFrame, params: DetectionParams, grid: GridAnalysisResult, cells: [DetectedCell], countWarnings: [String]
     ) -> QualityMetrics {
+        let calibration = grid.calibration
         var warnings = countWarnings
         // A guessed scale can be off several-fold. Its warning comes with the count.
         var status: QCStatus = !calibration.scaleEstimated ? .pass : calibration.gridMode == .freeFOV ? .warn : .fail
+        if grid.ambiguousPitch {
+            warnings.append("Ambiguous ruling pitch in this crop. Verify the scale against a known distance.")
+            if status == .pass { status = .warn }
+        }
+        if grid.gridMask.contains(true) {
+            let included = cells.filter(\.isIncluded)
+            let onGrid = included.filter { cell in
+                let x = Int((cell.x * prep.scaleFactor).rounded()), y = Int((cell.y * prep.scaleFactor).rounded())
+                guard x >= 0, y >= 0, x < prep.width, y < prep.height else { return false }
+                return grid.gridMask[y * prep.width + x]
+            }.count
+            if included.count >= 12, onGrid * 100 >= 35 * included.count {
+                warnings.append("\(onGrid) of \(included.count) included detections lie on rulings. Review the count.")
+                if status == .pass { status = .warn }
+            }
+            let offGrid = prep.fovMask.indices.map { prep.fovMask[$0] && !grid.gridMask[$0] }
+            let focus = ImagePreprocessor.computeFocusScore(
+                flatLuma: prep.flatLuma, fovMask: offGrid, width: prep.width, height: prep.height
+            )
+            if focus < params.minFocusScore, prep.focusScore >= params.minFocusScore {
+                warnings.append(String(format: "Low focus away from rulings (%.1f). Check cell focus.", focus))
+                if status == .pass { status = .warn }
+            }
+        }
         if prep.focusScore < params.minFocusScore {
             warnings.append(String(format: "Low focus sharpness (%.0f < %.0f).", prep.focusScore, params.minFocusScore))
             if status == .pass { status = .warn }

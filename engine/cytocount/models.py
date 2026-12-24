@@ -16,6 +16,9 @@ MIN_PX_PER_MICRON = 1e-4
 # Scale warnings. ``QualityMetrics`` lowers ``qc_status`` when it sees one of them.
 SCALE_ESTIMATED_WARNING = "Grid lines not detected; scale is estimated - confirm scale or switch to Free FOV"
 SCALE_AMBIGUOUS_WARNING = "Ruling spacing is ambiguous"  # followed by the details
+# Doubts about the detections themselves; these lower ``qc_status`` too
+RULING_ARTIFACT_WARNING = "Many counted objects lie on the ruling lines"
+LARGE_AREA_WARNING = "Ignored dark areas far larger than a cell"
 
 
 def rotate_offset(dx: float, dy: float, degrees: float) -> Tuple[float, float]:
@@ -342,10 +345,13 @@ class QualityMetrics:
     qc_status: str = "pass"         # "pass", "warn", "fail"
 
     def __post_init__(self) -> None:
-        # Every concentration rests on the scale, so a doubtful scale never passes. A status is only lowered.
+        # Every concentration rests on the scale, so a doubtful scale never passes. Nor do counts that may be
+        # mostly pieces of the ruling, or that leave out part of the view. A status is only lowered.
         if SCALE_ESTIMATED_WARNING in self.warnings:
             self.qc_status = "fail"
-        elif self.qc_status == "pass" and any(w.startswith(SCALE_AMBIGUOUS_WARNING) for w in self.warnings):
+        elif self.qc_status == "pass" and any(
+            w.startswith((SCALE_AMBIGUOUS_WARNING, RULING_ARTIFACT_WARNING, LARGE_AREA_WARNING)) for w in self.warnings
+        ):
             self.qc_status = "warn"
 
     def to_dict(self) -> Dict[str, Any]:

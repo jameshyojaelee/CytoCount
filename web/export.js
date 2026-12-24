@@ -53,8 +53,12 @@ function depthOf(s, params) {
 /** Why a record cannot go into a pool, or "" when it can. */
 export function poolBlocker(record) {
   const s = summaryOf(record);
+  const cal = record?.calibration || record?.analysis?.calibration;
   if (record?.is_pooled || s.is_pooled) return "Already pooled";
   if (s.fluorescence) return "Fluorescence counts can't be pooled";
+  if (cal?.scale_estimated === true || s.scale_estimated === true) {
+    return "Uncalibrated capture (grid not found). Align scale before pooling.";
+  }
   if (!Number.isFinite(s.concentration_per_ml)) return "No concentration";
   if (!Number.isFinite(s.included_total)) return "Record is incomplete";
   return "";
@@ -452,7 +456,7 @@ export function renderAnnotatedCanvas(baseImage, analysis) {
     const rcx = cal.rotation_cx ?? canvas.width / 2;
     const rcy = cal.rotation_cy ?? canvas.height / 2;
     ctx.translate(rcx, rcy);
-    ctx.rotate(rotRad);
+    ctx.rotate(-rotRad);
     ctx.translate(-rcx, -rcy);
   }
   if (cal.is_partial_grid) {

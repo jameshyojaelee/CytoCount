@@ -213,8 +213,9 @@ class ImagePreprocessor:
         corner_med = float(np.median(corners))
 
         if center_med < 0.12 or corner_med > center_med * 0.52:
-            # No dark circular eyepiece vignette
-            return np.ones((h, w), dtype=bool), False
+            # No dark corners. Room light can still brighten them outside the dark ring around the eyepiece.
+            ringed = ImagePreprocessor._detect_ringed_fov(luma)
+            return (np.ones((h, w), dtype=bool), False) if ringed is None else (ringed, True)
 
         # Smooth heavily and threshold to find bright circular FOV
         smooth = ndimage.gaussian_filter(luma, sigma=max(3.0, min(h, w) / 80.0))
@@ -237,6 +238,74 @@ class ImagePreprocessor:
         if np.mean(eroded) < 0.15:
             return np.ones((h, w), dtype=bool), False
         return eroded, True
+
+    @staticmethod
+    def _detect_ringed_fov(luma: np.ndarray) -> Optional[np.ndarray]:
+        """Eyepiece field in a photo whose corners are lit: a bright disc enclosed by a dark ring, else None.
+
+        The disc may be cut off by the image border. Everywhere else its rim must be dark on the outside, which
+        no plain micrograph satisfies.
+        """
+        h, w = luma.shape
+        step = max(1, min(h, w) // 300)
+        small = ndimage.gaussian_filter(luma, sigma=1.5 * step)[::step, ::step]
+        sh, sw = small.shape
+        middle = np.zeros(small.shape, dtype=bool)
+        middle[int(0.35 * sh):int(0.65 * sh), int(0.35 * sw):int(0.65 * sw)] = True
+        yy, xx = np.mgrid[:sh, :sw]
+        theta = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
+        level = float(np.median(small[middle]))
+        best: Optional[Tuple[float, np.ndarray]] = None
+        for fraction in (0.15, 0.2, 0.25, 0.32, 0.4, 0.5):
+            labels, n = ndimage.label(small > fraction * level)
+            if n == 0:
+                continue
+            counts = np.bincount(labels[middle], minlength=n + 1)
+            counts[0] = 0
+            disc = ndimage.binary_fill_holes(labels == int(counts.argmax()))
+            # An opening cuts bridges to the lit surroundings
+            disc = ndimage.distance_transform_edt(np.pad(disc, 1))[1:-1, 1:-1] > 0.03 * min(sh, sw)
+            labels, n = ndimage.label(disc)
+            if n == 0:
+                continue
+            disc = labels == int(np.bincount(labels[disc]).argmax())
+            if not 0.12 <= disc.mean() <= 0.80:
+                continue
+            rows, cols = np.nonzero(disc & ~ndimage.binary_erosion(disc))
+            inside = (rows > 1) & (rows < sh - 2) & (cols > 1) & (cols < sw - 2)
+            if inside.sum() < 40:
+                continue
+            # Circle through the rim (algebraic fit), refined once without its outliers
+            rows, cols = rows[inside].astype(float), cols[inside].astype(float)
+            keep = np.ones(rows.size, dtype=bool)
+            for _ in range(3):
+                a = np.column_stack([cols[keep], rows[keep], np.ones(int(keep.sum()))])
+                sol = np.linalg.lstsq(a, cols[keep] ** 2 + rows[keep] ** 2, rcond=None)[0]
+                cx, cy = 0.5 * sol[0], 0.5 * sol[1]
+                r = float(np.sqrt(max(sol[2] + cx * cx + cy * cy, 1.0)))
+                miss = np.abs(np.hypot(cols - cx, rows - cy) - r)
+                keep = miss <= max(1.5, 1.5 * float(np.median(miss)))
+            circle = (xx - cx) ** 2 + (yy - cy) ** 2 <= r * r
+            overlap = float((circle & disc).sum() / max((circle | disc).sum(), 1))
+            r_out = r + 0.03 * min(sh, sw)
+
+            def ring(radius: float) -> Tuple[np.ndarray, np.ndarray]:
+                rr, cc = cy + radius * np.sin(theta), cx + radius * np.cos(theta)
+                seen = (rr >= 0) & (rr <= sh - 1) & (cc >= 0) & (cc <= sw - 1)
+                return ndimage.map_coordinates(small, [rr, cc], order=1, mode="nearest"), seen
+
+            inner, _ = ring(0.92 * r)
+            outer, seen = ring(1.12 * r_out)
+            if seen.sum() < 36 or overlap < 0.88:
+                continue
+            enclosed = float(np.mean(outer[seen] < 0.6 * inner[seen]))
+            if enclosed >= 0.8 and (best is None or overlap > best[0]):
+                best = (overlap, (cy, cx, r))
+        if best is None:
+            return None
+        cy, cx, r = (step * v for v in best[1])
+        rows, cols = np.ogrid[:h, :w]
+        return (cols - cx) ** 2 + (rows - cy) ** 2 <= r * r
 
     @staticmethod
     def _flat_field(
@@ -291,12 +360,17 @@ class ImagePreprocessor:
         return illum.astype(np.float32), flat_rgb.astype(np.float32), flat_luma, uniformity
 
     @staticmethod
-    def _focus_score(flat_luma: np.ndarray, fov_mask: np.ndarray) -> float:
-        """Variance of Laplacian inside FOV (scaled to 0..1000+ range for readability)."""
+    def _focus_score(flat_luma: np.ndarray, fov_mask: np.ndarray, rulings: Optional[np.ndarray] = None) -> float:
+        """Variance of Laplacian inside FOV (scaled to 0..1000+ range for readability).
+
+        Pixels on ``rulings`` are left out: their high contrast would pass a photo whose cells are out of focus.
+        """
         # Compute on 0..255 scale so standard microscopy sharpness thresholds (~25-300+) apply
         lap = ndimage.laplace(flat_luma * 200.0)
         # Exclude 3px border of FOV mask
         inner = ndimage.binary_erosion(fov_mask, iterations=4)
+        if rulings is not None:
+            inner &= ~ndimage.binary_dilation(rulings, iterations=2)
         vals = lap[inner] if np.any(inner) else lap.ravel()
         if vals.size == 0:
             return 0.0

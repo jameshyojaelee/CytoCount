@@ -186,8 +186,27 @@ function settingsForImage(params, width) {
 function medianFloat(arr) {
   const n = arr.length;
   if (n === 0) return 0;
-  const s = Float32Array.from(arr).sort();
-  return (n & 1) ? s[n >> 1] : 0.5 * (s[(n >> 1) - 1] + s[n >> 1]);
+  const s = new Float32Array(arr), mid = n >> 1;
+  if (n < 4096) s.sort(); else partition(s, mid);
+  if (n & 1) return s[mid];
+  let below = s[mid - 1];
+  if (n >= 4096) for (let i = 0; i < mid; i++) if (s[i] > below) below = s[i];
+  return 0.5 * (below + s[mid]);
+}
+
+/** Reorders `a` until `a[k]` is what it would be once sorted, with nothing larger before it. */
+function partition(a, k) {
+  let lo = 0, hi = a.length - 1;
+  while (lo < hi) {
+    const pivot = a[(lo + hi) >> 1];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (a[i] < pivot) i++;
+      while (a[j] > pivot) j--;
+      if (i <= j) { const t = a[i]; a[i++] = a[j]; a[j--] = t; }
+    }
+    if (k <= j) hi = j; else if (k >= i) lo = i; else return;
+  }
 }
 
 function medianNumber(arr) {
@@ -260,9 +279,14 @@ export function gaussianBlur(src, w, h, sigma) {
   const sums = new Float64Array(w);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) sums[x] = tmp[y * w + x] * kernel[radius];
-    for (let k = 1; k <= radius; k++) {
+    for (let k = 1; k <= radius; k += 2) { // two distances per pass
       const above = Math.max(0, y - k) * w, below = Math.min(h - 1, y + k) * w, weight = kernel[radius + k];
-      for (let x = 0; x < w; x++) sums[x] += (tmp[above + x] + tmp[below + x]) * weight;
+      if (k === radius) {
+        for (let x = 0; x < w; x++) sums[x] += (tmp[above + x] + tmp[below + x]) * weight;
+        break;
+      }
+      const above2 = Math.max(0, y - k - 1) * w, below2 = Math.min(h - 1, y + k + 1) * w, weight2 = kernel[radius + k + 1];
+      for (let x = 0; x < w; x++) sums[x] = sums[x] + (tmp[above + x] + tmp[below + x]) * weight + (tmp[above2 + x] + tmp[below2 + x]) * weight2;
     }
     out.set(sums, y * w);
   }
@@ -285,6 +309,14 @@ function negativeScaleNormalizedLoG(src, w, h, sigma) {
     }
   }
   return out;
+}
+
+/** The same at half the resolution once the scale is coarse enough for that to make no difference. */
+function coarseLoG(src, w, h, sigma, shared = {}) {
+  const hw = w >> 1, hh = h >> 1;
+  if (sigma < 2.6 || hw < 16 || hh < 16) return negativeScaleNormalizedLoG(src, w, h, sigma);
+  shared.half ??= resizeBilinear(src, w, h, hw, hh); // calls for the same image pass the same object
+  return resizeBilinear(negativeScaleNormalizedLoG(shared.half, hw, hh, sigma / 2), hw, hh, w, h);
 }
 
 function erodeMask(mask, w, h, iterations = 1) {
@@ -374,7 +406,7 @@ function circularMeanDeg(hues) {
 
 // ---------- Stage 1: Preprocessing ----------
 
-function preprocessRGBA(rgba, origW, origH, maxDim) {
+function preprocessRGBA(rgba, origW, origH, maxDim, average = false) {
   const longSide = Math.max(origW, origH);
   let scale = 1.0;
   let w = origW, h = origH;
@@ -384,21 +416,11 @@ function preprocessRGBA(rgba, origW, origH, maxDim) {
     h = Math.max(1, Math.round(origH * scale));
   }
 
-  const origCount = origW * origH;
-  const r0 = new Float32Array(origCount);
-  const g0 = new Float32Array(origCount);
-  const b0 = new Float32Array(origCount);
-  const inv255 = 1 / 255;
-  for (let i = 0; i < origCount; i++) {
-    const p = i * 4;
-    r0[i] = rgba[p] * inv255;
-    g0[i] = rgba[p + 1] * inv255;
-    b0[i] = rgba[p + 2] * inv255;
-  }
-
-  const r = scale < 1 ? resizeBilinear(r0, origW, origH, w, h) : r0;
-  const g = scale < 1 ? resizeBilinear(g0, origW, origH, w, h) : g0;
-  const b = scale < 1 ? resizeBilinear(b0, origW, origH, w, h) : b0;
+  // Averaging blocks of pixels first keeps the noise and the fine line edges of a large photo from aliasing.
+  const bin = average ? Math.max(1, Math.floor(1 / scale)) : 1;
+  const [r0, g0, b0] = colorPlanes(rgba, origW, origH, bin);
+  const fit = (plane) => (scale < 1 ? resizeBilinear(plane, Math.floor(origW / bin), Math.floor(origH / bin), w, h) : plane);
+  const r = fit(r0), g = fit(g0), b = fit(b0);
 
   const count = w * h;
   const luma = new Float32Array(count);
@@ -417,6 +439,8 @@ function preprocessRGBA(rgba, origW, origH, maxDim) {
   // Downsampled normalized flat-field illumination correction
   const { illum, flatR, flatG, flatB, flatLuma, uniformity } = flatField(r, g, b, luma, fovMask, w, h);
 
+  const falseColor = findFalseColor(r, g, b, flatLuma, fovMask, w, h);
+
   // Focus & glare QC
   const focusScore = computeFocusScore(flatLuma, fovMask, w, h);
   let glareCount = 0;
@@ -427,10 +451,56 @@ function preprocessRGBA(rgba, origW, origH, maxDim) {
 
   return {
     w, h, origW, origH, scale,
-    luma, flatR, flatG, flatB, flatLuma, illum,
+    luma, flatR, flatG, flatB, flatLuma, illum, falseColor,
     fovMask, vignetteDetected, fovCircle, fovCoverage,
-    focusScore, glareRatio, uniformity, isGrayscale,
+    focusScore, glareRatio, uniformity, isGrayscale, isCrop: average,
   };
+}
+
+/** Channel value from which the sensor counts as saturated. */
+const SATURATED = 0.985;
+/** Below this ratio of the weakest to the strongest channel, the light has a clear tint. */
+const CLEAR_TINT_RATIO = 0.87;
+
+/**
+ * Pixels whose color means nothing. Where a channel saturates, the others catch up: under a warm lamp a bright
+ * live core clips in red and looks blue. JPEG also stores color more coarsely than brightness, so with a tinted
+ * lamp every bright spot shifts to blue. Stain only darkens, so what is brighter than the glass can be left out.
+ */
+function findFalseColor(r, g, b, flatLuma, fovMask, w, h) {
+  const top = new Float32Array(w * h);
+  const mids = [r, g, b].map((plane) => {
+    const seen = [];
+    for (let i = 0; i < plane.length; i += 7) if (fovMask[i]) seen.push(plane[i]);
+    return medianFloat(seen);
+  });
+  let any = false;
+  for (let i = 0; i < top.length; i++) { top[i] = Math.max(r[i], g[i], b[i]); if (top[i] >= SATURATED) any = true; }
+  let mask = new Uint8Array(w * h);
+  if (any) {
+    const smooth = gaussianBlur(top, w, h, 1);
+    for (let i = 0; i < mask.length; i++) mask[i] = smooth[i] >= SATURATED ? 1 : 0;
+    mask = dilateMask(mask, w, h, 1);
+  }
+  if (Math.min(...mids) < CLEAR_TINT_RATIO * Math.max(...mids)) for (let i = 0; i < mask.length; i++) if (flatLuma[i] > 1.02) mask[i] = 1;
+  return mask;
+}
+
+/** Red, green and blue as 0..1 planes, averaged over blocks of `bin` x `bin` pixels. */
+function colorPlanes(rgba, w, h, bin) {
+  const bw = Math.floor(w / bin), bh = Math.floor(h / bin), k = 1 / (255 * bin * bin);
+  const planes = [0, 1, 2].map(() => new Float32Array(bw * bh));
+  const [r, g, b] = planes;
+  for (let y = 0; y < bh * bin; y++) {
+    const row = Math.floor(y / bin) * bw;
+    let p = y * w * 4;
+    for (let x = 0; x < bw; x++) {
+      let sr = 0, sg = 0, sb = 0;
+      for (let j = 0; j < bin; j++, p += 4) { sr += rgba[p]; sg += rgba[p + 1]; sb += rgba[p + 2]; }
+      r[row + x] += sr * k; g[row + x] += sg * k; b[row + x] += sb * k;
+    }
+  }
+  return planes;
 }
 
 /**
@@ -469,6 +539,13 @@ function detectGrayscale(rgba, origW, origH, fovMask, w, h) {
   const brightest = Math.max(...mid), dimmest = Math.min(...lit.map((c) => mid[c]));
   // Ordinary lamp light is a weak tint, and says nothing about whether the camera sees color.
   if (lit.length === 3 && dimmest > 0.8 * brightest) return false;
+  // A halogen lamp turned down is a stronger one, but red, green and blue then fall off the way a glowing
+  // filament does. With nothing but live cells in view, that is all the color there is.
+  const [redMid, greenMid, blueMid] = mid;
+  if (lit.length === 3 && redMid > greenMid && greenMid > blueMid) {
+    const falloff = Math.log(redMid / blueMid) / Math.log(redMid / greenMid);
+    if (falloff > 1.4 && falloff < 6) return false;
+  }
   const tolerance = 0.015 + 2.5 / dimmest; // the second term is rounding and noise of a dim channel
   let colored = 0;
   for (const p of samples) {
@@ -503,7 +580,17 @@ function detectEyepieceFOV(luma, w, h) {
     }
   }
   const cornerMed = medianFloat(corners);
-  if (centerMed < 0.12 || cornerMed > centerMed * 0.52) {
+  const dimCenter = centerMed < 0.12, litCorners = cornerMed > centerMed * 0.52;
+  // Stray light can brighten the corners around an eyepiece view. Its dark rim still gives it away.
+  const ringed = dimCenter || litCorners ? findRingedCircle(luma, w, h) : null;
+  if (ringed) {
+    const mask = new Uint8Array(count);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) if ((x - ringed.cx) ** 2 + (y - ringed.cy) ** 2 <= ringed.r * ringed.r) mask[y * w + x] = 1;
+    }
+    return { fovMask: mask, vignetteDetected: true, circle: ringed };
+  }
+  if (dimCenter || litCorners) {
     const all = new Uint8Array(count);
     all.fill(1);
     return { fovMask: all, vignetteDetected: false, circle: null };
@@ -518,7 +605,7 @@ function detectEyepieceFOV(luma, w, h) {
   for (let i = 0; i < raw.length; i++) raw[i] = smooth[i] > thresh ? 1 : 0;
 
   const mask = new Uint8Array(count);
-  const circle = fitEyepieceCircle(raw, sw, sh, luma, w, h);
+  const circle = fitEyepieceCircle(raw, sw, sh, luma, w, h) || findRingedCircle(luma, w, h);
   if (circle) {
     let inside = 0;
     for (let y = 0; y < h; y++) {
@@ -546,6 +633,52 @@ function detectEyepieceFOV(luma, w, h) {
     return { fovMask: mask, vignetteDetected: false, circle: null };
   }
   return { fovMask: mask, vignetteDetected: true, circle: null };
+}
+
+/**
+ * Circle { cx, cy, r } in working px around a view that is closed in by a dark rim, however bright the image
+ * is beyond it, or null. Looking outward from the center, the brightness must drop to under half at the same
+ * circle in most directions.
+ */
+function findRingedCircle(luma, w, h) {
+  const f = Math.max(1, Math.min(w, h) / 240), sw = Math.round(w / f), sh = Math.round(h / f), side = Math.min(sw, sh);
+  const small = gaussianBlur(resizeBilinear(luma, w, h, sw, sh), sw, sh, 1.2);
+  const RAYS_OUT = 120, gap = Math.max(3, side * 0.035);
+  const edges = [];
+  let inFrame = 0;
+  for (let k = 0; k < RAYS_OUT; k++) {
+    const ux = Math.cos((2 * Math.PI * k) / RAYS_OUT), uy = Math.sin((2 * Math.PI * k) / RAYS_OUT);
+    const at = (t) => {
+      const x = Math.round(sw / 2 + t * ux), y = Math.round(sh / 2 + t * uy);
+      return x < 0 || y < 0 || x >= sw || y >= sh ? NaN : small[y * sw + x];
+    };
+    let best = 2, edge = null, seen = false;
+    for (let t = side * 0.18; ; t++) {
+      const outer = at(t + gap);
+      if (Number.isNaN(outer)) break;
+      if (t > side * 0.4) seen = true;
+      // The step has to be from something lit to something dark, over a short distance.
+      const ratio = (Math.min(at(t - gap), at(t - 0.5 * gap)) + 0.01) / (Math.max(outer, at(t + 0.6 * gap)) + 0.01);
+      if (ratio > best && at(t - gap) > 0.08) { best = ratio; edge = [sw / 2 + t * ux, sh / 2 + t * uy]; }
+    }
+    if (seen) inFrame++;
+    if (edge) edges.push(edge);
+  }
+  if (edges.length < 0.5 * RAYS_OUT) return null;
+  const near = (c) => edges.filter(([x, y]) => Math.abs(Math.hypot(x - c.cx, y - c.cy) - c.r) <= 0.025 * c.r);
+  let kept = [];
+  const third = Math.floor(edges.length / 3);
+  for (let i = 0; i < edges.length; i++) {
+    for (const turn of [0, 5, 11]) {
+      const c = leastSquaresCircle([edges[i], edges[(i + third + turn) % edges.length], edges[(i + 2 * third - turn) % edges.length]]);
+      if (!c || c.r < 0.3 * side || c.r > side) continue;
+      const fit = near(c);
+      if (fit.length > kept.length) kept = fit;
+    }
+  }
+  if (kept.length < 0.5 * RAYS_OUT || kept.length < 0.6 * inFrame) return null;
+  const c = leastSquaresCircle(kept);
+  return c && { cx: (c.cx + 0.5) * (w / sw) - 0.5, cy: (c.cy + 0.5) * (h / sh) - 0.5, r: c.r * (w / sw) * 0.965 };
 }
 
 /**
@@ -664,9 +797,9 @@ function flatField(r, g, b, luma, fovMask, w, h) {
   return { illum, flatR, flatG, flatB, flatLuma, uniformity };
 }
 
-function computeFocusScore(flatLuma, fovMask, w, h) {
+function computeFocusScore(flatLuma, fovMask, w, h, margin = 3) {
   if (w < 5 || h < 5) return 0;
-  const inner = erodeMask(fovMask, w, h, 3);
+  const inner = erodeMask(fovMask, w, h, margin);
   let sum = 0, sumSq = 0, n = 0;
   for (let y = 2; y < h - 2; y++) {
     const row = y * w;
@@ -692,6 +825,8 @@ function computeFocusScore(flatLuma, fovMask, w, h) {
  */
 const MAX_SUB_SQUARE_RATIO = 0.48;
 const MAX_PLAIN_SQUARE_RATIO = 0.65;
+/** Beyond this, so few lines fit in the view that their spacing alone does not tell which ruling it is. */
+const MAX_CLEAR_SPACING_RATIO = 0.34;
 
 /**
  * Finds the rulings, the scale and the counting grid. All line positions, origins and squares are in grid
@@ -710,10 +845,11 @@ function analyzeGrid(prep, params) {
 
   const tilt = { rotation_deg: 0, rotation_cx: ((w - 1) / 2) * invScale, rotation_cy: ((h - 1) / 2) * invScale };
   let view = prep.fovMask;
-  let darkDev = new Float32Array(count);
-  for (let i = 0; i < count; i++) {
-    darkDev[i] = view[i] ? Math.max(0, Math.min(1, 1 - flatLuma[i])) : 0;
-  }
+  const deviation = (of) => {
+    const dev = new Float32Array(count);
+    for (let i = 0; i < count; i++) if (prep.fovMask[i]) dev[i] = Math.max(0, Math.min(1, of(flatLuma[i])));
+    return dev;
+  };
   // The dark rim of an eyepiece looks like a line wherever it runs along an axis, so lines are searched for
   // a little further in.
   const c = prep.fovCircle;
@@ -723,32 +859,61 @@ function analyzeGrid(prep, params) {
   }
 
   const minSep = (n) => (pairs ? Math.max(4, Math.floor(n / 160)) : Math.max(6, Math.floor(n / 45)));
-  const findLines = (dark, mask) => ({
-    dark, mask, h: findAxisLines(dark, mask, w, h, true, minSep(h)), v: findAxisLines(dark, mask, w, h, false, minSep(w)),
-  });
-  let found = null;
+  const findLines = (dark, mask) => {
+    const bg = gaussianBlur(dark, w, h, 4.0);
+    return { mask, h: findAxisLines(dark, bg, mask, w, h, true, minSep(h)), v: findAxisLines(dark, bg, mask, w, h, false, minSep(w)) };
+  };
   // A free field with a known scale and no ruling to remove needs no deskewing.
-  if (params.auto_deskew !== false && !(params.grid_mode === "free_fov" && manualScale && !params.enable_grid_suppression)) {
-    const deg = estimateTilt(darkDev, view, w, h);
+  const canTurn = params.auto_deskew !== false && !(params.grid_mode === "free_fov" && manualScale && !params.enable_grid_suppression);
+  const search = (dev) => {
+    const deg = canTurn ? estimateTilt(dev, view, w, h) : 0;
     if (deg) {
-      const turned = findLines(rotateToGrid(darkDev, w, h, deg), rotateToGrid(view, w, h, deg));
-      if (turned.h.lines.length >= 2 && turned.v.lines.length >= 2) {
-        found = turned;
-        tilt.rotation_deg = deg;
-      }
+      const turned = findLines(rotateToGrid(dev, w, h, deg), rotateToGrid(view, w, h, deg));
+      if (turned.h.lines.length >= 2 && turned.v.lines.length >= 2) return { ...turned, deg };
+    }
+    return { ...findLines(dev, view), deg: 0 };
+  };
+  let found = search(deviation((v) => 1 - v));
+  // Rulings are dark in ordinary brightfield, but bright on metallic slides and in phase contrast, and some have
+  // a bright groove between two dark edges. Those are tried when dark lines alone do not make a clear grid.
+  const quality = ({ h: rows, v: cols }) => Math.min(rows.lines.length, cols.lines.length, 5) * Math.min(rows.strength, cols.strength);
+  if (quality(found) < 2) {
+    for (const of of [(v) => v - 1, (v) => Math.abs(v - 1)]) {
+      const other = search(deviation(of));
+      if (quality(other) > 1.15 * quality(found)) found = other;
     }
   }
-  if (!found) found = findLines(darkDev, view);
-  ({ dark: darkDev, mask: view } = found);
-  const { lines: hLines, strength: hStrength } = found.h;
-  const { lines: vLines, strength: vStrength } = found.v;
-
-  const rows = ruledRows(darkDev, hLines, w, h, true), cols = ruledRows(darkDev, vLines, w, h, false);
-  const gridMask = rulingMask(rows, cols, prep.fovMask, w, h, tilt.rotation_deg);
+  tilt.rotation_deg = found.deg;
+  view = found.mask;
+  let { lines: hLines, strength: hStrength } = found.h;
+  let { lines: vLines, strength: vStrength } = found.v;
 
   // Rulings every 0.05 mm can be under 3.5% of the frame when 1 mm fills it.
-  const minSpacing = isFull ? 0.035 : 0.022;
+  const minSpacing = isFull ? 0.024 : 0.022;
   const spacingOf = (lines, dim) => (pairs ? repeatPeriod(lines, dim * minSpacing, dim * 0.92) : null) ?? estimateSpacing(lines, dim, minSpacing);
+  // The peaks above only say where to look. Tracing gives each ruling its bend, its width and its true center.
+  const bandsOf = (lines, dim, horizontal) => (lines.length ? traceRulings(prep, tilt.rotation_deg, lines, spacingOf(lines, dim), horizontal) : []);
+  const rowBands = bandsOf(hLines, h, true), colBands = bandsOf(vLines, w, false);
+  const tracedDeg = tilt.rotation_deg;
+  const place = { fov_circle: null };
+  if (c) place.fov_circle = { cx: r2(c.cx * invScale), cy: r2(c.cy * invScale), r: r2(c.r * invScale) };
+  // Triple lines are the borders of the 1 mm squares, which settles both the scale and where a square starts.
+  const bordered = !isCenter && !pairs && chamber.ruling_um.join() === "250" && params.grid_mode !== "free_fov";
+  const borders = bordered ? borderSquare(rowBands, colBands, isFull ? 3 : 1, (rect) =>
+    squareCoverages([rect.map((v) => v * invScale)], { ...place, ...tilt }, prep.origW, prep.origH)[0]) : null;
+  if (rowBands.length >= 2 && colBands.length >= 2) {
+    // The optics bend the rulings, so they are measured where they pass the square, and so is their tilt.
+    const mid = borders ? borders.center : [(w - 1) / 2, (h - 1) / 2];
+    const slopeAt = (b, along) => ((b.slope + 2 * b.bend * ((2 * along) / (b.length - 1) - 1)) * 2) / (b.length - 1);
+    const near = (list, at) => [...list].sort((a, b) => Math.abs(a.pos - at) - Math.abs(b.pos - at)).slice(0, 4);
+    const lean = (medianNumber(near(colBands, mid[0]).map((b) => slopeAt(b, mid[1]))) - medianNumber(near(rowBands, mid[1]).map((b) => slopeAt(b, mid[0])))) / 2;
+    const extra = params.auto_deskew !== false && Math.abs(lean) > 0.004 && Math.abs(lean) < 0.05 ? Math.atan(lean) : 0;
+    if (extra) tilt.rotation_deg = r2(tracedDeg + (extra * 180) / Math.PI);
+    const turn = ((tilt.rotation_deg - tracedDeg) * Math.PI) / 180, px = (w - 1) / 2, py = (h - 1) / 2;
+    hLines = rowBands.map((b) => { const y = rulingAt(b, mid[0]); return py + Math.sin(turn) * (mid[0] - px) + Math.cos(turn) * (y - py); });
+    vLines = colBands.map((b) => { const x = rulingAt(b, mid[1]); return px + Math.cos(turn) * (x - px) - Math.sin(turn) * (mid[1] - py); });
+  }
+
   const spH = spacingOf(hLines, h);
   const spV = spacingOf(vLines, w);
   const spacings = [spH, spV].filter((v) => v !== null);
@@ -761,15 +926,32 @@ function analyzeGrid(prep, params) {
   let foundUm = null; // distance between the lines found, where that differs from the pitch above
 
   let autoDetected = false;
+  let isAmbiguous = false;
+  let scaleConfirmed = false;
+  let readAsBorder = false; // a lone spacing taken for a whole 1 mm
   let confidence = 0;
   let pxPerUmOrig = 0;
 
   if (manualScale) {
     pxPerUmOrig = manualScale;
   } else if (subSpacingWork !== null && hLines.length >= 2 && vLines.length >= 2) {
-    const minDim = Math.min(w, h);
+    const minDim = c ? Math.min(w, h, 2 * c.r) : Math.min(w, h);
     let largeSqWork;
-    if (rulings.length > 1 || rulings[0] !== 250) {
+    // Single lines between triple ones, or four steps from one triple line to the next: a step is 0.25 mm.
+    const isQuarter = bordered && [rowBands, colBands].some((list) => list.some((b) => b.triple) && list.some((b) => !b.triple));
+    if (isQuarter) {
+      if (spacings.length === 2 && Math.max(...spacings) > 1.6 * Math.min(...spacings)) subSpacingWork = Math.min(...spacings);
+      const sides = [[rowBands, hLines], [colBands, vLines]].flatMap(([list, at]) => {
+        const triples = at.filter((_, i) => list[i].triple);
+        return triples.slice(1).map((v, i) => v - triples[i]).filter((d) => Math.abs(d / subSpacingWork - 4) < 0.35);
+      });
+      largeSqWork = borders?.spans === 2 && !isFull
+        ? (vLines[borders.cols[1]] - vLines[borders.cols[0]] + hLines[borders.rows[1]] - hLines[borders.rows[0]]) / 2
+        : sides.length ? medianNumber(sides) : 4 * subSpacingWork;
+      subSpacingWork = largeSqWork / 4;
+      foundUm = 250;
+      scaleConfirmed = true;
+    } else if (rulings.length > 1 || rulings[0] !== 250) {
       // Makler, Kova, Malassez. The geometric mean does not depend on which way round a Malassez grid lies.
       const geoMean = (list) => Math.exp(list.reduce((a, v) => a + Math.log(v), 0) / list.length);
       subSpacingWork = geoMean(spacings);
@@ -785,7 +967,7 @@ function analyzeGrid(prep, params) {
       if (spacings.length === 2 && Math.max(...spacings) > 1.6 * Math.min(...spacings)) subSpacingWork = Math.min(...spacings);
       const ratio = subSpacingWork / minDim;
       if (isFull) {
-        largeSqWork = (ratio >= 0.05 && ratio <= 0.14) ? subSpacingWork * 4 : subSpacingWork;
+        largeSqWork = (ratio >= 0.026 && ratio <= 0.14) ? subSpacingWork * 4 : subSpacingWork;
       } else if (isCenter) {
         // Normally the 0.2 mm squares. Tighter lines are the 0.05 mm rulings inside them, or every second
         // one: take the largest 1 mm span that real lines confirm. Wider ones are the outer border alone.
@@ -810,6 +992,7 @@ function analyzeGrid(prep, params) {
           let perMm = Math.max(x ?? 0, y ?? 0) || null;
           if (!perMm && ratio <= MAX_SUB_SQUARE_RATIO) perMm = ratio >= 0.04 && ratio < 0.08 ? 5 : ratio < 0.04 ? 20 : 4;
           largeSqWork = subSpacingWork * (perMm || 1);
+          readAsBorder = !perMm;
           if (perMm) pitchX = pitchY = 1000 / perMm;
         }
       }
@@ -818,6 +1001,10 @@ function analyzeGrid(prep, params) {
     pxPerUmOrig = (largeSqWork * invScale) / 1000;
     autoDetected = true;
     confidence = Math.max(0, Math.min(1, 0.5 * (hStrength + vStrength)));
+    // Zoomed in, a few lines look the same whether they are 0.25 or 1 mm apart.
+    isAmbiguous = !scaleConfirmed && !isCenter && rulings.join() === "250" && params.grid_mode !== "free_fov"
+      && (Math.max(hLines.length, vLines.length) <= 3 || subSpacingWork / minDim > MAX_CLEAR_SPACING_RATIO);
+    if (isAmbiguous) confidence = Math.min(confidence, 0.4);
   } else {
     const fovSpan = Math.min(w, h);
     const largeSqWork = isFull ? (fovSpan * 0.9) / 3 : fovSpan * 0.82;
@@ -835,6 +1022,10 @@ function analyzeGrid(prep, params) {
   // A pair of lines one full grid apart settles the origin. Trusting the first line alone would shift the
   // grid whenever a line is missed or one from the next square is in view.
   const originAlong = (lines, dim, grid, pitchUm, horizontal) => {
+    if (borders && scaleConfirmed) {
+      const [from, to] = horizontal ? borders.rows : borders.cols;
+      return ((lines[from] + lines[to]) / 2) * invScale - grid / 2;
+    }
     const pair = scaleKnown ? findSpan(lines, grid * scale, dim) : null;
     if (pair !== null) return pair * invScale;
     const centered = Math.max(0, (dim * invScale - grid) * 0.5);
@@ -854,8 +1045,7 @@ function analyzeGrid(prep, params) {
 
   const n = gridLayout(params.grid_mode).n;
   const stepPx = gridWOrig / n;
-  const place = { ...tilt, fov_circle: null };
-  if (c) place.fov_circle = { cx: r2(c.cx * invScale), cy: r2(c.cy * invScale), r: r2(c.r * invScale) };
+  Object.assign(place, { ...tilt, fov_circle: place.fov_circle });
   // An eyepiece view that is not round has no compact description, so it is measured on the mask itself.
   const inView = prep.vignetteDetected && !c
     ? (x, y) => prep.fovMask[Math.min(h - 1, Math.floor(y * scale)) * w + Math.min(w - 1, Math.floor(x * scale))]
@@ -878,9 +1068,11 @@ function analyzeGrid(prep, params) {
     }
   }
 
-  const inpaintedLuma = params.enable_grid_suppression && gridMask.includes(1)
-    ? removeRulings(prep, gridMask, rows, cols, tilt.rotation_deg, params.max_cell_diameter_um * 0.5 * pxPerUmOrig * scale)
-    : new Float32Array(flatLuma);
+  const cleaned = params.enable_grid_suppression && rowBands.length + colBands.length
+    ? removeRulings(prep, rowBands, colBands, tracedDeg)
+    : null;
+  const inpaintedLuma = cleaned ? cleaned.luma : new Float32Array(flatLuma);
+  const gridMask = cleaned ? cleaned.bandMask : new Uint8Array(count);
 
   return {
     calibration: {
@@ -894,6 +1086,7 @@ function analyzeGrid(prep, params) {
       auto_detected: autoDetected,
       // True when no ruling was found and no scale was given: every length is then a guess.
       scale_estimated: !scaleKnown,
+      ...(isAmbiguous && { scale_ambiguous: true, spacing_read_um: readAsBorder ? 1000 : Math.round(foundUm ?? pitchX) }),
       confidence: Math.round(confidence * 1000) / 1000,
       h_line_positions: hLines.map((y) => Math.round(y * invScale * 10) / 10),
       v_line_positions: vLines.map((x) => Math.round(x * invScale * 10) / 10),
@@ -914,6 +1107,8 @@ function analyzeGrid(prep, params) {
     },
     gridMask,
     inpaintedLuma,
+    cleaned,
+    bands: { rows: rowBands, cols: colBands },
   };
 }
 
@@ -1017,45 +1212,6 @@ function estimateTilt(dark, view, w, h) {
   const { deg, q } = sharpest(fine, around(second, 0.05, 4));
   const gain = q / Math.max(fine(0), 1e-12);
   return Math.abs(deg) < 0.12 || gain < (Math.abs(deg) < 1 ? 1.05 : 1.12) ? 0 : r2(deg);
-}
-
-/** Flags every row (or column) covered by a ruling, including the close companions of a triple line. */
-function ruledRows(darkDev, lines, w, h, horizontal) {
-  const n = horizontal ? h : w, len = horizontal ? w : h;
-  const flags = new Uint8Array(n);
-  const lineHW = Math.max(1, Math.round(Math.min(w, h) / 420));
-  const tripleSearch = Math.max(4, Math.round(Math.min(w, h) / 140));
-  for (const line of lines) {
-    const lo = Math.max(0, line - tripleSearch), hi = Math.min(n - 1, line + tripleSearch);
-    const prof = new Float32Array(hi - lo + 1);
-    for (let p = lo; p <= hi; p++) {
-      let s = 0;
-      for (let k = 0; k < len; k++) s += horizontal ? darkDev[p * w + k] : darkDev[k * w + p];
-      prof[p - lo] = s / len;
-    }
-    const peak = prof[line - lo];
-    for (let p = lo; p <= hi; p++) {
-      if (Math.abs(p - line) <= lineHW || prof[p - lo] >= peak * 0.42) flags.fill(1, Math.max(0, p - 1), Math.min(n, p + 2));
-    }
-  }
-  return flags;
-}
-
-/** Image pixels on a flagged row or column of the grid. */
-function rulingMask(rows, cols, fovMask, w, h, deg) {
-  const mask = new Uint8Array(w * h);
-  const cos = Math.cos((deg * Math.PI) / 180), sin = Math.sin((deg * Math.PI) / 180), cx = (w - 1) / 2, cy = (h - 1) / 2;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      if (!fovMask[i]) continue;
-      const gx = deg ? Math.round(cx + cos * (x - cx) - sin * (y - cy)) : x;
-      const gy = deg ? Math.round(cy + sin * (x - cx) + cos * (y - cy)) : y;
-      // Turned a few degrees, a corner of the image can fall outside the arrays.
-      if (rows[gy] || cols[gx]) mask[i] = 1;
-    }
-  }
-  return mask;
 }
 
 /**
@@ -1206,6 +1362,32 @@ function isOutOfView(fovMask, w, h, horizontal, step) {
   };
 }
 
+/**
+ * The square `sides` mm wide between triple lines that is seen best, or null when none is nearly complete:
+ * { rows, cols } as pairs of band indices and its `center`. `coverage` rates a square given in working px.
+ */
+function borderSquare(rowBands, colBands, sides, coverage) {
+  const pairs = (list) => {
+    const triples = list.flatMap((b, i) => (b.triple ? [i] : []));
+    const singles = list.filter((b) => !b.triple);
+    if (triples.length < 2 || !singles.length) return [];
+    const gaps = triples.slice(1).map((i, k) => list[i].pos - list[triples[k]].pos);
+    const side = Math.min(...gaps);
+    return triples.flatMap((a) => triples.filter((b) => Math.abs((list[b].pos - list[a].pos) / side - sides) < 0.12 * sides).map((b) => [a, b]));
+  };
+  let best = null;
+  for (const rows of pairs(rowBands)) {
+    for (const cols of pairs(colBands)) {
+      const [x0, x1] = cols.map((i) => colBands[i].pos), [y0, y1] = rows.map((i) => rowBands[i].pos);
+      const ratio = (x1 - x0) / (y1 - y0);
+      if (ratio < 0.85 || ratio > 1.18) continue;
+      const seen = coverage([x0, y0, x1, y1]);
+      if (!best || seen > best.seen + 1e-6) best = { rows, cols, seen, center: [(x0 + x1) / 2, (y0 + y1) / 2], spans: 2 };
+    }
+  }
+  return best && (sides > 1 || best.seen >= MIN_COVERAGE) ? best : null;
+}
+
 /** First line of the most central pair spaced one full grid apart, or null. */
 function findSpan(lines, span, dim) {
   let best = null, bestOff = Infinity;
@@ -1219,12 +1401,11 @@ function findSpan(lines, span, dim) {
   return best;
 }
 
-function findAxisLines(darkDev, fovMask, w, h, horizontal, minSep) {
+function findAxisLines(darkDev, bg, fovMask, w, h, horizontal, minSep) {
   const n = horizontal ? h : w;
   const m = horizontal ? w : h;
   const minSpan = Math.max(32, m * 0.28);
 
-  const bg = gaussianBlur(darkDev, w, h, 4.0);
   const count = w * h;
   const ridge = new Float32Array(count);
   const fovRidges = [];
@@ -1327,95 +1508,432 @@ function estimateSpacing(lines, dim, minFraction) {
 }
 
 /**
- * Luma without the ruling lines. A line dims whatever it crosses by a constant factor, so dividing by that
- * factor brings back a cell lying across it. Pixels that then look like background, with background around
- * them, are filled from their surroundings instead, which leaves no trace of the line itself.
+ * One traced ruling: a line, or the band of a triple line, that may be bent by the optics. In grid coordinates
+ * (working px) its center lies at `pos + slope * t + bend * (t * t - 1 / 3)`, with t running from -1 to 1 over
+ * `length`. The band covers offsets `lo` to `hi` around it.
  */
-function removeRulings({ flatLuma, fovMask, w, h }, gridMask, rows, cols, deg, maxR) {
-  const count = w * h;
-  const valid = new Float32Array(count);
-  const masked = new Float32Array(count);
-  for (let i = 0; i < count; i++) {
-    if (!gridMask[i]) {
-      valid[i] = 1;
-      masked[i] = flatLuma[i];
-    }
-  }
-  const num = gaussianBlur(masked, w, h, 3.5);
-  const den = gaussianBlur(valid, w, h, 3.5);
+const rulingAt = (band, along) => {
+  const t = (2 * along) / (band.length - 1) - 1;
+  return band.pos + band.slope * t + band.bend * (t * t - 1 / 3);
+};
 
-  // Outside the eyepiece view the luma means nothing; zeros are skipped by lineDimming.
-  const seen = flatLuma.map((v, i) => (fovMask[i] ? v : 0));
-  const straight = deg ? rotateToGrid(seen, w, h, deg) : seen;
-  const rowDim = lineDimming(straight, rows, w, h, true, maxR);
-  const colDim = lineDimming(straight, cols, w, h, false, maxR);
+/** Reads working planes at grid coordinates: bilinear, NaN outside the field of view. */
+function gridSampler({ w, h, fovMask }, deg) {
   const cos = Math.cos((deg * Math.PI) / 180), sin = Math.sin((deg * Math.PI) / 180), cx = (w - 1) / 2, cy = (h - 1) / 2;
-  const out = new Float32Array(flatLuma);
-  for (let i = 0; i < count; i++) {
-    if (!gridMask[i]) continue;
-    const x = i % w, y = Math.floor(i / w);
-    const gx = deg ? cx + cos * (x - cx) - sin * (y - cy) : x;
-    const gy = deg ? cy + sin * (x - cx) + cos * (y - cy) : y;
-    const restored = flatLuma[i] / (dimmingAt(rowDim, gy, gx) * dimmingAt(colDim, gx, gy)); // NaN near a line's end
-    const around = num[i] / Math.max(1e-4, den[i]);
-    if (restored < 0.86 || restored > 1.1 || (restored > 0 && Math.abs(around - 1) > 0.04)) out[i] = Math.min(2, restored);
-    else if (flatLuma[i] < 0.96) out[i] = Math.max(flatLuma[i], around);
-  }
-  return out;
+  return (planes, gx, gy, out, at) => {
+    const dx = gx - cx, dy = gy - cy;
+    const x = deg ? cx + cos * dx + sin * dy : gx, y = deg ? cy - sin * dx + cos * dy : gy;
+    if (!(x >= 0 && y >= 0 && x <= w - 1 && y <= h - 1) || !fovMask[Math.round(y) * w + Math.round(x)]) {
+      for (let c = 0; c < planes.length; c++) out[c][at] = NaN;
+      return;
+    }
+    const x0 = Math.min(w - 2, Math.floor(x)), y0 = Math.min(h - 2, Math.floor(y)), u = x - x0, v = y - y0, p = y0 * w + x0;
+    for (let c = 0; c < planes.length; c++) {
+      const s = planes[c];
+      out[c][at] = (s[p] * (1 - u) + s[p + 1] * u) * (1 - v) + (s[p + w] * (1 - u) + s[p + w + 1] * u) * v;
+    }
+  };
 }
 
-/** Length of line (working px) looked at on either side of a point to measure its dimming. */
-const rulingReach = (maxR) => Math.max(16, Math.min(80, Math.ceil(3 * maxR)));
+/** Median of the first `n` entries of a scratch array, which is reordered. */
+function medianOf(buf, n) {
+  if (!n) return NaN;
+  const part = buf.subarray(0, n).sort();
+  return n & 1 ? part[n >> 1] : 0.5 * (part[(n >> 1) - 1] + part[n >> 1]);
+}
+
+/** Fraction of the stretches along a ruling that must show its cross-section. */
+const MIN_RULING_SHARE = 0.4;
 
 /**
- * How much each flagged row (or column) of the straightened luma is dimmed along its length, from medians
- * over a few cell widths before and after each point, so that a cell on the line does not show in it. NaN
- * where the two sides disagree or one is out of view: the line may end there, and dividing by it would then
- * leave a bright spot.
+ * Follows a ruling found near `guess` along its bend and measures its cross-section, or returns null when
+ * nothing there runs on like a line. `reach` is how far either side is looked at, `minR` a small cell's radius.
  */
-function lineDimming(luma, flags, w, h, horizontal, maxR) {
-  const len = horizontal ? w : h;
-  const reach = rulingReach(maxR);
-  const hop = Math.max(4, reach >> 2);
-  return Array.from(flags, (flag, p) => {
-    if (!flag) return null;
-    const side = (from, to) => {
-      const vals = [];
-      for (let k = Math.max(0, from); k <= Math.min(len - 1, to); k++) {
-        const v = horizontal ? luma[p * w + k] : luma[k * w + p];
-        if (v > 0) vals.push(v);
+function traceRuling(prep, deg, guess, horizontal, reach, maxDrift, stretch, start = null) {
+  const { w, h, flatLuma } = prep;
+  const length = horizontal ? w : h, sample = gridSampler(prep, deg);
+  const U = Math.ceil(reach), width = 2 * U + 1;
+  const parts = Math.max(4, Math.round(length / stretch)), size = length / parts;
+  const step = Math.max(1, Math.floor(size / 24));
+  const one = [new Float32Array(1)], buf = new Float32Array(Math.ceil(size / step) + 2);
+  // Median cross-section of each stretch: cells and specks on the line drop out.
+  const sections = [];
+  for (let k = 0; k < parts; k++) {
+    const dev = new Float32Array(width);
+    let seen = 0;
+    for (let u = 0; u < width; u++) {
+      let n = 0;
+      for (let a = k * size; a < (k + 1) * size; a += step) {
+        const across = guess + u - U;
+        sample([flatLuma], horizontal ? a : across, horizontal ? across : a, one, 0);
+        if (one[0][0] === one[0][0]) buf[n++] = one[0][0];
       }
-      return vals.length >= 3 ? medianFloat(vals) : NaN;
-    };
-    const knots = [];
-    for (let k = 0; k < len + hop; k += hop) {
-      const a = side(k - reach, k), b = side(k, k + reach);
-      if (a >= 0.985 && b >= 0.985) knots.push(1);
-      else knots.push(Math.abs(a - b) <= 0.06 ? Math.max(0.4, (a + b) / 2) : NaN);
+      if (n >= 6) { dev[u] = medianOf(buf, n) - 1; seen++; }
     }
-    return { hop, knots };
+    if (seen < 0.6 * width) continue;
+    sections.push({ t: (2 * (k + 0.5)) / parts - 1, dev });
+  }
+  if (sections.length < 3) return null;
+
+  // Shifting every stretch along the right curve piles the cross-sections up into the sharpest one.
+  const pile = new Float32Array(width);
+  const energy = (slope, bend) => {
+    pile.fill(0);
+    for (const { t, dev } of sections) {
+      const shift = Math.round(slope * t + bend * (t * t - 1 / 3));
+      for (let u = Math.max(0, -shift); u < Math.min(width, width - shift); u++) pile[u] += dev[u + shift];
+    }
+    let mean = 0, sum = 0;
+    for (let u = 0; u < width; u++) mean += pile[u];
+    mean /= width;
+    for (let u = 0; u < width; u++) sum += (pile[u] - mean) ** 2;
+    return sum;
+  };
+  let best = start ? { ...start, e: energy(start.slope, start.bend) } : { slope: 0, bend: 0, e: energy(0, 0) * 1.02 };
+  const search = (slope0, bend0, range, bendRange, d) => {
+    for (let a = -range; a <= range + 1e-6; a += d) {
+      for (let b = -bendRange; b <= bendRange + 1e-6; b += d) {
+        const e = energy(slope0 + a, bend0 + b);
+        if (e > best.e) best = { slope: slope0 + a, bend: bend0 + b, e };
+      }
+    }
+  };
+  if (!start) search(0, 0, maxDrift, maxDrift * 0.6, Math.max(1, maxDrift / 8));
+  search(best.slope, best.bend, Math.max(1, maxDrift / 8), Math.max(1, maxDrift / 8), Math.max(0.5, maxDrift / 32));
+
+  const { slope, bend } = best;
+  const section = new Float32Array(width), vals = new Float32Array(sections.length);
+  const shifted = sections.map(({ t, dev }) => {
+    const shift = slope * t + bend * (t * t - 1 / 3), s0 = Math.floor(shift), f = shift - s0;
+    return Float32Array.from(dev, (_, u) => {
+      const a = dev[Math.max(0, Math.min(width - 1, u + s0))], b = dev[Math.max(0, Math.min(width - 1, u + s0 + 1))];
+      return a * (1 - f) + b * f;
+    });
   });
+  // A line that ends inside the view is still seen on the stretches that have it: average those that agree.
+  const agree = (dev, ref) => {
+    let ab = 0, aa = 0, bb = 0;
+    for (let u = 0; u < width; u++) { ab += dev[u] * ref[u]; aa += dev[u] ** 2; bb += ref[u] ** 2; }
+    return ab / Math.sqrt(Math.max(aa * bb, 1e-12));
+  };
+  for (let u = 0; u < width; u++) section[u] = shifted.reduce((a, d) => a + d[u], 0) / shifted.length;
+  const matching = shifted.filter((d) => agree(d, section) > 0.45);
+  if (matching.length < Math.max(3, MIN_RULING_SHARE * sections.length)) return null;
+  for (let u = 0; u < width; u++) {
+    matching.forEach((d, i) => { vals[i] = d[u]; });
+    section[u] = medianOf(vals, matching.length);
+  }
+  // The optics can spread the colors of a line further than its brightness.
+  const tint = new Float32Array(width), pair = [new Float32Array(1), new Float32Array(1)], diffs = new Float32Array(64);
+  for (let u = 0; u < width; u++) {
+    let n = 0;
+    for (let k = 0; k < 64; k++) {
+      const a = ((k + 0.5) * length) / 64, t = (2 * a) / (length - 1) - 1;
+      const across = guess + slope * t + bend * (t * t - 1 / 3) + u - U;
+      sample([prep.flatB, prep.flatR], horizontal ? a : across, horizontal ? across : a, pair, 0);
+      const d = pair[0][0] - pair[1][0];
+      if (d === d) diffs[n++] = d;
+    }
+    tint[u] = n >= 8 ? medianOf(diffs, n) : 0;
+  }
+  return { pos: guess, slope, bend, length, section, tint, U, share: matching.length / sections.length };
 }
 
-function dimmingAt(lines, pos, along) {
-  const value = (p) => {
-    const line = lines[p];
-    if (!line) return 1;
-    const k = Math.max(0, Math.min(line.knots.length - 1.001, along / line.hop)), k0 = Math.floor(k);
-    return line.knots[k0] + (line.knots[k0 + 1] - line.knots[k0]) * (k - k0);
+/**
+ * Extent of a traced ruling and what it is made of: `lo` and `hi` as offsets, `strokes` as offsets of its single
+ * lines, and `triple` when it has three evenly spaced ones, whose middle one then becomes `pos`.
+ */
+function measureBand(ruling, spacing) {
+  const { section, tint, U } = ruling, width = section.length;
+  const centered = (values) => {
+    const base = medianFloat(values.filter((v) => v !== 0));
+    return values.map((v) => (v !== 0 ? v - base : 0));
   };
-  const p0 = Math.floor(pos), f = pos - p0;
-  return f < 1e-6 ? value(p0) : value(p0) * (1 - f) + value(p0 + 1) * f;
+  // A wide band can fill half of what is looked at, so the noise is read off the calmest part.
+  const noiseOf = (values) => 3.1 * percentileSorted(values.map(Math.abs).filter((v) => v > 0).sort(), 25);
+  const dev = centered(section), hue = centered(tint);
+  const noise = noiseOf(dev);
+  let peak = 0, at = U;
+  for (let u = 0; u < width; u++) {
+    const v = Math.abs(dev[u]) * (1 - 0.5 * Math.abs(u - U) / U);
+    if (v > peak) { peak = v; at = u; }
+  }
+  peak = Math.abs(dev[at]);
+  if (peak < Math.max(0.02, 4 * noise)) return null;
+
+  // Strokes: centers of the parts that have the main polarity and at least 0.35 of its strength. Parts closer
+  // together than the lines of a triple are the two edges of one groove.
+  const sign = Math.sign(dev[at]);
+  const parts = [];
+  for (let u = 0; u < width; u++) {
+    const v = sign * dev[u];
+    if (v < 0.35 * peak) continue;
+    const last = parts[parts.length - 1];
+    if (last && u - last.end <= 1) { last.end = u; last.sum += v; last.moment += v * u; } else parts.push({ start: u, end: u, sum: v, moment: v * u });
+  }
+  const strokes = [];
+  for (const part of parts) {
+    const last = strokes[strokes.length - 1];
+    if (last && part.moment / part.sum - last.moment / last.sum < 0.055 * spacing) { last.sum += part.sum; last.moment += part.moment; last.end = part.end; } else strokes.push(part);
+  }
+  const centers = strokes.map((q) => q.moment / q.sum);
+  let triple = null;
+  for (let a = 0; a < strokes.length; a++) {
+    for (let b = a + 1; b < strokes.length; b++) {
+      for (let c = b + 1; c < strokes.length; c++) {
+        const d1 = centers[b] - centers[a], d2 = centers[c] - centers[b];
+        if (d1 < 3 || Math.abs(d1 - d2) > Math.max(1.5, 0.3 * Math.max(d1, d2)) || d1 + d2 > 0.36 * spacing) continue;
+        if (at < strokes[a].start || at > strokes[c].end) continue;
+        if (!triple || d1 + d2 < triple[2] - triple[0]) triple = [centers[a], centers[b], centers[c]];
+      }
+    }
+  }
+  // The band runs on through every disturbance that is not separated from it by a stretch of plain glass.
+  const edge = Math.max(0.012, 0.06 * peak, Math.min(2.5 * noise, 0.12 * peak)), hueEdge = Math.max(0.02, 0.08 * peak, 3 * noiseOf(hue)), calm = Math.max(3, Math.round(width * 0.03));
+  const grow = (from, dir) => {
+    let end = from;
+    for (let u = from, quiet = 0; u >= 0 && u < width && quiet < calm; u += dir) {
+      if (Math.abs(dev[u]) > edge || Math.abs(hue[u]) > hueEdge) { end = u; quiet = 0; } else quiet++;
+    }
+    return end;
+  };
+  const own = strokes.findIndex((q) => at >= q.start && at <= q.end);
+  const center = triple ? triple[1] : centers[own];
+  const lo = grow(Math.floor(triple ? triple[0] : center), -1) - 1, hi = grow(Math.ceil(triple ? triple[2] : center), 1) + 1;
+  return {
+    ...ruling, pos: ruling.pos + center - U, lo: lo - center, hi: hi - center, peak, polarity: sign, triple: !!triple,
+    strokes: (triple || [center]).map((u) => u - center),
+  };
+}
+
+/** Traces every detected ruling. Hits on the same band are merged, and gaps in the lattice are looked at again. */
+function traceRulings(prep, deg, lines, spacing, horizontal) {
+  const { w, h } = prep, length = horizontal ? w : h, dim = horizontal ? h : w;
+  const S = spacing ?? Math.min(w, h) * 0.12;
+  const reach = Math.max(8, Math.min(0.46 * S, dim * 0.09)), drift = Math.max(2, Math.min(length * 0.022, 0.4 * S));
+  const bands = [];
+  const add = (guess, isRetry) => {
+    if (bands.some((b) => guess >= b.pos + b.lo - 1 && guess <= b.pos + b.hi + 1)) return;
+    const traced = traceRuling(prep, deg, guess, horizontal, reach, drift, Math.max(24, S * 0.45));
+    let band = traced && measureBand(traced, S);
+    if (!band || (isRetry && band.share < 0.6 && band.peak < 0.5 * medianNumber(bands.map((b) => b.peak)))) return;
+    if (Math.abs(band.pos - guess) > 2) { // centered, both sides of the band are measured equally far
+      const again = traceRuling(prep, deg, band.pos, horizontal, reach, drift, Math.max(24, S * 0.45), { slope: band.slope, bend: band.bend });
+      band = (again && measureBand(again, S)) || band;
+    }
+    if (!bands.some((b) => Math.abs(b.pos - band.pos) < 0.25 * S)) bands.push(band);
+  };
+  for (const line of lines) add(line, false);
+  const lattice = spacing && bands.length >= 2 ? fitLattice(bands.map((b) => b.pos).sort((a, b) => a - b), spacing) : null;
+  if (lattice) {
+    const first = lattice.phase - Math.ceil(lattice.phase / lattice.step) * lattice.step;
+    for (let p = first; p < dim; p += lattice.step) {
+      if (p > 2 && p < dim - 3 && !bands.some((b) => Math.abs(b.pos - p) < 0.4 * lattice.step)) add(Math.round(p), true);
+    }
+  }
+  return bands.sort((a, b) => a.pos - b.pos);
+}
+
+/**
+ * Luma and color planes with the rulings taken out. Along each stretch between two crossings the median
+ * cross-section of a band is what the ruling does to plain glass, dark edges and bright grooves alike. Dividing
+ * by it leaves plain glass plain and keeps a cell that lies on the line. Where two bands cross, neither
+ * cross-section holds, so the crossing is filled. Also returns the masks of all bands and of the
+ * crossings, and the noise a band leaves behind.
+ */
+function removeRulings(prep, rowBands, colBands, deg) {
+  const { w, h, flatLuma, flatR, flatG, flatB, fovMask } = prep, count = w * h;
+  const planes = [flatLuma, flatR, flatG, flatB];
+  const sample = gridSampler(prep, deg);
+  // A groove flares where it meets another one, so a crossing reaches a little beyond the two bands.
+  const FLARE = 4;
+  const measure = (band, others, horizontal) => {
+    const width = Math.round(band.hi - band.lo) + 1, len = band.length;
+    const strips = planes.map(() => new Float32Array(width * len));
+    for (let a = 0; a < len; a++) {
+      const c = rulingAt(band, a);
+      for (let u = 0; u < width; u++) {
+        const across = c + band.lo + u;
+        sample(planes, horizontal ? a : across, horizontal ? across : a, strips, a * width + u);
+      }
+    }
+    // Stretches between crossings, cut further where they are long.
+    const blocked = new Uint8Array(len);
+    for (const o of others) {
+      const c = rulingAt(o, band.pos);
+      blocked.fill(1, Math.max(0, Math.floor(c + o.lo - FLARE)), Math.max(0, Math.min(len, Math.ceil(c + o.hi + FLARE) + 1)));
+    }
+    const knots = [];
+    const longest = Math.max(40, Math.min(len * 0.12, 160));
+    for (let a = 0; a < len;) {
+      if (blocked[a]) { a++; continue; }
+      let b = a;
+      while (b < len && !blocked[b]) b++;
+      const n = Math.max(1, Math.round((b - a) / (0.5 * longest)));
+      const half = Math.max((b - a) / (2 * n), Math.min(0.5 * longest, (b - a) / 2) * 0.75);
+      for (let k = 0; k < n; k++) {
+        const mid = a + ((k + 0.5) * (b - a)) / n;
+        knots.push({ at: mid, from: Math.max(a, Math.floor(mid - half)), to: Math.min(b, Math.ceil(mid + half)), group: a });
+      }
+      a = b;
+    }
+    const buf = new Float32Array(len);
+    for (const knot of knots) {
+      const stride = Math.max(1, Math.floor((knot.to - knot.from) / 40));
+      knot.levels = strips.map((strip) => {
+        const level = new Float32Array(width);
+        for (let u = 0; u < width; u++) {
+          let n = 0;
+          for (let a = knot.from; a < knot.to; a += stride) { const v = strip[a * width + u]; if (v === v) buf[n++] = v; }
+          level[u] = n >= 5 ? medianOf(buf, n) : NaN;
+        }
+        return level;
+      });
+    }
+    return { width, knots, strips, blocked, noise: null, flare: null };
+  };
+  const rows = rowBands.map((b) => measure(b, colBands, true)), cols = colBands.map((b) => measure(b, rowBands, false));
+
+  /** Level of a band at a point, and the plain glass level next to it, for one plane. */
+  const levelAt = (m, c, along, u) => {
+    const { knots, width } = m;
+    let k = m.last ?? 0;
+    while (k > 0 && knots[k].at > along && (knots[k - 1].group === knots[k].group || knots[k].from > along)) k--;
+    while (k + 1 < knots.length && (knots[k + 1].at <= along || (knots[k + 1].group !== knots[k].group && knots[k + 1].from <= along))) k++;
+    m.last = k;
+    const a = knots[k], b = knots[k + 1];
+    const u0 = Math.max(0, Math.min(width - 2, Math.floor(u))), f = Math.max(0, Math.min(1, u - u0));
+    const read = (knot, x) => knot.levels[c][x];
+    const mix = (get) => {
+      const va = get(a);
+      if (!b || b.group !== a.group || along <= a.at) return va;
+      const vb = get(b);
+      return va !== va ? vb : vb !== vb ? va : va + ((vb - va) * (along - a.at)) / (b.at - a.at);
+    };
+    const level = mix((q) => read(q, u0) * (1 - f) + read(q, u0 + 1) * f);
+    const glass = mix((q) => read(q, 0) + ((read(q, width - 1) - read(q, 0)) * u) / (width - 1));
+    return [level, glass === glass ? Math.max(0.9, Math.min(1.1, glass)) : 1];
+  };
+
+  // What is left of a band after division, per offset: its own unevenness, which must not pass for cells.
+  const spread = (m) => {
+    const { width, knots, strips } = m, len = strips[0].length / width;
+    const buf = new Float32Array(len), out = new Float32Array(width);
+    for (let u = 0; u < width; u++) {
+      let n = 0;
+      for (const knot of knots) {
+        const level = knot.levels[0][u];
+        if (level !== level) continue;
+        for (let a = knot.from; a < knot.to; a += 3) { const v = strips[0][a * width + u]; if (v === v && n < len) buf[n++] = Math.abs(v - level) / Math.max(level, 0.55); }
+      }
+      out[u] = n ? 1.4826 * medianOf(buf, n) : 0;
+    }
+    return out;
+  };
+  // How a groove flares on its way into a crossing: the median over all crossings of the band, by distance.
+  const FLARE_REACH = 12;
+  const flareOf = (m) => {
+    const { width, blocked, strips } = m, len = blocked.length;
+    const ends = [];
+    for (let a = 1; a < len; a++) {
+      if (blocked[a] && !blocked[a - 1]) ends.push([a - 1, -1]);
+      if (!blocked[a] && blocked[a - 1]) ends.push([a, 1]);
+    }
+    if (ends.length < 5) return null;
+    const flare = strips.map(() => new Float32Array(FLARE_REACH * width)), buf = new Float32Array(ends.length);
+    for (let c = 0; c < strips.length; c++) {
+      for (let d = 0; d < FLARE_REACH; d++) {
+        for (let u = 0; u < width; u++) {
+          let n = 0;
+          for (const [a, dir] of ends) {
+            const along = a + d * dir;
+            if (along < 0 || along >= len || blocked[along]) continue;
+            const v = strips[c][along * width + u], [level] = levelAt(m, c, along, u);
+            if (v === v && level === level) buf[n++] = (v - level) / Math.max(level, 0.55);
+          }
+          if (n >= 5) flare[c][d * width + u] = medianOf(buf, n);
+        }
+      }
+    }
+    // Distance of every position from the nearest crossing, or -1 beyond the reach.
+    const dist = new Int16Array(len).fill(-1);
+    for (const [a, dir] of ends) {
+      for (let d = 0; d < FLARE_REACH; d++) {
+        const along = a + d * dir;
+        if (along >= 0 && along < len && !blocked[along] && (dist[along] < 0 || d < dist[along])) dist[along] = d;
+      }
+    }
+    return { flare, dist };
+  };
+  for (const m of [...rows, ...cols]) {
+    if (!m.knots.length) continue;
+    m.noise = spread(m);
+    m.flare = flareOf(m);
+  }
+
+  const out = planes.map((p) => new Float32Array(p));
+  const bandMask = new Uint8Array(count), crossMask = new Uint8Array(count);
+  const residual = new Float32Array(count);
+  const cos = Math.cos((deg * Math.PI) / 180), sin = Math.sin((deg * Math.PI) / 180), cx = (w - 1) / 2, cy = (h - 1) / 2;
+  const nearLine = (bands, n) => { // bands that can reach each row or column
+    const list = Array.from({ length: n }, () => []);
+    bands.forEach((b, i) => {
+      const wander = Math.abs(b.slope) + Math.abs(b.bend) + 2 + FLARE;
+      for (let p = Math.max(0, Math.floor(b.pos + b.lo - wander)); p <= Math.min(n - 1, Math.ceil(b.pos + b.hi + wander)); p++) list[p].push(i);
+    });
+    return list;
+  };
+  const rowsAt = nearLine(rowBands, h), colsAt = nearLine(colBands, w);
+  const pick = (list, bands, across, along, margin) => {
+    for (const i of list || []) {
+      const u = across - rulingAt(bands[i], along) - bands[i].lo;
+      if (u >= -margin && u <= bands[i].hi - bands[i].lo + margin) return [i, u];
+    }
+    return null;
+  };
+  for (let i = 0; i < count; i++) {
+    if (!fovMask[i]) continue;
+    const x = i % w, y = (i / w) | 0;
+    const gx = deg ? cx + cos * (x - cx) - sin * (y - cy) : x, gy = deg ? cy + sin * (x - cx) + cos * (y - cy) : y;
+    const row = pick(rowsAt[Math.round(gy)], rowBands, gy, gx, 0), col = pick(colsAt[Math.round(gx)], colBands, gx, gy, 0);
+    if (!row && !col) continue;
+    bandMask[i] = 1;
+    if (row ? pick(colsAt[Math.round(gx)], colBands, gx, gy, FLARE) : pick(rowsAt[Math.round(gy)], rowBands, gy, gx, FLARE)) { crossMask[i] = 1; for (const p of out) p[i] = 1; continue; }
+    const [k, u] = row || col, m = (row ? rows : cols)[k], along = row ? gx : gy;
+    if (!m.knots.length) continue;
+    const noise = m.noise[Math.min(m.width - 1, Math.round(u))];
+    const d = m.flare ? m.flare.dist[Math.max(0, Math.min(m.flare.dist.length - 1, Math.round(along)))] : -1;
+    residual[i] = d < 0 ? noise : noise * 1.6;
+    for (let c = 0; c < planes.length; c++) {
+      const [level, glass] = levelAt(m, c, along, u);
+      if (level !== level) { out[c][i] = 1; continue; }
+      const flare = d < 0 ? 0 : m.flare.flare[c][d * m.width + Math.min(m.width - 1, Math.round(u))];
+      const left = (planes[c][i] - level) / Math.max(level / glass, 0.55) - flare;
+      const keep = Math.max(0, Math.min(1, (Math.abs(left) / Math.max(noise, 0.004) - 1.5) / 2));
+      out[c][i] = Math.max(0, Math.min(2, glass + left * keep));
+    }
+  }
+  return { luma: out[0], r: out[1], g: out[2], b: out[3], bandMask, crossMask, residual };
 }
 
 // ---------- Stage 3: Multi-Scale LoG + Watershed Clump Splitting + Viability ----------
 
 /** Stain thresholds that decide what is a cell. The user's own settings only decide its live or dead label. */
 const STAIN_DEFAULTS = defaultParams();
+/**
+ * The same thresholds, relaxed where the caller relaxed both color ones, as a lamp calibration does for pale
+ * stain. Stricter ones only change labels: a cell does not stop being one because it is hardly blue.
+ */
+function cellStainLimits(params) {
+  const { blue_lab_b_threshold: labB, blue_excess_threshold: excess } = STAIN_DEFAULTS;
+  if (!(params.blue_lab_b_threshold >= labB && params.blue_excess_threshold <= excess && params.blue_excess_threshold > 0)) return STAIN_DEFAULTS;
+  return { ...STAIN_DEFAULTS, blue_lab_b_threshold: params.blue_lab_b_threshold, blue_excess_threshold: params.blue_excess_threshold };
+}
 /** Stained hits on a live cell's rim that are paler than this b* are color fringes of the lens. */
 const FRINGE_LAB_B = -12;
 
 function detectCells(prep, grid, params, returnDebug) {
+  if (grid.cleaned) prep = { ...prep, flatR: grid.cleaned.r, flatG: grid.cleaned.g, flatB: grid.cleaned.b };
   const { w, h, flatR, flatG, flatB, fovMask, scale } = prep;
   const luma = grid.inpaintedLuma;
   const count = w * h;
@@ -1435,7 +1953,7 @@ function detectCells(prep, grid, params, returnDebug) {
   const fovLumaSamples = [];
   for (let i = 0; i < count; i++) {
     // Color noise is well above luma noise in a dim photo, and would join separate cells into one area.
-    const bExc = Math.max(0, Math.min(1, flatB[i] - flatR[i] - 2 * blueNoise));
+    const bExc = prep.falseColor[i] ? 0 : Math.max(0, Math.min(1, flatB[i] - flatR[i] - 2 * blueNoise));
     blueExcess[i] = bExc;
     const dark = Math.max(0, Math.min(1, 1 - luma[i]));
     const blueSig = Math.min(1, bExc * 2.5);
@@ -1463,9 +1981,10 @@ function detectCells(prep, grid, params, returnDebug) {
   const darkMax = new Float32Array(count);
   const darkBestS = new Float32Array(count).fill(sigmas[0]);
 
+  const respond = prep.isCrop ? coarseLoG : negativeScaleNormalizedLoG, ofLuma = {}, ofDark = {};
   for (const sf of sigmas) {
-    const logLive = negativeScaleNormalizedLoG(luma, w, h, sf);
-    const logDark = negativeScaleNormalizedLoG(darkCombined, w, h, sf);
+    const logLive = respond(luma, w, h, sf, ofLuma);
+    const logDark = respond(darkCombined, w, h, sf, ofDark);
     for (let i = 0; i < count; i++) {
       if (logLive[i] > liveMax[i]) { liveMax[i] = logLive[i]; liveBestS[i] = sf; }
       if (logDark[i] > darkMax[i]) { darkMax[i] = logDark[i]; darkBestS[i] = sf; }
@@ -1497,7 +2016,7 @@ function detectCells(prep, grid, params, returnDebug) {
   const darkPeakR = Math.max(2, Math.round(minR * 1.2));
   const invScale = 1 / Math.max(scale, 1e-6);
 
-  const context = { luma, darkCombined, blueNoise, prep, grid, params, maxR, sensScale, noiseSigma, liveThresh, invScale };
+  const context = { luma, darkCombined, blueNoise, prep, grid, params, limits: cellStainLimits(params), minR, maxR, sensScale, noiseSigma, liveThresh, invScale };
 
   // (A) Bright-core live peaks
   const liveCoreMin = bgMed + Math.max(0.036 * sensScale, noiseSigma * 1.7);
@@ -1531,24 +2050,49 @@ function detectCells(prep, grid, params, returnDebug) {
     }
   }
 
+  // Phase contrast turns live cells around: a dark body in a bright halo, which would pass for several cells.
+  const inverted = findInvertedCells(darkMax, darkBestS, luma, w, h, { bgMed, minR, maxR, useFOV, peakR: darkPeakR, floor: 0.06 * sensScale })
+    .map((c) => ({ ...c, cell: validateCandidate({ ...c, score: darkMax[Math.round(c.y) * w + Math.round(c.x)], isBright: false, isInverted: true, wasSplit: false, preCirc: null }, context, []) }))
+    .filter((c) => c.cell);
+  if (inverted.length) {
+    const onHalo = (k) => inverted.some((c) => Math.hypot(c.x - k.x, c.y - k.y) < 2.1 * c.r);
+    for (let i = liveCands.length - 1; i >= 0; i--) if (onHalo(liveCands[i])) liveCands.splice(i, 1);
+  }
+
   // The gap between two dark halos looks like a small bright cell. Going from strongest to weakest, drop
   // hits inside a stronger cell, and nearby hits with under 30% of its contrast. The distances and the
   // ratio match the Python engine (GHOST_* in detector.py).
   liveCands.sort((a, b) => b.strength - a.strength);
+  const tint = grid.cleaned ? flatB.map((v, i) => (fovMask[i] && !prep.falseColor[i] ? v - flatR[i] : 0)) : null;
+  const crowd = grid.cleaned ? outlineCells(liveCands, prep, luma, blueMed, maxR, params.min_cell_diameter_um * pxPerUmWork) : null;
   const minOuter = (0.85 * params.min_cell_diameter_um * pxPerUmWork) / (2 * OUTER_TO_CELL);
-  for (const { x, y, r, cell, outer, strength } of liveCands) {
+  for (const { x, y, r, cell, outer, strength, body } of liveCands) {
     if (outer < minOuter) continue;
     const contrast = cell.core_contrast;
+    if (crowd) {
+      const { open_rim: openRim, ...rest } = cell;
+      delete cell.open_rim;
+      if (rest.core_contrast < crowd.faintest || body.r < crowd.smallest) continue;
+      if (openRim && (contrast < 1.4 * crowd.faintest || body.r < 1.2 * crowd.smallest)) continue;
+      // Grains and folds inside a pale dead cell are bright, but the cell around them is blue.
+      const stain = measureStain(tint, luma, fovMask, w, h, Math.round(body.x), Math.round(body.y), Math.max(2.5, 0.85 * Math.min(body.r, crowd.typical)), grid.cleaned);
+      if (stain && stain.excess > 0.045 && stain.even >= 6) continue;
+    }
     const isGhost = liveWorkCircles.some((k) => {
       const d = Math.hypot(k.x - x, k.y - y);
-      return d < 0.7 * k.outer || (d < 2 * k.outer && contrast < 0.3 * k.contrast);
+      if (d < 0.7 * k.outer || (d < 2 * k.outer && contrast < 0.3 * k.contrast)) return true;
+      // Two cells that touch have a dark gap between them. Without one, both hits are spots on one cell.
+      if (!crowd) return false;
+      if (d < 1.5 * crowd.typical && contrast < 0.7 * k.contrast) return true; // the gap where touching cells meet
+      const shared = Math.hypot(k.body.x - body.x, k.body.y - body.y) < 0.6 * Math.min(k.body.r, body.r) && Math.max(k.body.r, body.r) < 1.35 * crowd.typical;
+      return shared || (d < 1.4 * crowd.typical && lowestBetween(luma, w, k, { x, y }) > bgMed + 0.12 * Math.min(contrast, k.contrast));
     });
     if (isGhost) continue;
     // radius_px stays the bright core, which signal measurement relies on.
     cell.outer_radius_px = Math.round(outer * invScale * 100) / 100;
     cell.diameter_um = Math.round(((2 * outer * OUTER_TO_CELL) / pxPerUmWork) * 100) / 100;
     validatedLive.push(cell);
-    liveWorkCircles.push({ x, y, r, outer, contrast, strength, isLive: cell.is_live });
+    liveWorkCircles.push({ x, y, r, outer, contrast, strength, isLive: cell.is_live, body });
     const exclR = Math.max(r * 1.9, minR * 1.6);
     const rr = Math.ceil(exclR);
     const rSq = exclR * exclR;
@@ -1569,28 +2113,49 @@ function detectCells(prep, grid, params, returnDebug) {
     darkFgClean[i] = darkFg[i] && (!liveHaloExcl[i] || blueExcess[i] >= bluePixMin) ? 1 : 0;
   }
 
-  const tooLarge = removeLargeBlobs(darkFgClean, prep, 40 * Math.PI * maxR * maxR);
+  const tooLarge = removeLargeBlobs(darkFgClean, prep, 10 * Math.PI * maxR * maxR);
 
   const darkCands = params.split_clumps
     ? detectDarkWithWatershed(darkFgClean, darkMax, darkBestS, blueExcess, w, h, minR, maxR, darkPeakR, darkThresh, params)
     : detectDarkSimple(darkFgClean, darkMax, darkBestS, w, h, darkPeakR, darkThresh);
 
+  // The shaded side of a live cell is dark and blue, but a crescent. A dead cell beside it is a full disc.
+  const isStainedDisc = (cand) => {
+    const s = measureStain(tint, luma, fovMask, w, h, Math.round(cand.x), Math.round(cand.y), Math.max(cand.r, 0.7 * crowd.typical), grid.cleaned);
+    return s && s.excess > 0.045 && s.even >= 7;
+  };
   const validatedDark = [];
+  for (const { cell } of inverted) validatedDark.push(cell);
   for (const cand of darkCands) {
     if (cand.r < minR * 0.65 || cand.r > maxR * 1.25) continue;
+    if (inverted.some((c) => Math.hypot(c.x - cand.x, c.y - cand.y) < 1.6 * c.r)) continue;
     const cell = validateCandidate(
       cand, context, liveWorkCircles
     );
     if (!cell) continue;
     const isArtifact = liveWorkCircles.some((k) => {
       const d = Math.hypot(cand.x - k.x, cand.y - k.y);
+      if (crowd && k.isLive && d < k.outer + crowd.typical && !isStainedDisc(cand)) return true;
       if (!k.isLive) return d < 0.7 * k.outer; // the same stained cell, already found by its bright center
       return d < k.outer && cell.lab_b > FRINGE_LAB_B && k.strength > Math.abs(cell.core_contrast);
     });
-    if (!isArtifact) validatedDark.push(cell);
+    const isRepeat = crowd && validatedDark.some((d) => Math.hypot(d.x - cell.x, d.y - cell.y) < 0.9 * Math.max(d.radius_px, cell.radius_px));
+    if (!isArtifact && !isRepeat) validatedDark.push(cell);
   }
 
-  const found = [...validatedLive, ...validatedDark].filter((c) => !tooLarge.count || !tooLarge.covers(c.x * scale, c.y * scale, Math.max(3, (c.outer_radius_px ?? c.radius_px) * scale)));
+  // (C) Soft, pale stained discs, which are neither dark nor blue enough pixel by pixel for the path above.
+  const pale = findPaleStain(prep, luma, pxPerUmWork, blueNoise, liveWorkCircles, grid.cleaned);
+  for (const spot of pale) {
+    const old = validatedDark.findIndex((c) => Math.hypot(c.x * scale - spot.x, c.y * scale - spot.y) < spot.r);
+    if (old >= 0) continue;
+    const cell = paleCell(spot, prep, luma, params, invScale, grid.calibration.px_per_micron);
+    validatedDark.push(cell);
+  }
+
+  // A bright grain inside a dead cell is part of it.
+  const isGrain = (c) => crowd && c.is_live && c.core_contrast < 2.2 * crowd.faintest
+    && validatedDark.some((d) => !d.is_live && Math.hypot(d.x - c.x, d.y - c.y) < 1.4 * d.radius_px);
+  const found = [...validatedLive.filter((c) => !isGrain(c)), ...validatedDark].filter((c) => !tooLarge.count || !tooLarge.covers(c.x * scale, c.y * scale, Math.max(3, (c.outer_radius_px ?? c.radius_px) * scale)));
   const kept = nmsCircles(found, params.nms_iou_threshold);
   kept.sort((a, b) => {
     const ra = Math.round(a.y / 20), rb = Math.round(b.y / 20);
@@ -1605,7 +2170,11 @@ function detectCells(prep, grid, params, returnDebug) {
   // A typical cell lies between the size limits; the geometric mean of the default ones is 14 µm.
   const typicalPx = Math.sqrt(params.min_cell_diameter_um * params.max_cell_diameter_um) * pxPerUmWork;
   if (typicalPx < MIN_CELL_WORK_PX) {
-    warnings.push(`Cells are only about ${typicalPx.toFixed(1)} px wide. Small ones may be missed, live ones first, so viability may read low. Use a higher magnification or a sharper, larger photo.`);
+    warnings.push(`Cells are only about ${typicalPx.toFixed(1)} px wide. Many may be missed, and viability can be off either way. Use a higher magnification or a sharper, larger photo.`);
+  }
+
+  if (inverted.length >= 8 && inverted.length > 0.15 * kept.length) {
+    warnings.push("Many cells are dark with a bright halo, as in phase contrast or far out of focus. Fainter ones are missed, so the count may read low. In brightfield, refocus until live cells have bright centers.");
   }
 
   const debugLayers = {};
@@ -1624,6 +2193,191 @@ function detectCells(prep, grid, params, returnDebug) {
   }
 
   return { cells: kept, debugLayers, warnings };
+}
+
+/** How far every pixel is from plain glass, in brightness or in color, slightly smoothed. */
+function unevenness({ w, h, flatR, flatB, fovMask }, luma, blueMed) {
+  const out = new Float32Array(w * h);
+  for (let i = 0; i < out.length; i++) if (fovMask[i]) out[i] = Math.max(Math.abs(luma[i] - 1), Math.abs(flatB[i] - flatR[i] - blueMed));
+  return gaussianBlur(out, w, h, 0.8);
+}
+
+/**
+ * Outline of whatever a hit lies on: its center and radius (working px), from how far it stays different from
+ * plain glass along 16 rays. Light from one side makes one bright spot off the center of a cell, so the search
+ * moves to the middle of the outline and looks again. The median ray is not misled by a cell that touches.
+ */
+function bodyAround(uneven, w, h, x, y, level, maxR) {
+  let cx = x, cy = y, r = 0;
+  for (let pass = 0; pass < 3; pass++) {
+    const reach = RAYS.map(([ux, uy]) => {
+      let d = 0;
+      for (let t = 0.5, gap = 0; t <= maxR && gap < 3; t += 0.5) {
+        const px = Math.round(cx + t * ux), py = Math.round(cy + t * uy);
+        if (px < 0 || py < 0 || px >= w || py >= h) break;
+        if (uneven[py * w + px] > level) { d = t; gap = 0; } else gap++;
+      }
+      return d;
+    });
+    r = medianNumber(reach);
+    let dx = 0, dy = 0;
+    reach.forEach((d, k) => { const t = Math.min(d, 1.4 * r); dx += t * RAYS[k][0]; dy += t * RAYS[k][1]; });
+    if (pass === 2) break;
+    // Opposite rays of a circle seen from off its center differ by twice the shift along them.
+    const nx = cx + dx / 8, ny = cy + dy / 8;
+    if (Math.hypot(nx - x, ny - y) > maxR * 0.7) break;
+    cx = nx; cy = ny;
+  }
+  return { x: cx, y: cy, r };
+}
+
+/**
+ * Outlines every bright hit (`body`) and returns what the cells of this photo look like: their `typical` outline
+ * radius, and the `smallest` radius and `faintest` contrast still taken for a cell. Specks and folds of a plastic
+ * slide are smaller and fainter than the cells around them, which shows only once there are enough cells.
+ */
+function outlineCells(cands, prep, luma, blueMed, maxR, minDiameter) {
+  const uneven = unevenness(prep, luma, blueMed);
+  for (const c of cands) c.body = bodyAround(uneven, prep.w, prep.h, c.x, c.y, Math.max(0.07, 0.2 * c.cell.core_contrast), maxR);
+  const contrasts = cands.map((c) => c.cell.core_contrast).sort((a, b) => a - b);
+  const smallest = (0.85 * minDiameter) / (2 * OUTER_TO_CELL);
+  if (contrasts.length < 20) return { typical: 0.9 * minDiameter, smallest, faintest: 0 };
+  const strong = percentileSorted(contrasts, 75);
+  const typical = medianNumber(cands.filter((c) => c.cell.core_contrast >= 0.6 * strong && c.body.r >= smallest).map((c) => c.body.r));
+  return { typical, smallest: Math.max(smallest, 0.62 * typical), faintest: 0.4 * strong };
+}
+
+/** Lowest luma on the straight line between two points. */
+function lowestBetween(luma, w, a, b) {
+  const n = Math.max(2, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) * 1.5));
+  let low = Infinity;
+  for (let k = 0; k <= n; k++) {
+    low = Math.min(low, luma[Math.round(a.y + ((b.y - a.y) * k) / n) * w + Math.round(a.x + ((b.x - a.x) * k) / n)]);
+  }
+  return low;
+}
+
+/**
+ * Round dark bodies with a bright halo on nearly all sides, as { x, y, r }: live cells in phase contrast, or
+ * ones far out of focus. The body has to be dark all over, which the dark ring of an ordinary live cell is not.
+ */
+function findInvertedCells(darkMax, darkBestS, luma, w, h, { bgMed, minR, maxR, useFOV, peakR, floor }) {
+  const cells = [];
+  for (let y = peakR; y < h - peakR; y++) {
+    for (let x = peakR; x < w - peakR; x++) {
+      const i = y * w + x;
+      if (!useFOV[i] || darkMax[i] < 0.6 * floor || luma[i] > bgMed - floor || !isLocalMax(darkMax, w, h, x, y, peakR)) continue;
+      const r = darkBestS[i] * Math.SQRT2;
+      if (r < minR || r > maxR) continue;
+      let body = 0, bodyMax = -Infinity, halos = 0;
+      for (const [ux, uy] of RAYS) {
+        const at = (d) => luma[Math.max(0, Math.min(h - 1, Math.round(y + d * uy))) * w + Math.max(0, Math.min(w - 1, Math.round(x + d * ux)))];
+        const v = (at(0) + at(0.35 * r) + at(0.6 * r)) / 3;
+        body += v / RAYS.length;
+        bodyMax = Math.max(bodyMax, v);
+        let halo = -Infinity;
+        for (let d = 0.9 * r; d <= 1.8 * r + 1; d += 0.5) halo = Math.max(halo, at(d));
+        if (halo > bgMed + 0.25 * (bgMed - luma[i]) && halo > bgMed + 0.03) halos++;
+      }
+      if (bgMed - body < floor || bodyMax > bgMed - 0.4 * (bgMed - body) || halos < 12) continue;
+      cells.push({ x, y, r });
+    }
+  }
+  return cells;
+}
+
+/** Radii (µm) of the discs looked for as pale stained cells. */
+const PALE_RADII_UM = [6, 8.5, 12];
+
+/**
+ * Dead cells that took up little dye: round, evenly pale blue against the glass right around them, and hardly
+ * darker than it. Judged on local color, because the light itself can be tinted differently across the view.
+ */
+function findPaleStain({ w, h, flatR, flatB, fovMask, falseColor }, luma, pxPerUm, blueNoise, live, cleaned) {
+  const count = w * h;
+  const tint = new Float32Array(count);
+  for (let i = 0; i < count; i++) tint[i] = fovMask[i] && !falseColor[i] ? flatB[i] - flatR[i] : 0;
+  const radii = PALE_RADII_UM.map((um) => um * pxPerUm).filter((r) => r >= 3);
+  if (!radii.length) return [];
+  const spots = [], shared = {};
+  for (const R of radii) {
+    const log = coarseLoG(tint, w, h, (0.85 * R) / Math.SQRT2, shared);
+    const reach = Math.max(2, Math.round(0.7 * R)), outer = Math.ceil(2.1 * R);
+    for (let y = outer; y < h - outer; y++) {
+      for (let x = outer; x < w - outer; x++) {
+        const i = y * w + x;
+        if (log[i] < 0.025 || !fovMask[i] || !isLocalMax(log, w, h, x, y, reach)) continue;
+        const spot = measureStain(tint, luma, fovMask, w, h, x, y, R, cleaned);
+        if (spot) spots.push({ x, y, r: R, score: log[i], ...spot });
+      }
+    }
+  }
+  spots.sort((a, b) => b.score - a.score);
+  const kept = [];
+  for (const s of spots) {
+    if (s.excess < Math.max(0.045, 1.5 * blueNoise) || s.dark > -0.03 || s.dark < -0.22 || s.fill < 0.65 || s.even < 7 || s.alone < 6 || s.besideDark) continue;
+    // The shaded side of a live cell is blue too.
+    if (live.some((k) => {
+      const c = k.body ?? k, reach = Math.max(k.body?.r ?? 0, k.body ? 0 : k.outer);
+      return Math.hypot(c.x - s.x, c.y - s.y) < reach + (s.r === radii[0] ? 1.2 : 0.6) * s.r;
+    })) continue;
+    // On a ruling, the uneven color of the line itself has to be beaten. What is left of a line runs on along it.
+    if (s.onBand > 0.05 && (s.alone < 7 || s.excess < 0.065 || s.dark > -0.055 || s.score < 0.045 || s.r === radii[0])) continue;
+    if (!kept.some((k) => Math.hypot(k.x - s.x, k.y - s.y) < 0.9 * Math.max(k.r, s.r))) kept.push(s);
+  }
+  return kept;
+}
+
+/** Color and brightness of a disc against the ring around it, and how evenly both fill their eight sectors. */
+function measureStain(tint, luma, fovMask, w, h, cx, cy, R, cleaned) {
+  const disc = [], ring = [], discLuma = [], ringLuma = [];
+  const [inner, outside, outsideLuma] = [0, 1, 2].map(() => Array.from({ length: 8 }, () => [0, 0]));
+  const reach = Math.ceil(2.1 * R);
+  let onBand = 0;
+  for (let dy = -reach; dy <= reach; dy++) {
+    for (let dx = -reach; dx <= reach; dx++) {
+      const d = Math.hypot(dx, dy) / R, i = (cy + dy) * w + cx + dx;
+      if (d > 2.1 || !fovMask[i]) continue;
+      const sector = Math.floor(((Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI)) * 8) & 7;
+      if (d <= 0.85) {
+        disc.push(tint[i]); discLuma.push(luma[i]);
+        if (cleaned?.bandMask[i]) onBand++;
+        if (d > 0.25) { inner[sector][0] += tint[i]; inner[sector][1]++; }
+      } else if (d >= 1.4) {
+        ring.push(tint[i]); ringLuma.push(luma[i]);
+        outside[sector][0] += tint[i]; outside[sector][1]++;
+        outsideLuma[sector][0] += luma[i]; outsideLuma[sector][1]++;
+      }
+    }
+  }
+  if (disc.length < 9 || ring.length < 16) return null;
+  const mean = (list) => list.reduce((a, v) => a + v, 0) / list.length;
+  const around = medianFloat(ring), excess = mean(disc) - around;
+  if (excess <= 0) return null;
+  const share = ([sum, n]) => (n ? sum / n - around : 0);
+  const level = mean(discLuma);
+  return {
+    // The colored fringe of something much darker, such as dirt out of focus.
+    besideDark: outsideLuma.some(([sum, n]) => n > 0 && sum / n < level - 0.05),
+    fill: disc.filter((v) => v - around > 0.4 * excess).length / disc.length, // a fiber leaves most of it empty
+    excess, dark: level - medianFloat(ringLuma), onBand: onBand / disc.length,
+    even: inner.filter((s) => share(s) > 0.4 * excess).length,
+    alone: outside.filter((s) => share(s) < 0.45 * excess).length,
+  };
+}
+
+/** Cell record of a pale stained disc. */
+function paleCell({ x, y, r, excess, dark }, prep, luma, params, invScale, pxPerUm) {
+  const color = stainWithin(prep, x, y, 0.8 * r);
+  const round = (v, k) => Math.round(v * k) / k;
+  return {
+    id: 0, x: round(x * invScale, 100), y: round(y * invScale, 100), radius_px: round(r * invScale, 100),
+    diameter_um: round((2 * r * invScale) / Math.max(pxPerUm, 1e-6), 100), area_px: round(Math.PI * (r * invScale) ** 2, 10),
+    circularity: 0.9, solidity: 0.9, is_live: false, confidence: round(Math.min(0.9, 0.5 + 3 * excess), 1000),
+    hue: round(color.hue, 10), saturation: round(color.sat, 1000), value: round(color.val, 1000),
+    lab_l: round(color.labL, 100), lab_a: round(color.labA, 100), lab_b: round(color.labB, 100),
+    core_contrast: round(dark, 1000), was_clump_split: false, square_index: null, is_included: true, is_manual: false,
+  };
 }
 
 /** Connected areas (4 neighbors) of the pixels where `mask` equals `value`, as lists of pixel indices. */
@@ -1647,6 +2401,27 @@ function connectedAreas(mask, w, value) {
   return areas;
 }
 
+/** Brightness of plain glass around a point: the 70th percentile of coarse tiles, interpolated between them. */
+function localBrightness(luma, fovMask, w, h) {
+  const n = 7, tiles = new Float32Array(n * n);
+  for (let ty = 0; ty < n; ty++) {
+    for (let tx = 0; tx < n; tx++) {
+      const vals = [];
+      for (let y = Math.floor((ty * h) / n); y < Math.floor(((ty + 1) * h) / n); y += 4) {
+        for (let x = Math.floor((tx * w) / n); x < Math.floor(((tx + 1) * w) / n); x += 4) if (fovMask[y * w + x]) vals.push(luma[y * w + x]);
+      }
+      tiles[ty * n + tx] = vals.length >= 12 ? percentileSorted(vals.sort((a, b) => a - b), 70) : NaN;
+    }
+  }
+  const known = tiles.filter((v) => v === v), overall = known.length ? medianFloat(known) : 1;
+  const at = (x, y) => { const v = tiles[y * n + x]; return v === v ? v : overall; };
+  return (x, y) => {
+    const fx = Math.max(0, Math.min(n - 1.001, ((x + 0.5) * n) / w - 0.5)), fy = Math.max(0, Math.min(n - 1.001, ((y + 0.5) * n) / h - 0.5));
+    const x0 = Math.floor(fx), y0 = Math.floor(fy), u = fx - x0, v = fy - y0;
+    return Math.max(0.02, (at(x0, y0) * (1 - u) + at(x0 + 1, y0) * u) * (1 - v) + (at(x0, y0 + 1) * (1 - u) + at(x0 + 1, y0 + 1) * u) * v);
+  };
+}
+
 /**
  * Clears connected dark areas larger than `maxArea` from `mask`, which would otherwise be cut into hundreds
  * of cells. Returns how many there were, and a test for whether a circle lies mostly on one.
@@ -1654,12 +2429,15 @@ function connectedAreas(mask, w, value) {
 function removeLargeBlobs(mask, { w, h, luma, fovMask }, maxArea) {
   // Flat-fielding evens out the middle of a wide blob and leaves only its rim dark. Parts closed in by dark
   // pixels are therefore judged on the brightness of the photo itself before anything is measured.
-  const typical = medianFloat(luma.filter((_, i) => fovMask[i] && !mask[i] && i % 3 === 0));
+  // "Bright" means bright for that part of the view: the shaded half of an eyepiece is not a blob.
+  const usual = localBrightness(luma, fovMask, w, h);
   const filled = mask.slice();
+  let inView = 0;
+  for (let i = 0; i < fovMask.length; i++) inView += fovMask[i];
   for (const pts of connectedAreas(mask, w, 0)) {
     let sum = 0, n = 0;
-    for (const p of pts) if (fovMask[p]) { sum += luma[p]; n++; }
-    if (n && sum / n < 0.7 * typical) for (const p of pts) filled[p] = 1;
+    for (const p of pts) if (fovMask[p]) { sum += luma[p] / usual(p % w, (p / w) | 0); n++; }
+    if (n && n < 0.15 * inView && sum / n < 0.7) for (const p of pts) filled[p] = 1;
   }
   const large = new Uint8Array(w * h);
   let count = 0;
@@ -1683,13 +2461,14 @@ function removeLargeBlobs(mask, { w, h, luma, fovMask }, maxArea) {
 }
 
 /** Mean Trypan Blue color inside a circle (working px), on the flat-fielded image with its ruling lines. */
-function stainWithin({ w, h, flatR, flatG, flatB }, cx, cy, r) {
+function stainWithin({ w, h, flatR, flatG, flatB, falseColor }, cx, cy, r) {
   let n = 0, excess = 0, sat = 0, val = 0, labL = 0, labA = 0, labB = 0;
   const hues = [];
   const unit = (v) => Math.min(1, Math.max(0, v * 0.8));
   for (let y = Math.max(0, Math.ceil(cy - r)); y <= Math.min(h - 1, Math.floor(cy + r)); y++) {
     for (let x = Math.max(0, Math.ceil(cx - r)); x <= Math.min(w - 1, Math.floor(cx + r)); x++) {
       if (Math.hypot(x - cx, y - cy) > r) continue;
+      if (falseColor[y * w + x]) continue;
       const i = y * w + x, rgb = [unit(flatR[i]), unit(flatG[i]), unit(flatB[i])];
       const [hh, ss, vv] = rgbToHsv(...rgb), [ll, aa, bb] = rgbToLab(...rgb);
       n++;
@@ -1698,7 +2477,9 @@ function stainWithin({ w, h, flatR, flatG, flatB }, cx, cy, r) {
       sat += ss; val += vv; labL += ll; labA += aa; labB += bb;
     }
   }
-  const k = Math.max(n, 1);
+  // Nothing but false color says nothing about stain.
+  if (!n) return { n, excess: 0, hue: 0, sat: 0, val: 0.8, labL: 82, labA: 0, labB: 0 };
+  const k = n;
   return { n, excess: excess / k, hue: circularMeanDeg(hues), sat: sat / k, val: val / k, labL: labL / k, labA: labA / k, labB: labB / k };
 }
 
@@ -1866,10 +2647,12 @@ function detectDarkWithWatershed(darkFg, darkMax, darkBestS, blueExcess, w, h, m
     }
     if (!seeds.length) continue;
 
-    const { circ: ccCirc, aspect: ccAspect } = shapeMetrics(pts, w);
+    const { circ: ccCirc, aspect: ccAspect, width: ccWidth } = shapeMetrics(pts, w);
     let blueSum = 0;
     for (const p of pts) blueSum += blueExcess[p];
-    if (blueSum / pts.length < STAIN_DEFAULTS.blue_excess_threshold * 0.7 && ccAspect > 2.35 && ccCirc < 0.45) continue;
+    // A fiber, whatever its color. Dead cells in a row are as long and as blue, but as wide as a cell.
+    const isPlain = blueSum / pts.length < STAIN_DEFAULTS.blue_excess_threshold * 0.7;
+    if (ccAspect > 2.35 && ccCirc < 0.45 && (isPlain || ccWidth < 2.6 * minR)) continue;
 
     if (seeds.length === 1) {
       const area = pts.length;
@@ -1929,7 +2712,7 @@ function detectDarkWithWatershed(darkFg, darkMax, darkBestS, blueExcess, w, h, m
 
 function shapeMetrics(pts, w) {
   const n = pts.length;
-  if (n <= 3) return { circ: 0, aspect: 99 };
+  if (n <= 3) return { circ: 0, aspect: 99, width: 1 };
   const set = new Set(pts);
   let perim = 0, sumX = 0, sumY = 0;
   for (const p of pts) {
@@ -1953,10 +2736,11 @@ function shapeMetrics(pts, w) {
   const disc = Math.max(0, trace * trace * 0.25 - det);
   const lam1 = trace * 0.5 + Math.sqrt(disc);
   const lam2 = Math.max(trace * 0.5 - Math.sqrt(disc), 1e-4);
-  return { circ, aspect: Math.sqrt(lam1 / lam2) };
+  // An even bar of length L has a variance of L * L / 12 along it.
+  return { circ, aspect: Math.sqrt(lam1 / lam2), width: n / Math.sqrt(12 * lam1) };
 }
 
-function validateCandidate(cand, { luma, darkCombined, blueNoise, prep, grid, params, maxR, sensScale, noiseSigma, liveThresh, invScale }, liveWorkCircles) {
+function validateCandidate(cand, { luma, darkCombined, blueNoise, prep, grid, params, limits, minR, maxR, sensScale, noiseSigma, liveThresh, invScale }, liveWorkCircles) {
   const { w, h } = prep;
   const { x: cx, y: cy, r: rW } = cand;
   const patchR = Math.max(5, Math.ceil(rW * 1.85));
@@ -2025,23 +2809,30 @@ function validateCandidate(cand, { luma, darkCombined, blueNoise, prep, grid, pa
   const isDarkInt = coreContrast < -0.04;
   // Whether this is a cell must not depend on the stain thresholds the user sets, only its label may.
   // Without a dark center the blue itself has to be well above the color noise of the photo.
-  const isBlueInt = !cand.isBright && signal > 0.18 && color.excess > Math.max(0.08, 3 * blueNoise);
-  const stained = (isDarkInt || isBlueInt) && isStained(color, STAIN_DEFAULTS);
+  const ease = limits.blue_excess_threshold / STAIN_DEFAULTS.blue_excess_threshold;
+  const isBlueInt = !cand.isBright && signal > 0.18 * ease && color.excess > Math.max(0.08 * ease, 3 * blueNoise);
+  const stained = (isDarkInt || isBlueInt) && isStained(color, limits);
   const isDead = (isDarkInt || stained) && isStained(color, params);
+
+  const at = Math.max(0, Math.min(h - 1, Math.round(cy))) * w + Math.max(0, Math.min(w - 1, Math.round(cx)));
+  const onLine = grid.gridMask[at] === 1;
+  let openRim = false;
+  if (grid.cleaned && isRulingRemnant(cand, grid, luma, w, h, at, bgLuma, coreContrast, minR)) return null;
 
   if (cand.isBright && !stained) {
     if (coreContrast < Math.max(0.032 * sensScale, noiseSigma * 1.6)) return null;
     // What little is left of a removed ruling line is small and faint, but stronger near the rim of an
     // eyepiece, where a line is seen on one side only and its dimming is less certain.
-    const onLine = grid.gridMask[Math.max(0, Math.min(h - 1, Math.round(cy))) * w + Math.max(0, Math.min(w - 1, Math.round(cx)))];
     const rim = prep.fovCircle;
-    const nearRim = rim ? rim.r - Math.hypot(cx - rim.cx, cy - rim.cy) < rulingReach(maxR) : prep.vignetteDetected;
+    const nearRim = rim ? rim.r - Math.hypot(cx - rim.cx, cy - rim.cy) < Math.max(16, Math.min(80, 3 * maxR)) : prep.vignetteDetected;
     if (onLine && rW < 3.0 && coreContrast < (nearRim ? 0.24 : 0.16)) return null;
     const secThresh = coreLuma - Math.max(0.065 * sensScale, noiseSigma * 2.3);
     let darkSec = 0;
     for (let s = 0; s < 8; s++) if (ringSectorMin[s] < secThresh) darkSec++;
-    if (darkSec < 6) return null;
-  } else {
+    // Lit from one side, a cell is dark on that side only. Its outline then has to make up for the missing rim.
+    if (darkSec < (grid.cleaned ? 3 : 6)) return null;
+    openRim = darkSec < 6;
+  } else if (!cand.isInverted) { // an inverted cell has passed its own, stricter shape test
     if ((isBlueInt ? Math.max(signal, -coreContrast) : -coreContrast) < Math.max(0.09 * sensScale, noiseSigma * 3.2)) return null;
     if (!stained) {
       // Unstained dark hits this close to a live cell are pieces of its rim.
@@ -2052,6 +2843,11 @@ function validateCandidate(cand, { luma, darkCombined, blueNoise, prep, grid, pa
       if (darkAspect(luma, w, h, cx, cy, Math.max(3.5, rW * 1.85), bgLuma) > 1.75) return null;
       if (coreMaxLuma > bgLuma + 0.04) return null;
       if (-coreContrast < Math.max(0.16 * sensScale, noiseSigma * 4.8)) return null;
+      if (grid.cleaned && isSoftShade(luma, w, h, cx, cy, rW)) return null;
+    }
+    if (stained) { // a piece of a blue fiber: narrow, and running on far beyond a cell
+      const { least, most } = spotSpan(darkCombined, w, h, cx, cy, medianFloat(bgDarks), 2 * maxR);
+      if (least < 2.6 * minR && most > 3 * least && most > 5 * minR) return null;
     }
     const step = Math.max(0.075 * sensScale, noiseSigma * 2.5);
     let brightSec = 0;
@@ -2129,7 +2925,58 @@ function validateCandidate(cand, { luma, darkCombined, blueNoise, prep, grid, pa
     square_index: null,
     is_included: true,
     is_manual: false,
+    ...(openRim && { open_rim: true }),
   };
+}
+
+/**
+ * Narrowest and widest extent (working px) of the spot at a point, over eight directions: how far it keeps at
+ * least 40% of its contrast to `bg`.
+ */
+function spotSpan(luma, w, h, cx, cy, bg, limit) {
+  const x0 = Math.round(cx), y0 = Math.round(cy);
+  const value = (x, y) => luma[Math.max(0, Math.min(h - 1, Math.round(y))) * w + Math.max(0, Math.min(w - 1, Math.round(x)))] - bg;
+  const core = (value(x0, y0) + value(x0 + 1, y0) + value(x0 - 1, y0) + value(x0, y0 + 1) + value(x0, y0 - 1)) / 5;
+  const reach = RAYS.map(([ux, uy]) => {
+    let d = 0.5;
+    while (d < limit && value(cx + d * ux, cy + d * uy) * Math.sign(core) >= 0.4 * Math.abs(core)) d += 0.5;
+    return d;
+  });
+  const spans = reach.slice(0, 8).map((d, i) => d + reach[i + 8]);
+  return { least: Math.min(...spans), most: Math.max(...spans) };
+}
+
+/**
+ * Whether a hit is what is left of a ruling and not a cell. On a ruling band, a cell has to stand out from the
+ * unevenness of the band, and has to be as wide as a cell in every direction, where remnants are narrow beads
+ * or streaks along the line. A streak beside a band is a line that was not taken out.
+ */
+function isRulingRemnant(cand, { cleaned, bands }, luma, w, h, at, bg, contrast, minR) {
+  const limit = Math.max(14, minR * 7);
+  const { least, most } = spotSpan(luma, w, h, cand.x, cand.y, bg, limit);
+  if (most > 1.4 * limit && most > 3 * least) return true;
+  if (!cleaned.bandMask[at]) return false;
+  if (Math.abs(contrast) < 5 * cleaned.residual[at]) return true;
+  if (least < 1.6 * minR || most > 3 * least) return true;
+  // The smallest hits are the likeliest to be remnants, so they also have to be bright.
+  if (cand.isBright && cand.r < 0.75 * minR && Math.abs(contrast) < 0.25) return true;
+  return !cand.isBright && cand.r < 1.8 * minR;
+}
+
+/**
+ * Whether a dark spot fades out gradually and has no bright rim: dirt on a lens or on the outside of the slide,
+ * far out of focus. A cell in the plane of the ruling has a distinct edge.
+ */
+function isSoftShade(luma, w, h, cx, cy, r) {
+  const steps = Math.max(8, Math.ceil(4.4 * r)), profile = [];
+  for (let i = 0; i <= steps; i++) {
+    const ray = RAYS.map(([ux, uy]) => luma[Math.max(0, Math.min(h - 1, Math.round(cy + 0.5 * i * uy))) * w + Math.max(0, Math.min(w - 1, Math.round(cx + 0.5 * i * ux)))]);
+    profile.push(medianNumber(ray));
+  }
+  const far = medianNumber(profile.slice(Math.floor(steps * 0.8))), depth = far - Math.min(...profile);
+  let steepest = 0;
+  for (let i = 3; i <= steps; i++) steepest = Math.max(steepest, (profile[i] - profile[i - 3]) / 1.5);
+  return Math.max(...profile) - far < 0.15 * depth && (steepest * r) / depth < 1.6;
 }
 
 /** Length to width ratio of whatever is darker than `bg` within `r` of a point, weighted by darkness. */
@@ -2440,13 +3287,125 @@ export function computeSeedingPlan({
 
 // ---------- Full Analysis Entry Point ----------
 
+/** Fewest cells whose sharpness says more than that of the whole view. */
+const MIN_FOCUS_CELLS = 8;
+const BLURRED_CELLS_PER_MM2 = 50; // blank glass with dust stays below this
+
+/**
+ * Focus score without the rulings, which stay sharp when the cells above them are not. With no cells in view,
+ * sharp or blurred, plain glass has nothing to be sharp, so the score of the whole view is used.
+ */
+function cellFocusScore(prep, grid, cells) {
+  const { w, h } = prep;
+  if (!grid.gridMask.includes(1)) return prep.focusScore;
+  if (cells.filter((c) => c.is_included).length < MIN_FOCUS_CELLS && !hasBlurredCells(prep, grid)) return prep.focusScore;
+  const lines = dilateMask(grid.gridMask, w, h, 2), open = prep.fovMask.map((v, i) => (v && !lines[i] ? 1 : 0));
+  return computeFocusScore(prep.flatLuma, open, w, h, 1);
+}
+
+/** Whether the view holds many spots the size of a blurred cell, clearly above the unevenness of the glass. */
+function hasBlurredCells(prep, grid) {
+  const { w, h, fovMask, scale } = prep, perUm = grid.calibration.px_per_micron * scale;
+  const sigma = 7 * perUm; // a 14 µm cell spread to about twice its size
+  if (!(sigma >= 1.5) || sigma > Math.min(w, h) / 20) return false;
+  const size = coarseLoG(grid.inpaintedLuma, w, h, sigma).map(Math.abs);
+  const floor = Math.max(0.008, 10 * medianFloat(size.filter((v, i) => i % 5 === 0 && fovMask[i])));
+  const lines = dilateMask(grid.gridMask, w, h, Math.ceil(sigma)), edge = Math.ceil(3 * sigma);
+  let spots = 0, open = 0;
+  for (let y = edge; y < h - edge; y++) {
+    for (let x = edge; x < w - edge; x++) {
+      const i = y * w + x;
+      if (lines[i] || !fovMask[i] || !fovMask[i - edge] || !fovMask[i + edge] || !fovMask[i - edge * w] || !fovMask[i + edge * w]) continue;
+      open++;
+      if (size[i] >= floor && isLocalMax(size, w, h, x, y, Math.ceil(sigma))) spots++;
+    }
+  }
+  return spots >= MIN_FOCUS_CELLS && spots >= BLURRED_CELLS_PER_MM2 * open / (perUm * perUm * 1e6);
+}
+
+/** Fraction of the counted cells that lie on a ruling band when it is suspiciously high, otherwise 0. */
+function rulingShare(cells, grid, prep, crop) {
+  const counted = cells.filter((c) => c.is_included);
+  if (counted.length < 12) return 0;
+  const { w, h, scale } = prep, dx = crop?.x ?? 0, dy = crop?.y ?? 0;
+  const isOn = (x, y) => grid.gridMask[Math.max(0, Math.min(h - 1, Math.round((y - dy) * scale))) * w + Math.max(0, Math.min(w - 1, Math.round((x - dx) * scale)))];
+  const share = counted.filter((c) => isOn(c.x, c.y)).length / counted.length;
+  return share >= 0.35 ? share : 0;
+}
+
+/** Share of the frame an eyepiece view must stay under to be cut out and analyzed at a higher resolution. */
+const MAX_EYEPIECE_SHARE = 0.72;
+/** Longest side (working px) of a cut-out eyepiece view, for one 1 mm square and for the whole grid. */
+const EYEPIECE_DIM = 1400;
+const EYEPIECE_FULL_GRID_DIM = 1800;
+
+/**
+ * The part of a large photo that holds the round eyepiece view, or null when there is none or the photo is
+ * small enough already. The black surroundings would otherwise use up half of the working resolution.
+ */
+function cropToEyepiece(rgba, width, height, used, params) {
+  if (Math.max(width, height) <= used.max_processing_dim || chamberSpec(params.chamber_type).default_px_per_micron) return null;
+  const step = Math.max(1, Math.floor(Math.max(width, height) / 600));
+  const [r, g, b] = colorPlanes(rgba, width, height, step);
+  const sw = Math.floor(width / step), sh = Math.floor(height / step);
+  const { circle, fovMask } = detectEyepieceFOV(r.map((v, i) => 0.2126 * v + 0.7152 * g[i] + 0.0722 * b[i]), sw, sh);
+  if (!circle || fovMask.reduce((a, v) => a + v, 0) / fovMask.length >= MAX_EYEPIECE_SHARE) return null;
+
+  // A dark rim is left around the view, because the view is measured again at the working resolution.
+  const reach = circle.r * 1.1;
+  const clampTo = (v, max) => Math.max(0, Math.min(max, Math.round(v * step)));
+  const x = clampTo(circle.cx - reach, width), y = clampTo(circle.cy - reach, height);
+  const w = clampTo(circle.cx + reach, width) - x, h = clampTo(circle.cy + reach, height) - y;
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let row = 0; row < h; row++) {
+    const from = ((y + row) * width + x) * 4;
+    out.set(rgba.subarray(from, from + w * 4), row * w * 4);
+  }
+  const boost = params.max_processing_dim >= defaultParams().max_processing_dim;
+  const full = used.grid_mode === "full_grid_3mm";
+  const asBefore = Math.round((Math.max(w, h) * used.max_processing_dim) / Math.max(width, height));
+  return { rgba: out, x, y, w, h, maxDim: boost ? Math.max(asBefore, full ? EYEPIECE_FULL_GRID_DIM : EYEPIECE_DIM) : asBefore };
+}
+
+/** Moves everything measured in a cut-out view back into the coordinates of the whole photo. */
+function restoreFrame(crop, prep, { cells, calibration: cal, debugLayers }, width, height) {
+  const dx = crop.x, dy = crop.y;
+  const moved = (v, d) => (v === 0 && d === 0 ? v : r2(v + d));
+  for (const c of cells) { c.x = moved(c.x, dx); c.y = moved(c.y, dy); }
+  for (const key of ["origin_x", "rotation_cx"]) cal[key] = moved(cal[key], dx);
+  for (const key of ["origin_y", "rotation_cy"]) cal[key] = moved(cal[key], dy);
+  if (cal.is_partial_grid) {
+    cal.sub_square_origin_x = moved(cal.sub_square_origin_x, dx);
+    cal.sub_square_origin_y = moved(cal.sub_square_origin_y, dy);
+  }
+  if (cal.fov_circle) cal.fov_circle = { ...cal.fov_circle, cx: moved(cal.fov_circle.cx, dx), cy: moved(cal.fov_circle.cy, dy) };
+  cal.h_line_positions = cal.h_line_positions.map((v) => Math.round((v + dy) * 10) / 10);
+  cal.v_line_positions = cal.v_line_positions.map((v) => Math.round((v + dx) * 10) / 10);
+  const share = (crop.w * crop.h) / (width * height);
+  prep.fovCoverage *= share;
+  cal.fov_area_fraction = Math.round(prep.fovCoverage * 10000) / 10000;
+  const fw = Math.max(1, Math.round(width * prep.scale)), fh = Math.max(1, Math.round(height * prep.scale));
+  const ox = Math.min(fw - prep.w, Math.round(dx * prep.scale)), oy = Math.min(fh - prep.h, Math.round(dy * prep.scale));
+  for (const [key, layer] of Object.entries(debugLayers)) {
+    const gray = new Uint8ClampedArray(fw * fh);
+    for (let y = 0; y < layer.height; y++) {
+      if (y + oy < 0) continue;
+      gray.set(layer.gray.subarray(y * layer.width, (y + 1) * layer.width), (y + oy) * fw + Math.max(0, ox));
+    }
+    debugLayers[key] = { width: fw, height: fh, gray };
+  }
+}
+
 export function analyzeRGBA(rgba, width, height, userParams = {}, returnDebug = true) {
   const tStart = performance.now();
   const { params, warnings: paramWarnings } = sanitizeParams(defaultParams(userParams));
   const used = settingsForImage(params, width);
 
   const t0 = performance.now();
-  const prep = preprocessRGBA(rgba, width, height, used.max_processing_dim);
+  const crop = cropToEyepiece(rgba, width, height, used, params);
+  const prep = crop
+    ? preprocessRGBA(crop.rgba, crop.w, crop.h, crop.maxDim, true)
+    : preprocessRGBA(rgba, width, height, used.max_processing_dim);
   const tPre = performance.now() - t0;
 
   const t1 = performance.now();
@@ -2458,6 +3417,7 @@ export function analyzeRGBA(rgba, width, height, userParams = {}, returnDebug = 
   const t2 = performance.now();
   const { cells, debugLayers, warnings: detectionWarnings } = detectCells(prep, grid, used, returnDebug);
   const tDet = performance.now() - t2;
+  if (crop) restoreFrame(crop, prep, { cells, calibration: grid.calibration, debugLayers }, width, height);
   // A few blue cells on a neutral background barely move the percentile, but they do prove color.
   grid.calibration.is_grayscale = prep.isGrayscale && cells.every((c) => c.is_live);
 
@@ -2466,8 +3426,9 @@ export function analyzeRGBA(rgba, width, height, userParams = {}, returnDebug = 
   params.dilution_factor = summary.dilution_factor;
   const warnings = [...paramWarnings, ...summary.warnings, ...detectionWarnings];
   let qcStatus = "pass";
-  if (prep.focusScore < params.min_focus_score) {
-    warnings.push(`Soft focus (${prep.focusScore.toFixed(0)}).`);
+  const focusScore = cellFocusScore(prep, grid, cells);
+  if (focusScore < params.min_focus_score) {
+    warnings.push(`Soft focus (${focusScore.toFixed(0)}).`);
     qcStatus = "warn";
   }
   if (prep.glareRatio > params.max_glare_ratio) {
@@ -2478,7 +3439,20 @@ export function analyzeRGBA(rgba, width, height, userParams = {}, returnDebug = 
     warnings.push(`Uneven lighting (${Math.round(prep.uniformity * 100)}%); corrected.`);
     if (qcStatus === "pass") qcStatus = "warn";
   }
-  if (prep.focusScore < params.min_focus_score * 0.35) qcStatus = "fail";
+  if (focusScore < params.min_focus_score * 0.35) qcStatus = "fail";
+  if (grid.calibration.scale_ambiguous) {
+    // Taking 0.25 mm for 1 mm, or the other way round, puts the concentration off by a factor of 16.
+    const um = grid.calibration.spacing_read_um;
+    warnings.unshift(`Ambiguous line spacing: too few grid lines are in view to tell 0.25 mm from 1 mm. Read as ${um / 1000} mm apart; if that is wrong, the concentration is off by up to 16 times. Zoom out to show a whole 1 mm square, or set the scale.`);
+    if (um === 1000) qcStatus = "fail";
+    else if (qcStatus === "pass") qcStatus = "warn";
+  }
+  if (detectionWarnings.some((w) => w.startsWith("Many cells are dark")) && qcStatus === "pass") qcStatus = "warn";
+  const onRulings = rulingShare(cells, grid, prep, crop);
+  if (onRulings) {
+    warnings.push(`${Math.round(onRulings * 100)}% of the counted cells lie on grid lines. Some may be parts of the lines; check them in the photo.`);
+    if (qcStatus === "pass") qcStatus = "warn";
+  }
   if (grid.calibration.scale_estimated) {
     // Concentration goes with the square of the scale, so a guessed one must not pass.
     const isFree = grid.calibration.grid_mode === "free_fov";
@@ -2489,7 +3463,7 @@ export function analyzeRGBA(rgba, width, height, userParams = {}, returnDebug = 
   }
 
   const quality = {
-    focus_score: prep.focusScore,
+    focus_score: focusScore,
     glare_ratio: prep.glareRatio,
     illumination_uniformity: Math.round(prep.uniformity * 1000) / 1000,
     eyepiece_vignette_detected: prep.vignetteDetected,

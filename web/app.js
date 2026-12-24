@@ -148,6 +148,8 @@ const state = {
   },
 
   params: defaultParams(),
+  manualGridOverride: null, // preserves user-adjusted grid box across Recount for the current photo
+  twoTap: { p1: null, p2: null, hoverPt: null, spanUm: 250 },
   cameraStream: null,
   calibratingDeadCell: false,
   scopeProfiles: [],
@@ -156,6 +158,9 @@ const state = {
   flSpillover: {},
   calcTab: "plating",
 };
+
+const activePointers = new Map(); // pointerId -> { sx, sy } for smooth 2-finger pinch-to-zoom
+let pinchState = null;
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -281,6 +286,8 @@ function init() {
   bindFluorescenceEvents();
   bindCalculatorEvents();
   renderChannelList();
+  renderScale();
+  renderGridAlignControls();
   renderBatch();
   renderPool();
   refreshHistoryCount();
@@ -430,6 +437,36 @@ function bindEvents() {
   $("#loadClumpDemoBtn").addEventListener("click", () => loadDemo("clumped_doublets"));
 
   $$("[data-tool]").forEach((b) => b.addEventListener("click", () => setTool(b.dataset.tool)));
+  $("#qcAlertCalBtn").addEventListener("click", startTwoTapScale);
+  $$("[data-span-um]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.twoTap.spanUm = parseFloat(b.dataset.spanUm) || 250;
+      renderTwoTapBar();
+      draw();
+    })
+  );
+  $("#twoTapAutoBtn").addEventListener("click", resetScaleToAuto);
+  $("#twoTapCancelBtn").addEventListener("click", () => setTool("toggle"));
+  $("#scaleAutoBtn").addEventListener("click", resetScaleToAuto);
+
+  let rotEditing = false;
+  $("#gridRotSlider").addEventListener("change", () => { rotEditing = false; });
+  $("#gridRotSlider").addEventListener("input", (e) => {
+    if (!state.analysis || state.analysis.summary.fluorescence) return;
+    if (!rotEditing) pushUndo();
+    rotEditing = true;
+    applyManualGridRotation(parseFloat(e.target.value) || 0);
+  });
+  $("#gridRotResetBtn").addEventListener("click", () => {
+    if (!state.analysis || state.analysis.summary.fluorescence) return;
+    if ((state.analysis.calibration.rotation_deg || 0) === 0) return;
+    pushUndo();
+    applyManualGridRotation(0);
+  });
+  $("#recountAlignedBtn").addEventListener("click", () => {
+    if (state.mode === "brightfield" && state.baseCanvas) analyzeCurrentCanvas();
+  });
+
   $("#undoBtn").addEventListener("click", undo);
   $("#redoBtn").addEventListener("click", redo);
 
@@ -564,6 +601,7 @@ function bindEvents() {
     if (e.key === "3") setTool("add_dead");
     if (e.key === "4") setTool("lasso");
     if (e.key === "5") setTool("calibrate");
+    if (e.key === "6") setTool("two_tap_scale");
     if (e.key === "+" || e.key === "=") zoomBy(1.25);
     if (e.key === "-") zoomBy(0.8);
     if (e.key === "0") fitImageToCanvas();
@@ -590,23 +628,174 @@ function handleEscape() {
   } else if (state.calibratingDeadCell) {
     setCalibratingDeadCell(false);
     toast("Calibration cancelled");
+  } else if (state.tool === "two_tap_scale") {
+    setTool("toggle");
   }
 }
 
 function setTool(tool) {
-  if (state.mode === "fluorescence" && (tool === "add_dead" || tool === "calibrate")) return;
+  if (state.mode === "fluorescence" && (tool === "add_dead" || tool === "calibrate" || tool === "two_tap_scale")) return;
+  if (tool !== state.tool && (state.tool === "two_tap_scale" || tool === "two_tap_scale")) {
+    state.twoTap.p1 = null;
+    state.twoTap.p2 = null;
+    state.twoTap.hoverPt = null;
+  }
   state.tool = tool;
   $$("[data-tool]").forEach((b) => b.classList.toggle("active", b.dataset.tool === tool));
+  renderTwoTapBar();
   updateCursor();
   draw();
 }
 
 function updateCursor() {
-  if (state.calibratingDeadCell) canvas.style.cursor = "crosshair";
+  if (state.calibratingDeadCell || state.tool === "two_tap_scale") canvas.style.cursor = "crosshair";
   else if (state.spaceHeld) canvas.style.cursor = "grab";
   else if (state.tool === "toggle") canvas.style.cursor = "pointer";
   else if (state.tool === "calibrate") canvas.style.cursor = "move";
   else canvas.style.cursor = "crosshair";
+}
+
+function renderTwoTapBar() {
+  const bar = $("#twoTapBar");
+  if (!bar) return;
+  const active = state.mode === "brightfield" && state.tool === "two_tap_scale" && !!state.analysis;
+  bar.classList.toggle("hidden", !active);
+  if (!active) return;
+  const spanLabel = state.twoTap.spanUm === 1000 ? "1.0 mm" : "0.25 mm";
+  $$("[data-span-um]").forEach((b) => {
+    const isSel = parseFloat(b.dataset.spanUm) === state.twoTap.spanUm;
+    b.classList.toggle("active", isSel);
+    b.setAttribute("aria-checked", String(isSel));
+  });
+  const prompt = $("#twoTapPrompt");
+  if (state.twoTap.p1 && state.twoTap.p2) {
+    const dist = Math.hypot(state.twoTap.p2.x - state.twoTap.p1.x, state.twoTap.p2.y - state.twoTap.p1.y);
+    const ppm = dist / state.twoTap.spanUm;
+    prompt.textContent = `Scale set: ${ppm.toFixed(3)} px/µm (${Math.round(dist)} px)`;
+  } else if (state.twoTap.p1) {
+    prompt.textContent = `Tap adjacent grid line (${spanLabel})`;
+  } else {
+    prompt.textContent = `Tap first grid line (${spanLabel})`;
+  }
+  $("#twoTapAutoBtn").disabled = !state.baseCanvas;
+}
+
+function startTwoTapScale() {
+  if (state.mode !== "brightfield" || !state.analysis) return;
+  if (state.calibratingDeadCell) setCalibratingDeadCell(false);
+  setTool("two_tap_scale");
+  const { top, bottom } = $("#canvasViewport").getBoundingClientRect();
+  if (top < 0 || bottom > window.innerHeight) $("#canvasViewport").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function resetScaleToAuto() {
+  if (state.mode === "fluorescence") {
+    state.fl.pxPerUm = null;
+    state.fl.scaleSource = "";
+    renderScale();
+    if (state.analysis) runFluorescence();
+    return;
+  }
+  state.params.manual_px_per_micron = null;
+  state.frameScale = null;
+  state.manualGridOverride = null;
+  if (state.tool === "two_tap_scale") setTool("toggle");
+  renderScale();
+  renderGridAlignControls();
+  toast("Scale reset to Auto");
+  if (state.baseCanvas) analyzeCurrentCanvas();
+}
+
+function handleTwoTapPoint(imgPt) {
+  if (!state.analysis || !state.baseCanvas) return;
+  const { image_width: w, image_height: h } = state.analysis;
+  if (imgPt.x < 0 || imgPt.y < 0 || imgPt.x > w || imgPt.y > h) {
+    toast("Tap inside the slide image");
+    return;
+  }
+  if (!state.twoTap.p1 || state.twoTap.p2) {
+    state.twoTap.p1 = { x: imgPt.x, y: imgPt.y };
+    state.twoTap.p2 = null;
+    state.twoTap.hoverPt = null;
+    renderTwoTapBar();
+    draw();
+    return;
+  }
+  const distPx = Math.hypot(imgPt.x - state.twoTap.p1.x, imgPt.y - state.twoTap.p1.y);
+  if (distPx < 5) {
+    toast("Tap a different grid line at least 5 px away");
+    return;
+  }
+  state.twoTap.p2 = { x: imgPt.x, y: imgPt.y };
+  state.twoTap.hoverPt = null;
+  const pxPerUm = Math.round((distPx / state.twoTap.spanUm) * 100000) / 100000;
+  state.params.manual_px_per_micron = pxPerUm;
+  state.frameScale = null;
+  state.manualGridOverride = null;
+  renderTwoTapBar();
+  renderScale();
+  draw();
+  toast(`Scale calibrated: ${pxPerUm.toFixed(3)} px/µm (${Math.round(distPx)} px)`);
+  analyzeCurrentCanvas().then(() => {
+    if (state.tool === "two_tap_scale") setTool("toggle");
+  });
+}
+
+function captureManualGridOverride(cal) {
+  return {
+    photoId: state.photoId,
+    grid_mode: cal.grid_mode,
+    origin_x: cal.origin_x,
+    origin_y: cal.origin_y,
+    grid_width_px: cal.grid_width_px,
+    grid_height_px: cal.grid_height_px,
+    px_per_micron: cal.px_per_micron,
+    large_square_px: cal.large_square_px,
+    rotation_deg: cal.rotation_deg || 0,
+    rotation_cx: cal.rotation_cx,
+    rotation_cy: cal.rotation_cy,
+    is_partial_grid: !!cal.is_partial_grid,
+    sub_grid_rows: cal.sub_grid_rows,
+    sub_grid_cols: cal.sub_grid_cols,
+    sub_square_area_mm2: cal.sub_square_area_mm2,
+    sub_square_origin_x: cal.sub_square_origin_x,
+    sub_square_origin_y: cal.sub_square_origin_y,
+    sub_square_step_x: cal.sub_square_step_x,
+    sub_square_step_y: cal.sub_square_step_y,
+    scale_estimated: !!cal.scale_estimated,
+  };
+}
+
+function applyManualGridRotation(deg) {
+  const cal = state.analysis.calibration;
+  const clamped = Math.max(-20, Math.min(20, Math.round(deg * 2) / 2));
+  cal.rotation_deg = clamped;
+  if (!Number.isFinite(cal.rotation_cx)) cal.rotation_cx = (state.analysis.image_width - 1) / 2;
+  if (!Number.isFinite(cal.rotation_cy)) cal.rotation_cy = (state.analysis.image_height - 1) / 2;
+  cal.user_adjusted = true;
+  cal.auto_detected = false;
+  state.manualGridOverride = captureManualGridOverride(cal);
+  renderGridAlignControls();
+  recomputeCounts();
+}
+
+function renderGridAlignControls() {
+  const wrap = $("#gridAlignControls");
+  if (!wrap) return;
+  const a = state.analysis;
+  const cal = a?.calibration;
+  const show = state.mode === "brightfield" && Boolean(a && !a.summary.fluorescence && cal && cal.grid_mode !== "free_fov");
+  wrap.classList.toggle("hidden", !show);
+  if (!show) return;
+  const deg = Number.isFinite(cal.rotation_deg) ? cal.rotation_deg : 0;
+  const slider = $("#gridRotSlider");
+  slider.value = String(Math.max(-20, Math.min(20, deg)));
+  $("#gridRotVal").textContent = `${deg.toFixed(1)}°`;
+  $("#gridRotResetBtn").disabled = Math.abs(deg) < 0.05;
+  const hasManual = Boolean(state.manualGridOverride && state.manualGridOverride.photoId === state.photoId);
+  const recountBtn = $("#recountAlignedBtn");
+  recountBtn.classList.toggle("hidden", !hasManual);
+  recountBtn.disabled = !hasManual || !state.baseCanvas;
 }
 
 /** Shown next to the concentration, so an unexpected 1× or 2× is seen at once. */
@@ -851,16 +1040,17 @@ async function loadDemo(name) {
   try {
     const { grid_mode } = DEMO_PRESETS.find((d) => d.name === name) || DEMO_PRESETS[0];
     const { params, squares, countess } = state.recordStash || state;
-    const settings = countParams({ params: { ...params, ...countess, grid_mode }, squares });
+    const settings = countParams({ params: { ...params, ...countess, grid_mode, manual_px_per_micron: null }, squares });
     const { result, imageBuffer, width, height } = await runWorkerJob("demo", { name, params: settings });
     if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
     releaseRecord();
     leaveCountess();
     state.params.grid_mode = grid_mode;
+    state.params.manual_px_per_micron = null;
     const base = canvasFromRGBA(new Uint8ClampedArray(imageBuffer), width, height);
     showPhoto({ id: newId(), base, result, frameScale: null, name, saved: null, split: null });
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
-    announceAnalysis(name, result.summary);
+    announceAnalysis(name, result.summary, result.calibration, result.quality);
   } catch (err) {
     toast(`Error: ${err.message}`);
   } finally {
@@ -972,8 +1162,16 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
         }
         reserved = reserveName();
         if (reserved) counted.name = reserved.name;
-        if (goal === "pool") putInPool(counted);
-        else {
+        if (goal === "pool") {
+          const blocker = poolBlocker({ analysis: result });
+          if (blocker) {
+            releaseName(reserved);
+            if (reserved) counted.name = name;
+            problems.push(blocker);
+            continue;
+          }
+          putInPool(counted);
+        } else {
           Object.assign(counted, { notes: meta.notes, split: meta.split_ratio });
           counted.saved = await saveAnalysis({ ...counted, meta });
         }
@@ -997,7 +1195,9 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
     moved = kept > 0 && goal === "save" && state.dirty;
   }
   if (goal === "save" && kept) refreshHistoryCount();
-  if (last && goal !== "pool") announceAnalysis(last.name, last.result.summary);
+  if (last && (goal !== "pool" || kept === 0)) {
+    announceAnalysis(last.name, last.result.summary, last.result.calibration, last.result.quality);
+  }
   report(photoMessage({ n, kept, last, goal, problems }), problems.length ? 6000 : undefined);
   if (moved) toast(`Settings changed while counting. ${n > 1 ? "Saved counts use" : "The saved count uses"} ${settings.params.dilution_factor}× and the earlier settings.`, { ms: 6000 });
   if (unrelated) toast("Not pooled: these names look like different samples. Select them in History to pool them.", { ms: 6000 });
@@ -1035,6 +1235,10 @@ function showPhoto({ id, base, result, frameScale, name, saved, notes, split, fr
   state.photoId = id;
   state.saved = saved;
   state.dirty = false;
+  state.manualGridOverride = null;
+  state.twoTap.p1 = null;
+  state.twoTap.p2 = null;
+  state.twoTap.hoverPt = null;
   hydrateSession(result, base, { adopt });
   const next = $("#nextPhotoBtn");
   next.dataset.from = from;
@@ -1045,17 +1249,52 @@ async function analyzeCurrentCanvas() {
   if (!state.baseCanvas) return;
   const base = state.baseCanvas;
   const token = ++viewJob;
+  const override = state.manualGridOverride && state.manualGridOverride.photoId === state.photoId
+    ? { ...state.manualGridOverride }
+    : null;
   showAnalyzing(true);
   try {
     const result = await countCanvas(base, state.frameScale, countSettings());
     if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
+    if (override && override.grid_mode === result.calibration.grid_mode) {
+      Object.assign(result.calibration, {
+        origin_x: override.origin_x,
+        origin_y: override.origin_y,
+        grid_width_px: override.grid_width_px,
+        grid_height_px: override.grid_height_px,
+        px_per_micron: override.px_per_micron,
+        large_square_px: override.large_square_px,
+        rotation_deg: override.rotation_deg,
+        rotation_cx: override.rotation_cx,
+        rotation_cy: override.rotation_cy,
+        is_partial_grid: override.is_partial_grid,
+        sub_grid_rows: override.sub_grid_rows,
+        sub_grid_cols: override.sub_grid_cols,
+        sub_square_area_mm2: override.sub_square_area_mm2,
+        sub_square_origin_x: override.sub_square_origin_x,
+        sub_square_origin_y: override.sub_square_origin_y,
+        sub_square_step_x: override.sub_square_step_x,
+        sub_square_step_y: override.sub_square_step_y,
+        scale_estimated: override.scale_estimated,
+        user_adjusted: true,
+        auto_detected: false,
+      });
+      result.summary = summarizeCounts(result.cells, result.calibration, result.params, result.image_width, result.image_height);
+    } else if (override && override.grid_mode !== result.calibration.grid_mode) {
+      state.manualGridOverride = null;
+    }
     state.dirty = true;
     const picked = state.partialSquares;
     const keep = picked && sameLattice(state.analysis?.calibration, result.calibration);
     hydrateSession(result, base);
     if (keep) setSquares(picked);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
-    announceAnalysis($("#sampleNameInput").value.trim() || "Sample", state.analysis.summary);
+    announceAnalysis(
+      $("#sampleNameInput").value.trim() || "Sample",
+      state.analysis.summary,
+      state.analysis.calibration,
+      state.analysis.quality
+    );
   } catch (err) {
     toast(`Count failed: ${err.message}`);
   } finally {
@@ -1094,6 +1333,8 @@ function hydrateSession(result, baseCanvas, { adopt = false } = {}) {
   }
   state.undoStack = [];
   state.redoStack = [];
+  activePointers.clear();
+  pinchState = null;
   endDrag();
   updateUndoButtons();
 
@@ -1103,10 +1344,11 @@ function hydrateSession(result, baseCanvas, { adopt = false } = {}) {
   $("#reanalyzeBtn").disabled = false;
   renderSaveButton();
   renderScopeProfiles();
+  renderTwoTapBar();
 
   resizeCanvas();
   fitImageToCanvas();
-  renderInspector();
+  renderInspector({ syncFold: true });
   updateSeeding();
 }
 
@@ -1324,22 +1566,59 @@ function formatMeanSd({ concentration_per_ml: mean, between_photo_sd: sd }) {
   return `${mant} ± ${(sd / 10 ** Math.floor(Math.log10(mean))).toFixed(2)} × ${power}`;
 }
 
-function renderInspector() {
+function renderInspector({ syncFold = false } = {}) {
   const a = state.analysis;
   if (!a) return;
   const s = a.summary;
-  const q = a.quality;
+  const q = a.quality || {};
   const cal = a.calibration;
   if (s.fluorescence) {
+    $("#qcAlertBanner")?.classList.add("hidden");
+    $("#concValue").classList.remove("is-estimated");
+    $("#scaleChip").classList.remove("is-estimated");
     renderFluorescenceInspector();
     return;
   }
 
+  const scaleEstimated = Boolean(cal.scale_estimated === true);
+  const rawWarnings = [...new Set([...(q.warnings || []), ...(s.warnings || [])])];
+  const filteredWarnings = (!scaleEstimated && cal.user_adjusted)
+    ? rawWarnings.filter((w) => !/^(Grid not found|Scale unknown)/i.test(w))
+    : rawWarnings;
+  const allWarnings = enrichDensityWarnings(filteredWarnings, s);
+  const hasAmbiguousScaleWarn = Boolean(cal.scale_ambiguous) || allWarnings.some((w) => /ambiguous|scale unknown|grid not found/i.test(w));
+
+  let effectiveQc = q.qc_status || "pass";
+  if (scaleEstimated) {
+    effectiveQc = "fail";
+  } else if (effectiveQc === "fail" && cal.user_adjusted && (q.focus_score ?? 100) >= (a.params?.min_focus_score ?? 25) * 0.35) {
+    effectiveQc = hasAmbiguousScaleWarn ? "warn" : "pass";
+  }
+  if (effectiveQc === "pass" && (scaleEstimated || hasAmbiguousScaleWarn)) {
+    effectiveQc = "warn";
+  }
+
   renderDilutionBadge(s.dilution_factor);
   $("#concValue").textContent = formatSci(s.concentration_per_ml);
+  $("#concValue").classList.toggle("is-estimated", scaleEstimated);
   $("#concCI").textContent = s.included_total > 0
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
     : "95% CI --";
+
+  const alertBanner = $("#qcAlertBanner");
+  const showAlert = scaleEstimated || effectiveQc === "fail";
+  if (alertBanner) {
+    alertBanner.classList.toggle("hidden", !showAlert);
+    if (showAlert) {
+      $("#qcAlertTitle").textContent = scaleEstimated ? "Grid not found" : "Unverified count";
+      $("#qcAlertText").textContent = scaleEstimated
+        ? "Grid not found. Tap 2-Tap Scale or drag grid to calibrate."
+        : (allWarnings[0] || "Image quality failed QC. Verify focus and grid alignment.");
+      const calBtn = $("#qcAlertCalBtn");
+      calBtn.classList.toggle("hidden", !state.baseCanvas);
+      calBtn.disabled = !state.baseCanvas;
+    }
+  }
 
   const viability = viabilityOf(s);
   const stained = viability !== null;
@@ -1357,7 +1636,10 @@ function renderInspector() {
   $("#meanPerSq").textContent = s.mean_per_large_square.toFixed(1);
   $("#poissonCV").textContent = s.included_total > 0 ? `${s.poisson_cv_percent.toFixed(1)}%` : "--";
 
-  $("#scaleChip").textContent = `${cal.px_per_micron.toFixed(2)} px/µm`;
+  $("#scaleChip").textContent = scaleEstimated
+    ? `${cal.px_per_micron.toFixed(2)} px/µm (est)`
+    : `${cal.px_per_micron.toFixed(2)} px/µm`;
+  $("#scaleChip").classList.toggle("is-estimated", scaleEstimated);
   $("#timingChip").textContent = a.timings_ms?.total ? `${Math.round(a.timings_ms.total)} ms` : "Saved";
 
   const gtChip = $("#demoGtChip");
@@ -1372,16 +1654,27 @@ function renderInspector() {
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === s.dilution_factor));
   $("#chamberLabel").textContent = chamberLabel(s.chamber_type, a.params.custom_depth_mm);
 
+  renderScale();
   renderSquares(s, cal, stained);
+  renderGridAlignControls();
 
   const qcBadge = $("#qcBadge");
-  const qcFailLabel = cal.scale_estimated ? "Grid not found" : (q.focus_score < 25 ? "Blurry" : "Fail");
-  qcBadge.className = `status-text ${q.qc_status}`;
-  qcBadge.textContent = q.qc_status === "pass" ? "Good" : q.qc_status === "warn" ? "Check" : qcFailLabel;
+  const qcFailLabel = scaleEstimated ? "Grid not found" : ((q.focus_score ?? 100) < 25 ? "Blurry" : "Fail");
+  qcBadge.className = `status-text ${effectiveQc}`;
+  qcBadge.textContent = effectiveQc === "pass"
+    ? "Good"
+    : effectiveQc === "warn"
+      ? (hasAmbiguousScaleWarn ? "Check scale" : "Check")
+      : qcFailLabel;
+
+  const qcFold = $("#qcFold");
+  if (effectiveQc === "fail") qcFold.open = true;
+  else if (syncFold && effectiveQc === "pass") qcFold.open = false;
+
   const focusLabel = q.focus_score >= 80 ? "Sharp" : q.focus_score >= 25 ? "Fair" : "Soft";
-  $("#qcFocus").textContent = `${focusLabel} (${q.focus_score.toFixed(0)})`;
-  $("#qcGlare").textContent = `${(q.glare_ratio * 100).toFixed(1)}%`;
-  $("#qcUniform").textContent = `${Math.round(q.illumination_uniformity * 100)}%`;
+  $("#qcFocus").textContent = `${focusLabel} (${(q.focus_score ?? 0).toFixed(0)})`;
+  $("#qcGlare").textContent = `${((q.glare_ratio ?? 0) * 100).toFixed(1)}%`;
+  $("#qcUniform").textContent = `${Math.round((q.illumination_uniformity ?? 0) * 100)}%`;
   $("#qcCal").textContent = calibrationSource(a);
   const diam = $("#qcMedianDiam");
   diam.textContent = formatMedianDiameterIQR(a.cells, stained);
@@ -1389,7 +1682,6 @@ function renderInspector() {
 
   const wList = $("#warningsList");
   wList.innerHTML = "";
-  const allWarnings = enrichDensityWarnings([...new Set([...(q.warnings || []), ...(s.warnings || [])])], s);
   $("#warningCount").textContent = allWarnings.length
     ? `${allWarnings.length} warning${allWarnings.length === 1 ? "" : "s"}` : "";
   allWarnings.forEach((w) => {
@@ -1603,7 +1895,87 @@ function draw() {
     ctx.stroke();
     ctx.setLineDash([]);
   }
+  if (state.mode === "brightfield" && state.twoTap.p1) {
+    drawTwoTapOverlay();
+  }
   ctx.restore();
+}
+
+function drawCrosshair(pt, color) {
+  const arm = 14 / state.zoom;
+  const ring = 5 / state.zoom;
+  ctx.save();
+  ctx.lineWidth = 3.2 / state.zoom;
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.65)";
+  ctx.beginPath();
+  ctx.moveTo(pt.x - arm, pt.y); ctx.lineTo(pt.x + arm, pt.y);
+  ctx.moveTo(pt.x, pt.y - arm); ctx.lineTo(pt.x, pt.y + arm);
+  ctx.stroke();
+
+  ctx.lineWidth = 1.8 / state.zoom;
+  ctx.strokeStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(pt.x - arm, pt.y); ctx.lineTo(pt.x + arm, pt.y);
+  ctx.moveTo(pt.x, pt.y - arm); ctx.lineTo(pt.x, pt.y + arm);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(pt.x, pt.y, ring, 0, Math.PI * 2);
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawTwoTapOverlay() {
+  const { p1, p2, hoverPt, spanUm } = state.twoTap;
+  if (!p1) return;
+  const accent = getCssVar("--accent") || "#0a84ff";
+  const target = p2 || hoverPt;
+  if (target) {
+    const dist = Math.hypot(target.x - p1.x, target.y - p1.y);
+    ctx.save();
+    ctx.lineWidth = 3.5 / state.zoom;
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+    if (!p2) ctx.setLineDash([6 / state.zoom, 5 / state.zoom]);
+    ctx.beginPath();
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(target.x, target.y);
+    ctx.stroke();
+
+    ctx.lineWidth = 2 / state.zoom;
+    ctx.strokeStyle = accent;
+    ctx.beginPath();
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(target.x, target.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (dist >= 4) {
+      const mx = (p1.x + target.x) * 0.5;
+      const my = (p1.y + target.y) * 0.5;
+      const ppm = dist / spanUm;
+      const label = `${Math.round(dist)} px (${ppm.toFixed(3)} px/µm)`;
+      const fontSize = Math.max(10, 12 / state.zoom);
+      ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      const tw = ctx.measureText(label).width;
+      const padX = 7 / state.zoom;
+      const padY = 4 / state.zoom;
+      const boxH = fontSize + padY * 2;
+      const boxW = tw + padX * 2;
+      ctx.fillStyle = "rgba(20, 20, 22, 0.86)";
+      ctx.beginPath();
+      ctx.roundRect(mx - boxW * 0.5, my - boxH - 8 / state.zoom, boxW, boxH, 6 / state.zoom);
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, mx, my - boxH * 0.5 - 8 / state.zoom);
+    }
+    ctx.restore();
+  }
+  drawCrosshair(p1, accent);
+  if (p2) drawCrosshair(p2, accent);
 }
 
 function drawGridOverlay() {
@@ -1625,11 +1997,11 @@ function drawGridOverlay() {
   if (!cal.is_partial_grid) drawGridLines(cal, { ox, oy, gw, gh });
 
   if (state.tool === "calibrate") {
-    const hs = 9 / state.zoom;
+    const hs = 11 / state.zoom;
     [[ox, oy], [ox + gw, oy], [ox + gw, oy + gh], [ox, oy + gh]].forEach(([hx, hy]) => {
       ctx.fillStyle = accent;
       ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 2 / state.zoom;
+      ctx.lineWidth = 2.2 / state.zoom;
       ctx.beginPath();
       ctx.arc(hx, hy, hs, 0, Math.PI * 2);
       ctx.fill();
@@ -1808,9 +2180,31 @@ function endDrag() {
 const isOtherPointer = (e) => state.activePointer !== null && e.pointerId !== state.activePointer;
 
 function onPointerDown(e) {
-  if (!state.analysis || isOtherPointer(e)) return;
+  if (!state.analysis) return;
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+  activePointers.set(e.pointerId, { sx, sy });
+
+  // 2-finger pinch-to-zoom takes priority over any single-finger drag or tool
+  if (activePointers.size === 2) {
+    if (state.dragHandle && state.dragOrigCal && state.analysis) {
+      state.analysis.calibration = state.dragOrigCal;
+    }
+    endDrag();
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {}
+    const [p1, p2] = Array.from(activePointers.values());
+    pinchState = {
+      lastDist: Math.max(1, Math.hypot(p2.sx - p1.sx, p2.sy - p1.sy)),
+      lastMidX: (p1.sx + p2.sx) * 0.5,
+      lastMidY: (p1.sy + p2.sy) * 0.5,
+    };
+    draw();
+    return;
+  }
+  if (activePointers.size > 2 || pinchState || isOtherPointer(e)) return;
+
   const imgPt = screenToImage(sx, sy);
 
   if (e.button === 1 || state.spaceHeld) {
@@ -1824,6 +2218,10 @@ function onPointerDown(e) {
   }
 
   const isFl = !!state.analysis.summary.fluorescence;
+  if (state.tool === "two_tap_scale" && !isFl) {
+    handleTwoTapPoint(imgPt);
+    return;
+  }
   if (state.tool === "toggle") {
     const hit = isFl ? null : findCellNear(imgPt.x, imgPt.y);
     if (hit) {
@@ -1857,9 +2255,13 @@ function onPointerDown(e) {
     claimPointer(e);
     state.isLassoing = true;
     state.lassoPoints = [imgPt];
-  } else if (state.tool === "calibrate" && state.analysis.calibration.grid_mode !== "free_fov") {
+  } else if (state.tool === "calibrate") {
     const cal = state.analysis.calibration;
-    const hitR = 18 / state.zoom;
+    if (cal.grid_mode === "free_fov") {
+      startPan(e, sx, sy);
+      return;
+    }
+    const hitR = 26 / state.zoom;
     const at = gridPoint(imgPt, cal);
     const corners = {
       tl: [cal.origin_x, cal.origin_y],
@@ -1880,6 +2282,8 @@ function onPointerDown(e) {
       state.dragStartImg = at;
       state.dragOrigCal = { ...cal };
       state.dragSnapshot = editSnapshot(); // becomes an undo step if the grid really moves
+    } else {
+      startPan(e, sx, sy);
     }
   }
 }
@@ -1910,9 +2314,33 @@ function resizePartialGrid(cal, o, handle, dx, dy) {
 }
 
 function onPointerMove(e) {
-  if (!state.analysis || isOtherPointer(e)) return;
+  if (!state.analysis) return;
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+
+  if (activePointers.has(e.pointerId)) {
+    activePointers.set(e.pointerId, { sx, sy });
+  }
+  if (pinchState && activePointers.size >= 2) {
+    const [p1, p2] = Array.from(activePointers.values());
+    const dist = Math.max(1, Math.hypot(p2.sx - p1.sx, p2.sy - p1.sy));
+    const midX = (p1.sx + p2.sx) * 0.5;
+    const midY = (p1.sy + p2.sy) * 0.5;
+    const imgX = (pinchState.lastMidX - state.panX) / state.zoom;
+    const imgY = (pinchState.lastMidY - state.panY) / state.zoom;
+    state.zoom = Math.max(0.15, Math.min(10, state.zoom * (dist / pinchState.lastDist)));
+    state.panX = midX - imgX * state.zoom;
+    state.panY = midY - imgY * state.zoom;
+    state.autoFit = false;
+    $("#zoomLabel").textContent = `${Math.round(state.zoom * 100)}%`;
+    pinchState.lastDist = dist;
+    pinchState.lastMidX = midX;
+    pinchState.lastMidY = midY;
+    draw();
+    return;
+  }
+  if (isOtherPointer(e)) return;
+
   const imgPt = screenToImage(sx, sy);
 
   const cal = state.analysis.calibration;
@@ -1920,6 +2348,12 @@ function onPointerMove(e) {
   const umX = ((at.x - cal.origin_x) / Math.max(cal.px_per_micron, 1e-4)).toFixed(0);
   const umY = ((at.y - cal.origin_y) / Math.max(cal.px_per_micron, 1e-4)).toFixed(0);
   $("#cursorPill").textContent = `${Math.round(imgPt.x)}, ${Math.round(imgPt.y)} px · ${umX}, ${umY} µm`;
+
+  if (state.tool === "two_tap_scale" && state.twoTap.p1 && !state.twoTap.p2) {
+    state.twoTap.hoverPt = imgPt;
+    draw();
+    return;
+  }
 
   if (state.isPanning) {
     const x = sx - state.panStart.x, y = sy - state.panStart.y;
@@ -1976,6 +2410,12 @@ function onPointerMove(e) {
 
 /** The system took the pointer (a call, a palm, a page gesture), so put a half-done drag back. */
 function onPointerCancel(e) {
+  activePointers.delete(e.pointerId);
+  if (pinchState && activePointers.size < 2) {
+    pinchState = null;
+    endDrag();
+    return;
+  }
   if (e.pointerId !== state.activePointer) return;
   if (state.dragHandle && state.analysis) state.analysis.calibration = state.dragOrigCal;
   endDrag();
@@ -1983,6 +2423,14 @@ function onPointerCancel(e) {
 }
 
 function onPointerUp(e) {
+  activePointers.delete(e.pointerId);
+  if (pinchState) {
+    if (activePointers.size < 2) {
+      pinchState = null;
+      endDrag();
+    }
+    return;
+  }
   if (state.activePointer === null || isOtherPointer(e)) return;
   const { isPanning, dragHandle, dragOrigCal, dragSnapshot, isLassoing, lassoPoints: pts } = state;
   endDrag();
@@ -1994,6 +2442,11 @@ function onPointerUp(e) {
       return;
     }
     pushUndo(dragSnapshot);
+    if (dragHandle !== "move" && cal.px_per_micron > 0) {
+      state.params.manual_px_per_micron = cal.px_per_micron;
+      state.frameScale = null;
+    }
+    state.manualGridOverride = captureManualGridOverride(cal);
     // The frame and a round eyepiece edge are measured again on every count. Any other edge is not.
     if (cal.square_coverages && (cal.fov_circle || !quality.eyepiece_vignette_detected)) cal.square_coverages = cal.square_coverages.map(() => 1);
     recomputeCounts();
@@ -2290,10 +2743,21 @@ function findPoolDuplicateWarnings() {
 }
 
 function putInPool({ id, name, base, result }) {
+  const blocker = poolBlocker({ analysis: result });
+  if (blocker) {
+    toast(blocker, { ms: 5000 });
+    return false;
+  }
   const { per_square, ...summary } = result.summary;
   const item = {
-    id, name, summary, fingerprint: fingerprintOf(result),
-    params: { custom_depth_mm: result.params.custom_depth_mm ?? null }, thumbnail_b64: makeThumbnailB64(base, 160),
+    id, name, summary,
+    calibration: {
+      scale_estimated: Boolean(result.calibration?.scale_estimated),
+      px_per_micron: result.calibration?.px_per_micron ?? null,
+    },
+    fingerprint: fingerprintOf(result),
+    params: { custom_depth_mm: result.params.custom_depth_mm ?? null },
+    thumbnail_b64: makeThumbnailB64(base, 160),
   };
   const at = pool.items.findIndex((x) => x.id === id);
   if (at >= 0) pool.items[at] = item;
@@ -2303,6 +2767,7 @@ function putInPool({ id, name, base, result }) {
   }
   changePool();
   announcePool();
+  return true;
 }
 
 let duplicateWarnings = null; // compared once per change of the pool, not on every edit of the open photo
@@ -2330,10 +2795,12 @@ function renderPool() {
 
   const add = $("#addPoolBtn");
   const s = state.analysis?.summary;
+  const currentBlocker = state.analysis ? poolBlocker({ analysis: state.analysis }) : "";
   const mine = pool.items.find((x) => x.id === state.photoId);
   const changed = mine && s && countKey(mine.summary) !== countKey(s);
   add.textContent = !mine ? "Add to pool" : changed ? "Update in pool" : "In pool";
-  add.disabled = !s || !!s.fluorescence || (!!mine && !changed);
+  add.title = currentBlocker || "";
+  add.disabled = !s || !!s.fluorescence || Boolean(currentBlocker) || (!!mine && !changed);
   if (!p) return;
 
   const chips = $("#poolChips");
@@ -2633,7 +3100,8 @@ function renderHistoryPool() {
   const records = selectedHistory().reverse(); // oldest first, so #1 is the first photo
   const blocked = records.find(poolBlocker);
   if (blocked) {
-    box.innerHTML = `<div class="muted">${escapeHtml(blocked.name)}: ${poolBlocker(blocked)}.</div>`;
+    const reason = poolBlocker(blocked);
+    box.innerHTML = `<div class="muted">${escapeHtml(blocked.name)}: ${escapeHtml(reason)}${reason.endsWith(".") ? "" : "."}</div>`;
     return;
   }
   const { summary: s, replicates, warnings } = poolReplicateRecords(records);
@@ -2781,7 +3249,8 @@ async function triggerExport(kind) {
 let autoSnapEnabled = false;
 let autoSnapTimer = null;
 let autoSnapMonitor = null;
-let autoSnapBurst = []; // full-size frames of the burst in progress, with their sharpness
+let autoSnapBurst = []; // full-size frames of the burst in progress, matched 1-to-1 with monitor ticks
+let autoSnapExpectBurst = false; // true once stabilizing starts so burst frames come from the exact same capture
 const frameCanvases = new Map(); // one per size, because resizing a canvas on every tick is slow
 let cameraTrigger = null;
 let zSweepActive = false;
@@ -2850,6 +3319,7 @@ function setCameraFocusHud({ visible, pill = "", score = "", progress = 0, tone 
 function startAutoSnap() {
   stopAutoSnap();
   autoSnapBurst = [];
+  autoSnapExpectBurst = false;
   autoSnapMonitor = createAutoSnapMonitor({
     minSharpness: 18,
     maxMotion: 0.018,
@@ -2866,6 +3336,8 @@ function stopAutoSnap() {
     clearInterval(autoSnapTimer);
     autoSnapTimer = null;
   }
+  autoSnapBurst = [];
+  autoSnapExpectBurst = false;
   if (autoSnapMonitor) {
     autoSnapMonitor.reset();
     autoSnapMonitor = null;
@@ -2873,13 +3345,11 @@ function stopAutoSnap() {
   if (!zSweepActive) setCameraFocusHud({ visible: false });
 }
 
-function captureVideoFrame(video, maxSide = WORK_SIDE) {
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
-  if (!vw || !vh) return null;
-  const sc = Math.min(1, maxSide / Math.max(vw, vh));
-  const w = Math.max(3, Math.round(vw * sc));
-  const h = Math.max(3, Math.round(vh * sc));
+function captureSourceFrame(source, srcW, srcH, maxSide = WORK_SIDE) {
+  if (!srcW || !srcH) return null;
+  const sc = Math.min(1, maxSide / Math.max(srcW, srcH));
+  const w = Math.max(3, Math.round(srcW * sc));
+  const h = Math.max(3, Math.round(srcH * sc));
   let frameCanvas = frameCanvases.get(maxSide);
   if (!frameCanvas) frameCanvases.set(maxSide, (frameCanvas = document.createElement("canvas")));
   if (frameCanvas.width !== w || frameCanvas.height !== h) {
@@ -2887,9 +3357,13 @@ function captureVideoFrame(video, maxSide = WORK_SIDE) {
     frameCanvas.height = h;
   }
   const g = frameCanvas.getContext("2d", { willReadFrequently: true });
-  g.drawImage(video, 0, 0, w, h);
+  g.drawImage(source, 0, 0, w, h);
   const { data } = g.getImageData(0, 0, w, h);
   return { rgba: data, width: w, height: h };
+}
+
+function captureVideoFrame(video, maxSide = WORK_SIDE) {
+  return captureSourceFrame(video, video.videoWidth, video.videoHeight, maxSide);
 }
 
 const MONITOR_SIDE = 320;
@@ -2908,13 +3382,24 @@ function autoSnapTick() {
     return;
   }
   const video = $("#cameraVideo");
-  const frame = captureVideoFrame(video, MONITOR_SIDE);
+  if (!video.videoWidth || !video.videoHeight) return;
+
+  // Once stabilizing begins, capture full-size first and downsample from that exact frame so
+  // the sharpest burst score always corresponds to the exact full-resolution canvas we keep.
+  const fullCanvas = autoSnapExpectBurst ? grabFrame(video) : null;
+  const frame = fullCanvas
+    ? captureSourceFrame(fullCanvas, fullCanvas.width, fullCanvas.height, MONITOR_SIDE)
+    : captureVideoFrame(video, MONITOR_SIDE);
   if (!frame) return;
 
   const res = autoSnapMonitor.pushFrame(frame.rgba, frame.width, frame.height, performance.now());
-  // Focus is judged on small frames. Only a burst, a few ticks long, keeps the full-size ones.
-  if (res.status === "bursting" || res.status === "ready") autoSnapBurst.push({ canvas: grabFrame(video), sharpness: res.sharpness });
-  else autoSnapBurst = [];
+  autoSnapExpectBurst = res.status === "stabilizing" || res.status === "bursting";
+
+  if (res.status === "bursting" || res.status === "ready") {
+    autoSnapBurst.push({ canvas: fullCanvas || grabFrame(video), sharpness: res.sharpness });
+  } else {
+    autoSnapBurst = [];
+  }
   const tone =
     res.status === "ready" ? "ready"
     : res.status === "stabilizing" || res.status === "bursting" ? "locking"
@@ -2930,8 +3415,13 @@ function autoSnapTick() {
   });
 
   if (res.status === "ready") {
-    const bestCanvas = autoSnapBurst.reduce((a, b) => (b.sharpness > a.sharpness ? b : a)).canvas;
+    const bestEntry = autoSnapBurst.length
+      ? autoSnapBurst.reduce((a, b) => (b.sharpness > a.sharpness ? b : a))
+      : null;
+    const bestCanvas = bestEntry?.canvas ||
+      (res.bestFrame ? canvasFromRGBA(res.bestFrame.rgba, res.bestFrame.width, res.bestFrame.height) : grabFrame(video));
     autoSnapBurst = [];
+    autoSnapExpectBurst = false;
     if (batch.keepOpen) setCameraStatus("Captured sharpest frame");
     else closeCamera();
     runPhotos([async () => ({ base: bestCanvas, name: captureName(), frameScale: null })], { from: "camera", keep: batch.keepOpen });
@@ -2980,10 +3470,8 @@ async function runZSweep() {
     const fused = fuseFocusStack(frames, frameW, frameH);
     const fusedCanvas = canvasFromRGBA(fused.rgba, fused.width, fused.height);
     zSweepActive = false;
-    const sweepMsg = fused.fallback_single_frame && fused.warning
-      ? fused.warning
-      : `Focus sweep fused (${fused.frame_count} planes)`;
-    if (fused.fallback_single_frame && fused.warning) toast(fused.warning);
+    const sweepMsg = fused.warning || `Focus sweep fused (${fused.frame_count} planes)`;
+    if (fused.warning) toast(fused.warning, { ms: 5000 });
     if (batch.keepOpen) {
       setCameraStatus(sweepMsg);
     } else {
@@ -3055,9 +3543,9 @@ function unlockVoice({ silent = true } = {}) {
   if (voice.on) announcer.unlock?.({ silent });
 }
 
-function announceAnalysis(sampleName, summary) {
+function announceAnalysis(sampleName, summary, calibration = null, quality = null) {
   if (!voice.on || !summary) return;
-  announcer.speak(formatSpokenSummary({ sampleName, summary }));
+  announcer.speak(formatSpokenSummary({ sampleName, summary, calibration, quality }));
 }
 
 function announcePool() {
@@ -3089,7 +3577,11 @@ function initScopeProfiles() {
   renderScopeProfiles();
 }
 
-/** Trypan blue cutoffs of a saved profile, or the defaults without one. */
+/**
+ * Trypan blue cutoffs of a saved profile, or the defaults without one.
+ * cv-core.js already performs per-channel local flat-field white balance, so profiles apply
+ * only blue_lab_b_threshold and blue_excess_threshold.
+ */
 function profileParams(profile) {
   const { blue_lab_b_threshold, blue_excess_threshold } = defaultParams();
   return {
@@ -3213,7 +3705,7 @@ function escapeHtml(s) {
 // Each mode keeps its own image, counts, settings, and undo history.
 const SESSION_KEYS = [
   "analysis", "baseCanvas", "thumbnailB64", "imageB64", "debugCanvases", "undoStack", "redoStack", "params", "frameScale",
-  "photoId", "saved", "dirty", "countess", "squares", "partialSquares", "recordStash",
+  "photoId", "saved", "dirty", "countess", "squares", "partialSquares", "recordStash", "manualGridOverride",
   "flSpillover",
 ];
 const parkedSessions = {
@@ -3221,7 +3713,7 @@ const parkedSessions = {
     analysis: null, baseCanvas: null, thumbnailB64: null, imageB64: null, debugCanvases: {},
     undoStack: [], redoStack: [], params: defaultFluorescenceParams(), frameScale: null, sampleName: "Sample 1",
     photoId: null, saved: null, dirty: false, countess: null, squares: { ...SQUARE_DEFAULTS },
-    partialSquares: null, recordStash: null, flSpillover: {},
+    partialSquares: null, recordStash: null, manualGridOverride: null, flSpillover: {},
   },
 };
 
@@ -3261,7 +3753,9 @@ function setMode(mode) {
     b.classList.toggle("active", b.dataset.modeSet === mode);
     b.setAttribute("aria-checked", String(b.dataset.modeSet === mode));
   });
-  if (state.tool === "add_dead" || state.tool === "calibrate") setTool("toggle");
+  if (state.tool === "add_dead" || state.tool === "calibrate" || state.tool === "two_tap_scale") setTool("toggle");
+  activePointers.clear();
+  pinchState = null;
 
   syncParamsUI();
   updateUndoButtons();
@@ -3279,9 +3773,11 @@ function showSession() {
   renderSaveButton();
   $("#reanalyzeBtn").disabled = !has || (state.mode === "fluorescence" && !Object.keys(state.fl.channels).length);
   renderScopeProfiles();
+  renderScale();
+  renderTwoTapBar();
+  renderGridAlignControls();
   if (state.mode === "fluorescence") {
     renderChannelList();
-    renderScale();
     $("#thresholdBlock").classList.toggle("hidden", !has);
     renderFlControlBar();
     renderSpilloverControls();
@@ -3289,9 +3785,12 @@ function showSession() {
   if (has) {
     resizeCanvas();
     fitImageToCanvas();
-    renderInspector();
+    renderInspector({ syncFold: true });
     updateSeeding();
   } else {
+    $("#qcAlertBanner")?.classList.add("hidden");
+    $("#concValue").classList.remove("is-estimated");
+    $("#scaleChip").classList.remove("is-estimated");
     ["#concValue", "#flTotal"].forEach((id) => ($(id).textContent = "--"));
     $("#concCI").textContent = "95% CI --";
     $("#flStrip").innerHTML = "";
@@ -3554,7 +4053,12 @@ async function runFluorescence() {
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
     const mismatch = controlScaleWarning();
     if (mismatch) toast(mismatch, { ms: 7000 });
-    announceAnalysis($("#sampleNameInput").value.trim() || "Fluorescence", state.analysis.summary);
+    announceAnalysis(
+      $("#sampleNameInput").value.trim() || "Fluorescence",
+      state.analysis.summary,
+      state.analysis.calibration,
+      state.analysis.quality
+    );
     return true;
   } catch (err) {
     if (token === flJob) {
@@ -3594,7 +4098,12 @@ async function loadFluorescenceDemo() {
     $("#sampleNameInput").value = "fluorescence_sample";
     showFluorescence(result, signals);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
-    announceAnalysis("fluorescence_sample", state.analysis.summary);
+    announceAnalysis(
+      "fluorescence_sample",
+      state.analysis.summary,
+      state.analysis.calibration,
+      state.analysis.quality
+    );
   } catch (err) {
     if (token === flJob) toast(`Error: ${err.message}`);
   } finally {
@@ -3913,12 +4422,39 @@ function removeChannel(key) {
 }
 
 function renderScale() {
-  const { pxPerUm, scaleSource, savedView } = state.fl;
-  const known = pxPerUm || state.analysis?.summary.fluorescence?.scale_known;
-  $("#scaleInput").value = pxPerUm ? +pxPerUm.toFixed(4) : "";
-  $("#scaleInput").disabled = !!savedView;
-  $("#scaleSource").textContent = scaleSource || (savedView ? "Saved" : known ? "From grid" : "Not set");
-  $("#scaleHint").classList.toggle("hidden", !!known);
+  const input = $("#scaleInput");
+  const source = $("#scaleSource");
+  const hint = $("#scaleHint");
+  const autoBtn = $("#scaleAutoBtn");
+  if (state.mode === "fluorescence") {
+    const { pxPerUm, scaleSource, savedView } = state.fl;
+    const known = pxPerUm || state.analysis?.summary.fluorescence?.scale_known;
+    input.value = pxPerUm ? +pxPerUm.toFixed(4) : "";
+    input.placeholder = "--";
+    input.disabled = !!savedView;
+    source.textContent = scaleSource || (savedView ? "Saved" : known ? "From grid" : "Not set");
+    hint.textContent = "Cell size limits and concentration need the image scale.";
+    hint.classList.toggle("hidden", !!known);
+    if (autoBtn) autoBtn.disabled = !!savedView || !(pxPerUm > 0);
+    return;
+  }
+  // Brightfield mode: show manual override or current detected/estimated scale
+  const a = state.analysis;
+  const cal = a?.calibration;
+  const manual = state.params.manual_px_per_micron;
+  const hasManual = Number.isFinite(manual) && manual > 0;
+  if (document.activeElement !== input) {
+    input.value = hasManual ? +manual.toFixed(4) : "";
+  }
+  input.placeholder = cal?.px_per_micron > 0 ? cal.px_per_micron.toFixed(3) : "--";
+  input.disabled = false;
+  source.textContent = a ? calibrationSource(a) : (hasManual ? "Manual" : "Auto");
+  const estimated = Boolean(cal?.scale_estimated);
+  hint.textContent = estimated
+    ? "Grid not found. Enter px/µm, use 2-Tap Scale, or drag the grid."
+    : "Type a known px/µm, use 2-Tap Scale, or leave blank for Auto.";
+  hint.classList.toggle("hidden", false);
+  if (autoBtn) autoBtn.disabled = !hasManual && !state.manualGridOverride;
 }
 
 function historyStats(item) {
@@ -4233,10 +4769,23 @@ function bindFluorescenceEvents() {
   $("#layerNegative").addEventListener("change", (e) => { state.layers.negative = e.target.checked; draw(); });
   $("#scaleInput").addEventListener("change", (e) => {
     const v = parseFloat(e.target.value);
-    state.fl.pxPerUm = v > 0 ? v : null;
-    state.fl.scaleSource = v > 0 ? "Manual" : "";
-    renderScale();
-    if (state.analysis) runFluorescence();
+    if (state.mode === "fluorescence") {
+      state.fl.pxPerUm = v > 0 ? v : null;
+      state.fl.scaleSource = v > 0 ? "Manual" : "";
+      renderScale();
+      if (state.analysis) runFluorescence();
+      return;
+    }
+    if (v > 0) {
+      state.params.manual_px_per_micron = v;
+      state.frameScale = null;
+      state.manualGridOverride = null;
+      renderScale();
+      renderGridAlignControls();
+      if (state.baseCanvas) analyzeCurrentCanvas();
+    } else {
+      resetScaleToAuto();
+    }
   });
 }
 

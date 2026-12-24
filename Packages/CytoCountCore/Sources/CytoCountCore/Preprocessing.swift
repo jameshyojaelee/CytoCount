@@ -7,6 +7,7 @@ public struct PreprocessedFrame: Sendable {
     public let originalHeight: Int
     public let scaleFactor: Double
     public let luma: [Float]
+    let clippedColor: [Bool]
     public let flatR: [Float]
     public let flatG: [Float]
     public let flatB: [Float]
@@ -26,6 +27,21 @@ public struct PreprocessedFrame: Sendable {
 }
 
 public enum ImagePreprocessor {
+    /// Probe at thumbnail size before choosing the working resolution. Never enlarge the input buffer.
+    static func workingDimension(_ image: RGBImageBuffer, params: DetectionParams) -> Int {
+        let limit = params.effectiveMaxProcessingDim
+        let side = max(image.width, image.height)
+        guard params.gridMode == .singleSquare1mm, limit >= 1280, limit < 1600, side > limit else { return limit }
+        let w = image.width * 320 / side, h = image.height * 320 / side
+        guard min(w, h) >= PreprocessedFrame.minimumSide else { return limit }
+        let probe = image.resized(toWidth: w, height: h)
+        var luma = [Float](repeating: 0, count: w * h)
+        for i in luma.indices { luma[i] = 0.2126 * probe.r[i] + 0.7152 * probe.g[i] + 0.0722 * probe.b[i] }
+        let (mask, circular) = detectEyepieceFOV(luma: luma, width: w, height: h)
+        let coverage = Double(mask.filter { $0 }.count) / Double(w * h)
+        return circular && coverage < 0.72 ? min(side, 1600) : limit
+    }
+
     public static func preprocess(_ image: RGBImageBuffer, maxDim: Int = 1280) -> PreprocessedFrame {
         let origW = image.sourceWidth
         let origH = image.sourceHeight
@@ -46,8 +62,10 @@ public enum ImagePreprocessor {
         let w = work.width
         let h = work.height
         let count = w * h
+        var clipped = [Bool](repeating: false, count: count)
         var luma = [Float](repeating: 0, count: count)
         for i in 0 ..< count {
+            clipped[i] = max(work.r[i], work.g[i], work.b[i]) >= 0.985
             luma[i] = 0.2126 * work.r[i] + 0.7152 * work.g[i] + 0.0722 * work.b[i]
         }
 
@@ -56,7 +74,7 @@ public enum ImagePreprocessor {
             let flat = [Float](repeating: 1, count: count)
             return PreprocessedFrame(
                 width: w, height: h, originalWidth: origW, originalHeight: origH, scaleFactor: scale, luma: luma,
-                flatR: flat, flatG: flat, flatB: flat, flatLuma: flat, illumination: luma,
+                clippedColor: clipped, flatR: flat, flatG: flat, flatB: flat, flatLuma: flat, illumination: luma,
                 fovMask: [Bool](repeating: true, count: count), focusScore: 0, glareRatio: 0, illuminationUniformity: 1,
                 vignetteDetected: false, fovCoverage: 1, isGrayscale: false
             )
@@ -80,6 +98,7 @@ public enum ImagePreprocessor {
             originalHeight: origH,
             scaleFactor: scale,
             luma: luma,
+            clippedColor: clipped,
             flatR: flatR,
             flatG: flatG,
             flatB: flatB,
@@ -114,6 +133,8 @@ public enum ImagePreprocessor {
         guard (brightest - darkest) / brightest >= 0.25 else { return false }
         // Stain is judged from blue against red, so without signal in either one it cannot be seen.
         if min(levels[0], levels[2]) < 0.06 { return true }
+        // A warm lamp can have strong red > green > blue even in an all-live field.
+        if levels[0] > levels[1], levels[1] > levels[2] { return false }
         let balanced = samples.map { spread(flat.r[$0], flat.g[$0], flat.b[$0]) }.sorted()
         return FloatImageOps.percentile(balanced, p: 95) < 0.02 + 1.5 / 255 / darkest
     }
@@ -141,9 +162,10 @@ public enum ImagePreprocessor {
                 cornerSamples.append(luma[(h - 1 - y) * w + (w - 1 - x)])
             }
         }
-        let cornerMed = FloatImageOps.median(cornerSamples)
+        // One or two reflective corners can be brighter than the eyepiece.
+        let cornerLow = FloatImageOps.percentile(cornerSamples.sorted(), p: 15)
 
-        guard centerMed >= 0.12, cornerMed <= centerMed * 0.52 else {
+        guard centerMed >= 0.12, cornerLow <= centerMed * 0.52 else {
             return ([Bool](repeating: true, count: count), false)
         }
 
@@ -153,7 +175,19 @@ public enum ImagePreprocessor {
         let small = FloatImageOps.resizeBilinear(luma, width: w, height: h, newWidth: sw, newHeight: sh)
         let smooth = FloatImageOps.gaussianBlur(small, width: sw, height: sh, sigma: max(1.5, Float(min(sw, sh)) / 40.0))
         let thresh = max(Float(0.08), centerMed * 0.32)
-        let rawSmall = smooth.map { $0 > thresh }
+        // Keep only the illuminated component through the center, excluding reflections in the corners.
+        var rawSmall = [Bool](repeating: false, count: sw * sh)
+        let seed = sh / 2 * sw + sw / 2
+        var stack = [seed]
+        rawSmall[seed] = true
+        while let i = stack.popLast() {
+            let x = i % sw
+            for j in [i - sw, i + sw, x > 0 ? i - 1 : -1, x + 1 < sw ? i + 1 : -1]
+                where smooth.indices.contains(j) && !rawSmall[j] && smooth[j] > thresh {
+                rawSmall[j] = true
+                stack.append(j)
+            }
+        }
         let erodedSmall = FloatImageOps.erodeMask(rawSmall, width: sw, height: sh, iterations: max(1, min(sw, sh) / 55))
 
         var mask = [Bool](repeating: false, count: count)
@@ -225,7 +259,7 @@ public enum ImagePreprocessor {
         return (illum, flatR, flatG, flatB, flatLuma, uniformity)
     }
 
-    private static func computeFocusScore(flatLuma: [Float], fovMask: [Bool], width w: Int, height h: Int) -> Double {
+    static func computeFocusScore(flatLuma: [Float], fovMask: [Bool], width w: Int, height h: Int) -> Double {
         guard w >= 5, h >= 5 else { return 0 }
         let inner = FloatImageOps.erodeMask(fovMask, width: w, height: h, iterations: 3)
         var sum = 0.0

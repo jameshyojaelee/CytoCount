@@ -355,8 +355,84 @@ export function computeFrameSharpness(rgba, width, height) {
   };
 }
 
+/** Fast 256-bin quantile (0..1) for normalized luma thumbnails. */
+function thumbQuantile(thumb, n, frac) {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) {
+    const v = thumb[i];
+    const b = v <= 0 ? 0 : v >= 1 ? 255 : (v * 255) | 0;
+    hist[b]++;
+  }
+  const target = Math.floor(n * frac);
+  let seen = 0;
+  for (let b = 0; b < 256; b++) {
+    seen += hist[b];
+    if (seen > target) return (b + 0.5) / 255;
+  }
+  return 1;
+}
+
+/**
+ * Mark dark eyepiece surround pixels (connected to the frame edge in either 64x48 thumbnail),
+ * dilated by 1 thumbnail pixel so slight eyepiece rim shift never inflates frame motion.
+ * Returns null when neither frame has a dark eyepiece surround.
+ */
+function buildThumbRimMask(thumbA, thumbB, litA, litB) {
+  const threshA = litA * 0.45;
+  const threshB = litB * 0.45;
+  const isDark = (i) => thumbA[i] < threshA || thumbB[i] < threshB;
+
+  const rim = new Uint8Array(THUMB_W * THUMB_H);
+  const stack = [];
+  const pushEdge = (i) => {
+    if (!rim[i] && isDark(i)) {
+      rim[i] = 1;
+      stack.push(i);
+    }
+  };
+  for (let x = 0; x < THUMB_W; x++) {
+    pushEdge(x);
+    pushEdge((THUMB_H - 1) * THUMB_W + x);
+  }
+  for (let y = 1; y < THUMB_H - 1; y++) {
+    pushEdge(y * THUMB_W);
+    pushEdge(y * THUMB_W + THUMB_W - 1);
+  }
+  if (stack.length < 4) return null;
+
+  while (stack.length) {
+    const i = stack.pop();
+    const x = i % THUMB_W;
+    if (x > 0) pushEdge(i - 1);
+    if (x < THUMB_W - 1) pushEdge(i + 1);
+    if (i >= THUMB_W) pushEdge(i - THUMB_W);
+    if (i < (THUMB_H - 1) * THUMB_W) pushEdge(i + THUMB_W);
+  }
+
+  // Dilate by 1 thumbnail pixel to absorb minor eyepiece rim shift
+  const dilated = new Uint8Array(THUMB_W * THUMB_H);
+  for (let y = 0; y < THUMB_H; y++) {
+    const row = y * THUMB_W;
+    for (let x = 0; x < THUMB_W; x++) {
+      if (!rim[row + x]) continue;
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y < THUMB_H - 1 ? y + 1 : THUMB_H - 1;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x < THUMB_W - 1 ? x + 1 : THUMB_W - 1;
+      for (let yy = y0; yy <= y1; yy++) {
+        const rr = yy * THUMB_W;
+        for (let xx = x0; xx <= x1; xx++) dilated[rr + xx] = 1;
+      }
+    }
+  }
+  return dilated;
+}
+
 /**
  * Mean absolute pixel difference (0..1) between two normalized lumaThumb buffers.
+ * Masks out dark eyepiece surround pixels and mean-normalizes brightness over the
+ * bright interior so minor smartphone AE exposure flicker and dark rim jitter do not
+ * falsely block Auto-Snap.
  *
  * @param {Float32Array|ArrayLike<number>} thumbA
  * @param {Float32Array|ArrayLike<number>} thumbB
@@ -367,11 +443,53 @@ export function computeFrameMotion(thumbA, thumbB) {
   const n = Math.min(thumbA.length, thumbB.length);
   if (n === 0) return 0;
 
+  const litA = thumbQuantile(thumbA, n, 0.75);
+  const litB = thumbQuantile(thumbB, n, 0.75);
+
+  // Near-black frames or abrupt light-off transitions fall back to raw MAD.
+  if (litA < 0.02 || litB < 0.02) {
+    let rawSum = 0;
+    for (let i = 0; i < n; i++) rawSum += Math.abs(thumbA[i] - thumbB[i]);
+    const mad = rawSum / n;
+    return mad < 0 ? 0 : mad > 1 ? 1 : mad;
+  }
+
+  const rimMask = n === THUMB_W * THUMB_H ? buildThumbRimMask(thumbA, thumbB, litA, litB) : null;
+  const minA = litA * 0.25;
+  const minB = litB * 0.25;
+
+  let sumA = 0;
+  let sumB = 0;
+  let validCount = 0;
+  for (let i = 0; i < n; i++) {
+    if (rimMask ? rimMask[i] : (thumbA[i] < minA || thumbB[i] < minB)) continue;
+    sumA += thumbA[i];
+    sumB += thumbB[i];
+    validCount++;
+  }
+
+  if (validCount < Math.max(4, Math.floor(n * 0.05))) {
+    let rawSum = 0;
+    for (let i = 0; i < n; i++) rawSum += Math.abs(thumbA[i] - thumbB[i]);
+    const mad = rawSum / n;
+    return mad < 0 ? 0 : mad > 1 ? 1 : mad;
+  }
+
+  const meanA = sumA / validCount;
+  const meanB = sumB / validCount;
+  const ratio = Math.max(meanA, meanB) / Math.max(1e-4, Math.min(meanA, meanB));
+  // Normalize moderate AE exposure flicker; extreme jumps (>2.5x, e.g. pulling off eyepiece) stay unnormalized.
+  const normalize = ratio <= 2.5 && meanA > 1e-4 && meanB > 1e-4;
+  const refMean = 0.5 * (meanA + meanB);
+  const scaleA = normalize ? refMean / meanA : 1;
+  const scaleB = normalize ? refMean / meanB : 1;
+
   let diffSum = 0;
   for (let i = 0; i < n; i++) {
-    diffSum += Math.abs(thumbA[i] - thumbB[i]);
+    if (rimMask ? rimMask[i] : (thumbA[i] < minA || thumbB[i] < minB)) continue;
+    diffSum += Math.abs(thumbA[i] * scaleA - thumbB[i] * scaleB);
   }
-  const mad = diffSum / n;
+  const mad = diffSum / validCount;
   return mad < 0 ? 0 : mad > 1 ? 1 : mad;
 }
 
@@ -914,7 +1032,8 @@ const SEARCH_SHIFT_PX = 32;
 // removed: 0 is a perfect match, 1 is unrelated.
 const MAX_ALIGN_RESIDUAL = 0.75;
 // A tile whose own best shift is further than this from the frame shift would show its cells twice.
-const MAX_TILE_DRIFT_PX = 1.5;
+// Modestly widened to 2.8 px to tolerate minor focus breathing and sub-degree handheld wrist roll.
+const MAX_TILE_DRIFT_PX = 2.8;
 
 /** Luma averaged over f x f blocks (whole blocks only, so block k starts exactly at pixel k * f). */
 function boxLuma(rgba, width, height, f) {
@@ -1540,6 +1659,9 @@ export function fuseFocusStack(frames, width, height, options = {}) {
 
   const fusedSharpness = computeFrameSharpness(outRgba, w, h).sharpness;
   const sharpnessGain = bestSingleSharpness > 1e-9 ? fusedSharpness / bestSingleSharpness : 1;
+  const partialWarning = M < Math.ceil(K / 2)
+    ? `Only ${M} of ${K} focus planes aligned; hold steady or use single shot.`
+    : null;
 
   return {
     rgba: outRgba,
@@ -1547,7 +1669,7 @@ export function fuseFocusStack(frames, width, height, options = {}) {
     height: h,
     frame_count: M,
     fallback_single_frame: false,
-    warning: null,
+    warning: partialWarning,
     reference_index: refIndex,
     frame_shifts: frameShifts,
     frame_weights: frameWeights,

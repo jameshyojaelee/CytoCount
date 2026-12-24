@@ -644,8 +644,34 @@ final class CytoCountCoreTests: XCTestCase {
         )
     }
 
+    func testRulingOverlapUsesOnlyIncludedCenters() {
+        let slide = SyntheticMicrograph.generate(eyepieceVignette: false)
+        let prep = ImagePreprocessor.preprocess(slide.buffer)
+        let grid = GridDetector.analyze(
+            flatLuma: prep.flatLuma, fovMask: prep.fovMask, width: prep.width, height: prep.height,
+            gridMode: .singleSquare1mm
+        )
+        func status(_ hits: Int, of total: Int) -> QCStatus {
+            let cells = (0 ..< 30).map { i in
+                DetectedCell(
+                    id: i, x: i < hits ? 320 : 260, y: 260, radiusPx: 4, diameterUm: 12, areaPx: 50,
+                    circularity: 1, solidity: 1, isLive: true, confidence: 1, isIncluded: i < total
+                )
+            }
+            var params = DetectionParams.standard10x
+            params.minFocusScore = 0
+            return CellDetector.buildQuality(
+                prep: prep, params: params, grid: grid, cells: cells, countWarnings: []
+            ).status
+        }
+        XCTAssertTrue(status(7, of: 20) == .warn)
+        XCTAssertTrue(status(6, of: 20) == .pass)
+        XCTAssertTrue(status(11, of: 11) == .pass)
+    }
+
     // MARK: Engine audit, shared with CytoCountSelfTest
 
+    func testAuditEyepiece() { audit(.eyepiece) }
     func testAuditChamberScales() { audit(.chamberScales) }
     func testAuditCountessDefaults() { audit(.countessDefaults) }
     func testAuditPartialCenterGrid() { audit(.partialCenterGrid) }
