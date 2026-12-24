@@ -8,7 +8,11 @@
 
 </div>
 
-https://github.com/user-attachments/assets/2df814c1-bfe0-49e9-8944-e4252ac3bd7b
+<div align="center">
+
+![CytoCount v2.7.0 Demo](docs/assets/cytocount-demo.webp)
+
+</div>
 
 ## Capabilities
 
