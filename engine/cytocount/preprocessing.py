@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -48,19 +49,30 @@ def _high_bit_depth_to_8bit(img: Image.Image) -> Image.Image:
 
 
 def load_image_rgb(source: Image.Image | str | bytes) -> Image.Image:
-    """Load an image and normalize EXIF orientation to upright RGB."""
+    """Load an image, normalize EXIF orientation, and convert embedded ICC profiles (e.g. Display P3) to sRGB."""
     if isinstance(source, Image.Image):
         img = source
     elif isinstance(source, str):
         img = Image.open(source)
     else:
-        import io
         img = Image.open(io.BytesIO(source))
+    icc_profile = img.info.get("icc_profile")
     img = ImageOps.exif_transpose(img)
     if img.mode in ("I", "F") or img.mode.startswith("I;16"):
         img = _high_bit_depth_to_8bit(img)
     if img.mode != "RGB":
         img = img.convert("RGB")
+    profile_bytes = img.info.get("icc_profile") or icc_profile
+    if profile_bytes:
+        try:
+            from PIL import ImageCms
+            src_profile = ImageCms.ImageCmsProfile(io.BytesIO(profile_bytes))
+            dst_profile = ImageCms.createProfile("sRGB")
+            converted = ImageCms.profileToProfile(img, src_profile, dst_profile, outputMode="RGB")
+            if converted is not None:
+                img = converted
+        except Exception:
+            pass
     return img
 
 
@@ -199,6 +211,8 @@ class ImagePreprocessor:
     def _detect_eyepiece_fov(luma: np.ndarray) -> Tuple[np.ndarray, bool]:
         """Detect dark outer borders from smartphone-through-eyepiece vignetting."""
         h, w = luma.shape
+        if min(h, w) < 16:
+            return np.ones((h, w), dtype=bool), False
         # Check corner brightness vs central brightness
         ch0, ch1 = int(h * 0.25), int(h * 0.75)
         cw0, cw1 = int(w * 0.25), int(w * 0.75)
@@ -247,9 +261,13 @@ class ImagePreprocessor:
         no plain micrograph satisfies.
         """
         h, w = luma.shape
+        if min(h, w) < 16:
+            return None
         step = max(1, min(h, w) // 300)
         small = ndimage.gaussian_filter(luma, sigma=1.5 * step)[::step, ::step]
         sh, sw = small.shape
+        if min(sh, sw) < 8:
+            return None
         middle = np.zeros(small.shape, dtype=bool)
         middle[int(0.35 * sh):int(0.65 * sh), int(0.35 * sw):int(0.65 * sw)] = True
         yy, xx = np.mgrid[:sh, :sw]
@@ -361,22 +379,29 @@ class ImagePreprocessor:
 
     @staticmethod
     def _focus_score(flat_luma: np.ndarray, fov_mask: np.ndarray, rulings: Optional[np.ndarray] = None) -> float:
-        """Variance of Laplacian inside FOV (scaled to 0..1000+ range for readability).
+        """Noise-immune variance of Laplacian inside FOV (scaled so standard ~25+ thresholds apply).
 
-        Pixels on ``rulings`` are left out: their high contrast would pass a photo whose cells are out of focus.
+        Smoothing (sigma=1.2) attenuates pixel-level sensor noise, and subtracting the robust MAD-squared
+        noise floor prevents noisy blurred photos from scoring high. Pixels on ``rulings`` are left out
+        when provided: their high contrast would pass a photo whose cells are out of focus.
         """
-        # Compute on 0..255 scale so standard microscopy sharpness thresholds (~25-300+) apply
-        lap = ndimage.laplace(flat_luma * 200.0)
-        # Exclude 3px border of FOV mask
+        h, w = flat_luma.shape
+        if min(h, w) < 4:
+            return 0.0
+        smoothed = ndimage.gaussian_filter(flat_luma, sigma=1.2)
+        lap = ndimage.laplace(smoothed * 200.0)
+        # Exclude 4px border of FOV mask
         inner = ndimage.binary_erosion(fov_mask, iterations=4)
-        if rulings is not None:
+        if rulings is not None and rulings.any():
             inner &= ~ndimage.binary_dilation(rulings, iterations=2)
         vals = lap[inner] if np.any(inner) else lap.ravel()
         if vals.size == 0:
             return 0.0
-        # Use robust MAD-based variance so hot pixels don't skew sharpness, plus standard variance blend
         var = float(np.var(vals))
-        return round(var, 2)
+        med = float(np.median(vals))
+        mad_sigma = float(np.median(np.abs(vals - med)) * 1.4826)
+        excess = max(0.0, var - mad_sigma * mad_sigma)
+        return round(28.0 * excess, 2)
 
     @staticmethod
     def _glare_ratio(luma: np.ndarray, fov_mask: np.ndarray) -> float:

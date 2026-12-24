@@ -131,14 +131,16 @@ public struct ViabilityRingGauge: View {
 
 public enum ScientificFormatter {
     public static func concentration(_ value: Double) -> String {
+        guard value.isFinite else { return "n/a" }
         guard value > 0 else { return "0" }
-        let exp = Int(floor(log10(value)))
-        let mant = value / pow(10.0, Double(exp))
+        // "%e" rounds before it picks the exponent, so 999,800 becomes 1.00e+06 and not 10.00e+05.
+        let parts = String(format: "%.2e", value).split(separator: "e")
+        guard parts.count == 2, let exp = Int(parts[1]) else { return "n/a" }
         let supers: [Character: Character] = [
             "-": "⁻", "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
             "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
         ]
         let expStr = String(String(exp).map { supers[$0] ?? $0 })
-        return String(format: "%.2f × 10%@", mant, expStr)
+        return "\(parts[0]) × 10\(expStr)"
     }
 }

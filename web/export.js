@@ -10,13 +10,63 @@ const NUMERIC = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 /** One CSV cell. Text a spreadsheet would run as a formula gets a leading apostrophe. */
 export function csvCell(v) {
   let s = String(v ?? "");
-  if (typeof v === "string" && /^[=+\-@\t\r]/.test(s) && !NUMERIC.test(s)) s = `'${s}`;
+  if (typeof v === "string" && /^[=+\-@\t\r\n]/.test(s) && !NUMERIC.test(s)) s = `'${s}`;
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-/** Viability in percent, or null when the image cannot tell live from dead (grayscale). */
+/** Without color, live and dead cells cannot be told apart. */
+export const isGrayscale = (s) => s?.viability_available === false;
+
+/** Viability in percent, or null when there is none: a grayscale image, or no counted cells. */
 export const viabilityOf = (s) =>
-  !s || s.viability_available === false || !Number.isFinite(s.viability_percent) ? null : s.viability_percent;
+  !s || isGrayscale(s) || s.included_total === 0 || !Number.isFinite(s.viability_percent) ? null : s.viability_percent;
+
+/** Below this scale a 15 µm cell is under 2 px wide, so nothing can be counted. */
+const MIN_PLAUSIBLE_PX_PER_UM = 0.1;
+
+/** Problems with a scale or grid set by hand, which the engine takes as given. */
+function manualScaleWarnings(cal, s) {
+  if (!cal || cal.auto_detected || cal.scale_estimated || cal.known_scale) return [];
+  const out = [];
+  if (cal.px_per_micron < MIN_PLAUSIBLE_PX_PER_UM) out.push(`Check the scale: at ${cal.px_per_micron.toFixed(3)} px/µm, cells are too small to count.`);
+  const squareMm2 = { single_square_1mm: 1, full_grid_3mm: 1, center_5x5_1mm: 0.04 }[cal.grid_mode];
+  if (squareMm2 && !cal.is_partial_grid && s?.counted_area_mm2 < 0.5 * squareMm2 * s.squares_counted) {
+    out.push("Check the scale and grid position: less than half of the counted grid is in the photo.");
+  }
+  return out;
+}
+
+/** Notes about density and cut-off squares. Any other warning, also one added to the engine later, is a doubt about the photo. */
+const HARMLESS_NOTE = /^(Partial grid|Low density|High density|Uneven counts)|cut off by the image|counted over the visible area/i;
+
+/**
+ * QC verdict of a brightfield count, shared by the screen, the voice readout, and the exports. The engine judges
+ * the photo as it was counted. A scale set by hand since then settles the warnings about an unknown one.
+ */
+export function effectiveQuality({ quality, calibration: cal, summary: s, params } = {}) {
+  const q = quality || {};
+  const scaleEstimated = cal?.scale_estimated === true;
+  let warnings = [...new Set([...(q.warnings || []), ...(s?.warnings || [])])];
+  const asCounted = warnings.length;
+  if (cal?.user_adjusted && !scaleEstimated) {
+    // Only resizing the grid settles an ambiguous scale, and it sets the flag to false. Moving or turning it does not.
+    warnings = warnings.filter((w) => !/^(Grid not found|Scale unknown)/i.test(w) && !(cal.scale_ambiguous === false && /^Ambiguous/i.test(w)));
+  }
+  const isSettled = warnings.length < asCounted;
+  const ambiguous = Boolean(cal?.scale_ambiguous) || warnings.some((w) => /^Ambiguous/i.test(w));
+  const manual = manualScaleWarnings(cal, s);
+  const checkScale = ambiguous || manual.length > 0 || warnings.some((w) => /scale unknown|grid not found/i.test(w));
+  warnings.unshift(...manual);
+
+  let status = q.qc_status || "pass";
+  if (scaleEstimated) status = "fail";
+  else if (isSettled && !ambiguous && (q.focus_score ?? 100) >= (params?.min_focus_score ?? 25) * 0.35) {
+    // The scale was the problem, and it is known now. Any other problem with the photo is still there.
+    status = warnings.some((w) => !HARMLESS_NOTE.test(w)) ? "warn" : "pass";
+  }
+  if (status === "pass" && checkScale) status = "warn";
+  return { status, warnings, scaleEstimated, checkScale, ambiguous };
+}
 
 export const CHAMBERS = {
   neubauer_improved: { name: "Neubauer", depth: 0.1 },
@@ -121,6 +171,7 @@ export function poolReplicateRecords(records) {
   }
 
   const same = (key) => (reps.every((r) => r[key] === reps[0][key]) ? reps[0][key] : "mixed");
+  const ambiguous = usable.map((r, i) => (r.calibration?.scale_ambiguous || (r.analysis && effectiveQuality(r.analysis).ambiguous) ? `#${i + 1}` : "")).filter(Boolean);
   // Live, dead, and viability use only photos where live and dead can be told apart. The total uses all.
   const stained = reps.filter((r) => r.viability_percent !== null);
   const live = sum(stained.map((r) => r.live)), dead = sum(stained.map((r) => r.dead));
@@ -141,7 +192,11 @@ export function poolReplicateRecords(records) {
   const out = reps.map((r, i) => (r.is_outlier ? `#${i + 1}` : "")).filter(Boolean);
   if (out.length) warnings.push(`${out.join(", ")} ${out.length > 1 ? "differ" : "differs"} from the rest.`);
   if (n > 1 && !volumesKnown) warnings.push("Counted area is unknown for some photos, so all photos have equal weight.");
-  if (stained.length && stained.length < n) warnings.push(`Viability from ${stained.length} of ${n} photos.`);
+  if (ambiguous.length) {
+    warnings.unshift(`${ambiguous.join(", ")}: ambiguous scale, so the concentration may be off many times over. Set the scale of ${ambiguous.length > 1 ? "these photos" : "this photo"} before using the mean.`);
+  }
+  const unstained = reps.filter((r) => r.viability_percent === null && r.total > 0).length; // a blank photo says nothing about viability
+  if (stained.length && unstained) warnings.push(`Viability from ${n - unstained} of ${n} photos.`);
 
   const r1 = (v) => Math.round(v * 10) / 10, r2 = (v) => Math.round(v * 100) / 100;
   const summary = {
@@ -266,6 +321,7 @@ function summaryRow(record, { channels, combos, spillover, exportedAt }) {
   // Without brightfield there is no image quality to report, only placeholders.
   const q = (f && !f.has_brightfield ? null : a.quality) || {};
   const viability = f ? null : viabilityOf(s);
+  const hasSplit = viability !== null || (!f && s.included_total === 0); // no cells is also no live and no dead ones
   const createdAt = isoDate(record.created_at);
   const hasConc = !f || f.scale_known;
   const conc = (v) => (hasConc && Number.isFinite(v) ? Math.round(v) : "");
@@ -284,8 +340,8 @@ function summaryRow(record, { channels, combos, spillover, exportedAt }) {
     squares_counted: s.squares_counted,
     counted_area_mm2: hasConc ? num(s.counted_area_mm2) : "",
     is_partial_grid: readable ? !!s.is_partial_grid : "",
-    live_count: viability === null ? "" : num(s.included_live),
-    dead_count: viability === null ? "" : num(s.included_dead),
+    live_count: hasSplit ? num(s.included_live) : "",
+    dead_count: hasSplit ? num(s.included_dead) : "",
     total_count: num(f ? f.total : s.included_total),
     viability_available: readable ? viability !== null : "",
     viability_percent: viability ?? "",
@@ -297,7 +353,7 @@ function summaryRow(record, { channels, combos, spillover, exportedAt }) {
     px_per_micron: hasConc ? num(a.calibration?.px_per_micron) : "",
     focus_score: num(q.focus_score),
     glare_ratio: num(q.glare_ratio),
-    qc_status: readable ? q.qc_status : "incomplete_record",
+    qc_status: !readable ? "incomplete_record" : f || !a.quality ? q.qc_status : effectiveQuality(a).status,
     pooled_photos: pooled ? s.replicate_count : "",
     between_photo_sd_cells_per_ml: pooled ? conc(s.between_photo_sd) : "",
     between_photo_cv_percent: pooled ? num(s.between_photo_cv_percent) : "",
@@ -359,7 +415,7 @@ export function buildDetectionsCSV(analysis) {
     "is_included", "was_clump_split", "is_manual", "lab_b",
   ];
   const lines = [headers.join(",")];
-  const stained = viabilityOf(analysis.summary) !== null;
+  const stained = !isGrayscale(analysis.summary);
   for (const c of analysis.cells || []) {
     lines.push([
       c.id, c.x, c.y, c.radius_px, c.diameter_um, c.area_px,
@@ -619,7 +675,7 @@ function putBrightfieldMetrics(doc, analysis) {
   doc.put(`Concentration: ${sci(s.concentration_per_ml)} cells/mL`, { bold: true, size: 12, gap: 30 });
   doc.put(`95% Poisson CI: [${sci(s.concentration_ci95_low)} - ${sci(s.concentration_ci95_high)}] cells/mL   (CV: +/-${fixed(s.poisson_cv_percent, 1)}%)`, { size: 10 });
   doc.put(viability === null
-    ? `Viability: N/A (grayscale image)   (Total: ${s.included_total})`
+    ? `Viability: N/A (${s.included_total === 0 ? "no cells counted" : "grayscale image"})   (Total: ${s.included_total})`
     : `Viability: ${viability.toFixed(1)}%   (Live: ${s.included_live}   |   Dead: ${s.included_dead}   |   Total: ${s.included_total})`, { bold: true, size: 12, gap: 22 });
   doc.put(`Mean per ${square}: ${fixed(s.mean_per_large_square, 1)}   |   Dilution: ${s.dilution_factor}x   |   Chamber: ${s.chamber_type}${depth ? ` (${depth} mm)` : ""}`, { size: 10 });
   doc.put(`Calibration: ${fixed(analysis.calibration?.px_per_micron, 4)} px/um   |   Focus: ${fixed(q.focus_score, 0)}   |   Glare: ${fixed(q.glare_ratio * 100, 1)}%   |   Uniformity: ${fixed(q.illumination_uniformity * 100, 0)}%`);
@@ -658,8 +714,9 @@ export async function buildPDFBlob(baseImage, analysis, { sampleName = "Sample",
   else putBrightfieldMetrics(doc, analysis);
 
   // Without brightfield the stored status is only a placeholder.
-  const status = fluor && !fluor.has_brightfield ? "not assessed (no brightfield)" : q?.qc_status || "not assessed";
-  const warnings = [...new Set([...(q?.warnings || []), ...(fluor?.warnings || []), ...(s.warnings || [])])];
+  const verdict = fluor || !q ? null : effectiveQuality(analysis);
+  const status = fluor && !fluor.has_brightfield ? "not assessed (no brightfield)" : verdict?.status || q?.qc_status || "not assessed";
+  const warnings = verdict?.warnings ?? [...new Set([...(q?.warnings || []), ...(fluor?.warnings || []), ...(s.warnings || [])])];
   doc.put(`QC status: ${status}${warnings.length ? "" : "   |   Warnings: none"}`, { bold: status !== "pass" || warnings.length > 0 });
   warnings.forEach((w) => doc.put(`Warning: ${w}`, { gap: 13 }));
   if (notes) doc.put(`Notes: ${notes}`);

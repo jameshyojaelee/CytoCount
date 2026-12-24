@@ -20,7 +20,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 
 
 # A cell that opens with one of these is run as a formula by Excel, LibreOffice and Google Sheets
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _PLAIN_NUMBER = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?")
 
 
@@ -341,14 +341,21 @@ def export_pdf_report(
     ]
 
     # Headline metrics table
+    stained = s.get("viability_available", True)
     conc_str = f"{s['concentration_per_ml']:.2e} cells/mL"
     ci_str = f"[{s['concentration_ci95_low']:.2e}, {s['concentration_ci95_high']:.2e}]"
     metrics_data = [
-        ["Concentration", "Viability", "Live / Dead (Counted)", "Mean / Square", "Poisson CV"],
+        [
+            "Concentration",
+            "Viability",
+            "Live / Dead (Counted)" if stained else "Total Counted",
+            "Mean / Square",
+            "Poisson CV",
+        ],
         [
             conc_str,
-            f"{s['viability_percent']:.1f}%" if s.get("viability_available", True) else "N/A",
-            f"{s['included_live']} / {s['included_dead']} (n={s['included_total']})",
+            f"{s['viability_percent']:.1f}%" if stained else "N/A",
+            f"{s['included_live']} / {s['included_dead']} (n={s['included_total']})" if stained else f"n={s['included_total']}",
             f"{s['mean_per_large_square']:.1f}",
             f"±{s['poisson_cv_percent']:.1f}%",
         ],
@@ -381,7 +388,12 @@ def export_pdf_report(
 
     # Annotated micrograph image
     if image is not None:
-        story.append(Paragraph("Annotated Micrograph (Green = Live, Red = Dead)", sec_style))
+        img_heading = (
+            "Annotated Micrograph (Green = Live, Red = Dead)"
+            if stained
+            else "Annotated Micrograph (Grayscale: viability unavailable)"
+        )
+        story.append(Paragraph(img_heading, sec_style))
         annotated = render_annotated_image(image, analysis)
         img_buf = io.BytesIO()
         annotated.save(img_buf, format="PNG")

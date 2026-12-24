@@ -33,7 +33,7 @@ Countess 3 FL is a commercial comparator. A multi-chamber paired manual hemocyto
 | Benchmark | Dataset & Conditions | Result |
 |---|---|---|
 | **Real `10×` C-Chip eyepiece (`v2.7.0`)** | iPhone over eyepiece, inCyto C-Chip DHC-F01 Fuchs-Rosenthal (`0.2 mm`), 11 blanks (5 held-out) + 4 HEK293FT fields (2 held-out) | Held-out blanks: **0/5 FP** (Python CLI) / **0–2 FP** (Web app, **0** on full-res `8866–8867`); 4-field pooled HEK293FT: **1.33M/mL** (Web app, ~1.2 s) / **1.43M/mL** (**81%** viab, Python CLI) vs **1.37M/mL** (**80%** viab) manual on `8858` |
-| **Countess 3 FL brightfield (`v2.6.0`)** | Python only, 114 unruled monochrome grayscale captures (68,532 cells), `FREE_FOV` pre-scaled to `1.1481 px/µm` | **R² = 0.996**, Lin's ρc = **0.998**, bias **+2.0%** (95% LoA `-8.7%` to `+12.7%`, MAPE `4.4%`), cell **F1 = 91.7%** (64 held-out dates: `R² = 0.999`, `F1 = 91.6%`) |
+| **Countess 3 FL brightfield (`v2.6.0`)** | Python only, 114 unruled monochrome grayscale captures (68,532 cells), `FREE_FOV` pre-scaled to `1.1481 px/µm` | **R² = 0.996**, Lin's ρc = **0.998**, bias **+2.0%** (95% LoA `-8.7%` to `+12.7%`, MAPE `4.4%`), cell **F1 = 91.7%** (64 captures on 12 held-out dates: `R² = 0.999`, `F1 = 91.6%`) |
 | **Countess 3 FL fluorescence (`v2.6.0`)** | 62 held-out captures, 82 channels (62 CFP, 12 RFP, 8 GFP; 41,730 cells) | Conditional on Countess centroids: **F1 = 95.7%** (Python) / **94.0%** (Web app, MAE `4.2 pp`); end-to-end CytoCount BF+FL Web app MAE `7.5 pp` |
 | **ISO 20391-2-style in-silico (`v2.6.0`)** | 80 synthetic slides (dilution, viability, robustness; Python) | Dilution **R² = 0.9996**, slope **0.992** `[0.980, 1.002]`, viability **R² = 0.9998** (MAE **0.26 pp**), baseline **F1 = 99.7%**, all CV `< 10%` |
 | **8-scenario synthetic suite (`v2.6.0`)** | Blank, 10×, clumps, tilt, low viability, dense, dim, 4× (Python) | **0 blank FP**, **100.0% precision**, **95.8% recall**, **97.8% F1**, **100.0% matched viability** (slide MAE **0.7 pp**), `0.5%` scale error |
@@ -60,7 +60,7 @@ Full statistical tables, Bland-Altman assumption checks, caveats, and paired com
 
 ```bash
 make web      # Static PWA at http://127.0.0.1:8765 (no build step)
-make test     # Run Python (180 tests), Swift (169 self-tests + 30 unit tests), and JS (76 unit tests)
+make test     # Run Python (180 tests), Swift (176 self-tests + 37 unit tests), and JS (78 unit tests)
 ```
 
 > Research use only. Not validated as an in-vitro medical diagnostic device.

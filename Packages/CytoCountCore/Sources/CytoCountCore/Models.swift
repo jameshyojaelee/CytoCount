@@ -62,10 +62,17 @@ public enum ChamberType: String, CaseIterable, Codable, Sendable {
     /// True for chambers whose 200 µm squares are separated by pairs of lines 50 µm apart.
     var hasDoubleRuling: Bool { self == .burker || self == .burkerTurk }
 
-    /// Scale to use for an unruled slide when none is entered, for a photo `imageWidth` pixels wide.
-    /// A Countess 3 capture is 2592 px wide and covers 2.26 mm.
-    func defaultPxPerMicron(imageWidth: Int) -> Double? {
-        self == .countess3 && imageWidth > 0 ? 1.1481 * (Double(imageWidth) / 2592.0) : nil
+    /// Scale to use for an unruled slide when none is entered.
+    ///
+    /// A Countess 3 capture has 2592 × 1944 px and covers 2.26 mm. Only a photo with that 4:3 shape is taken as resized.
+    /// Any other shape is a crop, which keeps the scale of the instrument. Same rule as in the Python engine.
+    func defaultPxPerMicron(width: Int, height: Int) -> Double? {
+        guard self == .countess3, width > 0, height > 0 else { return nil }
+        let native = 1.1481
+        let long = Double(max(width, height)), short = Double(min(width, height))
+        guard abs(long / short / (2592.0 / 1944.0) - 1) <= 0.01 else { return native }
+        let ratio = long / 2592
+        return native * (abs(ratio - 1) < 0.002 ? 1 : ratio)
     }
 }
 
@@ -139,7 +146,7 @@ public struct DetectionParams: Codable, Equatable, Sendable {
     public var selectedSquares: [Int]
     /// Longest side in pixels used for analysis. See `effectiveMaxProcessingDim` for 3×3 grids.
     public var maxProcessingDim: Int
-    /// Overrides the nominal chamber depth when finite and positive; otherwise ignored.
+    /// Overrides the nominal chamber depth when it is a usable number (0.0001 to 100 mm); otherwise ignored.
     public var customDepthMm: Double?
 
     public var minFocusScore: Double
@@ -197,8 +204,34 @@ public struct DetectionParams: Codable, Equatable, Sendable {
 
     /// Chamber depth used for concentration: a valid `customDepthMm`, else the chamber's nominal depth.
     public var effectiveDepthMm: Double {
-        if let custom = customDepthMm, custom.isFinite, custom > 0 { return custom }
+        if let custom = customDepthMm, Self.usableDepthMm.contains(custom) { return custom }
         return chamberType.depthMm
+    }
+
+    /// Dilution used for concentration: `dilutionFactor`, or 1 if that is not a usable number.
+    public var effectiveDilutionFactor: Double { hasUsableDilution ? dilutionFactor : 1 }
+
+    var hasUsableDilution: Bool { Self.usableDilution.contains(dilutionFactor) }
+
+    /// Far wider than any real chamber or dilution. Values beyond overflow the concentration, and `contains` is false
+    /// for NaN.
+    private static let usableDepthMm = 1e-4 ... 100.0
+    private static let usableDilution = 1e-6 ... 1e9
+
+    /// These parameters with every value that no analysis can run with replaced by its default. The dilution and the
+    /// depth stay as they are, because the count reports them.
+    func sanitized() -> DetectionParams {
+        let base = DetectionParams()
+        var out = self
+        let usableDiameterUm = 1e-3 ... 5000.0
+        if !usableDiameterUm.contains(minCellDiameterUm) { out.minCellDiameterUm = base.minCellDiameterUm }
+        if !usableDiameterUm.contains(maxCellDiameterUm) || maxCellDiameterUm <= out.minCellDiameterUm {
+            out.maxCellDiameterUm = max(base.maxCellDiameterUm, 2 * out.minCellDiameterUm)
+        }
+        out.sensitivity = sensitivity.isFinite ? max(0, min(1, sensitivity)) : base.sensitivity
+        if let scale = manualPxPerMicron, !(1e-6 ... 1e6).contains(scale) { out.manualPxPerMicron = nil }
+        out.maxProcessingDim = maxProcessingDim > 0 ? max(64, maxProcessingDim) : base.maxProcessingDim
+        return out
     }
 
     /// Base working limit before the single-square eyepiece adjustment. A 3×3 grid spreads the same photo over nine times the area, so
@@ -209,10 +242,9 @@ public struct DetectionParams: Codable, Equatable, Sendable {
 
     /// These parameters with the unruled-slide defaults filled in: a Countess 3 slide without an entered scale
     /// is counted over the whole photo at the instrument's scale.
-    func resolved(imageWidth: Int) -> DetectionParams {
-        guard manualPxPerMicron == nil, let scale = chamberType.defaultPxPerMicron(imageWidth: imageWidth) else {
-            return self
-        }
+    func resolved(imageWidth: Int, imageHeight: Int) -> DetectionParams {
+        guard manualPxPerMicron == nil,
+              let scale = chamberType.defaultPxPerMicron(width: imageWidth, height: imageHeight) else { return self }
         var out = self
         out.gridMode = .freeFOV
         out.manualPxPerMicron = scale

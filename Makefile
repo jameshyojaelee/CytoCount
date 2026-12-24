@@ -8,7 +8,7 @@ setup:
 	uv venv && uv pip install -e ".[dev]"
 
 web:
-	python3 -m http.server 8765 --bind 0.0.0.0 --directory web
+	python3 -m http.server $(PORT) --bind $(HOST) --directory web
 
 web-api:
 	PYTHONPATH=engine .venv/bin/uvicorn server.app:app --host $(HOST) --port $(PORT) --reload

@@ -40,7 +40,7 @@ class SampleStore:
                     live_count INTEGER NOT NULL,
                     dead_count INTEGER NOT NULL,
                     total_count INTEGER NOT NULL,
-                    viability_percent REAL NOT NULL,
+                    viability_percent REAL,
                     concentration_per_ml REAL NOT NULL,
                     mean_per_square REAL NOT NULL,
                     poisson_cv_percent REAL NOT NULL,
@@ -68,6 +68,9 @@ class SampleStore:
         summary = analysis["summary"]
         quality = analysis["quality"]
 
+        stained = summary.get("viability_available", True)
+        viab_val = float(summary["viability_percent"]) if stained and summary.get("viability_percent") is not None else None
+
         with self._connect() as conn:
             conn.execute(
                 """
@@ -93,7 +96,7 @@ class SampleStore:
                     int(summary["included_live"]),
                     int(summary["included_dead"]),
                     int(summary["included_total"]),
-                    float(summary["viability_percent"]),
+                    viab_val,
                     float(summary["concentration_per_ml"]),
                     float(summary["mean_per_large_square"]),
                     float(summary["poisson_cv_percent"]),
@@ -145,6 +148,8 @@ class SampleStore:
             return None
         d = dict(row)
         d["analysis"] = json.loads(d.pop("payload_json"))
+        if d["analysis"].get("summary", {}).get("viability_available") is False:
+            d["viability_percent"] = None
         return d
 
     def delete_sample(self, sample_id: str) -> bool:

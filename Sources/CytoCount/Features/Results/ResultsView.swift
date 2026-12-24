@@ -33,6 +33,10 @@ struct ResultsView: View {
                 let q = analysis.quality
 
                 VStack(spacing: 14) {
+                    if let alert = analysis.alertText {
+                        QCAlertBanner(message: alert)
+                    }
+
                     // Hero Concentration + Viability Ring
                     HStack(spacing: 12) {
                         LabCard {
@@ -73,7 +77,7 @@ struct ResultsView: View {
                             StatChip(title: "Cells", value: "\(s.includedTotal)", tint: p.textPrimary)
                         }
                         StatChip(title: "Mean/Sq", value: String(format: "%.1f", s.meanPerLargeSquare), tint: p.accent)
-                        StatChip(title: "CV", value: s.includedTotal > 0 ? String(format: "±%.1f%%", s.poissonCVPercent) : "n/a", tint: p.textSecondary)
+                        StatChip(title: "CV", value: analysis.cvText, tint: p.textSecondary)
                     }
 
                     // Dilution Quick Selector
@@ -139,13 +143,7 @@ struct ResultsView: View {
                                 Text("Quality Control")
                                     .font(.subheadline.weight(.semibold))
                                 Spacer()
-                                Text(q.status.rawValue.uppercased())
-                                    .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background((q.status == .pass ? p.live : (q.status == .warn ? p.warn : p.dead)).opacity(0.18))
-                                    .foregroundColor(q.status == .pass ? p.live : (q.status == .warn ? p.warn : p.dead))
-                                    .clipShape(Capsule())
+                                QCStatusBadge(status: q.status.rawValue)
                             }
                             QCMetricRow(label: "Focus Sharpness", value: String(format: "%.0f LapVar", q.focusScore))
                             QCMetricRow(label: "Glare / Clipping", value: String(format: "%.1f%%", q.glareRatio * 100))
@@ -357,7 +355,8 @@ struct ResultsView: View {
                     )
                 case .summaryCSV:
                     let csv = ExportFormatter.summaryCSV(
-                        result: analysis, sampleName: sampleName, project: project, operatorName: operatorName
+                        result: analysis, sampleName: sampleName, project: project, operatorName: operatorName,
+                        notes: notes
                     )
                     return try ExportFiles.writeCSV(csv, sampleName: sampleName, suffix: "_summary.csv")
                 case .cellsCSV:

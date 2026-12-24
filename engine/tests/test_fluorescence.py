@@ -479,13 +479,8 @@ def test_presets_and_invalid_input():
 # Countess is a reference method, not ground truth. Its per-cell call is IsFluorescent[k], where k is
 # the cube's FluorescentIndex. Manual brightness gates (IsValid) are ignored on both sides.
 
-COUNTESS_DIR = Path(
-    os.environ.get(
-        "CYTOCOUNT_COUNTESS_DIR",
-        Path.home()
-        / "Library/Mobile Documents/com~apple~CloudDocs/PhD/Vickovic lab/009-decoding-behavior/Countess",
-    )
-)
+_COUNTESS_ENV = os.environ.get("CYTOCOUNT_COUNTESS_DIR", "").strip()
+COUNTESS_DIR = Path(_COUNTESS_ENV)
 # Dates used to choose the background blend; every other date is held out
 TUNING_DATES = {
     "2026-09-14", "2026-09-29", "2026-10-07", "2026-10-16", "2026-10-21", "2026-10-26",
@@ -582,7 +577,7 @@ def concordance(rows: Sequence[Dict[str, Any]]) -> Dict[str, float]:
     }
 
 
-@pytest.mark.skipif(not COUNTESS_DIR.is_dir(), reason="Countess captures not available")
+@pytest.mark.skipif(not _COUNTESS_ENV or not COUNTESS_DIR.is_dir(), reason="Countess captures not available (set CYTOCOUNT_COUNTESS_DIR)")
 def test_agreement_with_countess_on_held_out_dates():
     by_date: Dict[str, List[Path]] = {}
     for path in COUNTESS_DIR.rglob("*_Cloud.json"):
@@ -603,6 +598,8 @@ def test_agreement_with_countess_on_held_out_dates():
 
 
 def main(out: Optional[str] = None) -> None:
+    if not _COUNTESS_ENV or not COUNTESS_DIR.is_dir():
+        raise SystemExit("Set CYTOCOUNT_COUNTESS_DIR to the Countess captures directory to run this report.")
     captures = countess_captures()
     with ProcessPoolExecutor(6) as pool:
         rows = [r for rs in pool.map(compare_capture, captures) for r in rs]

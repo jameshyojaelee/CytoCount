@@ -11,6 +11,16 @@
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
   <title>CytoCount</title>
+  <meta name="description" content="Count cells from a hemocytometer photo in the browser: concentration, viability, and dilution volumes. Works offline, and photos stay on your device." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://jameshyojaelee.github.io/CytoCount/" />
+  <meta property="og:title" content="CytoCount: hemocytometer cell counting in the browser" />
+  <meta property="og:description" content="Count cells from a hemocytometer photo in the browser: concentration, viability, and dilution volumes. Works offline, and photos stay on your device." />
+  <meta property="og:image" content="https://jameshyojaelee.github.io/CytoCount/og-card.jpg" />
+  <meta property="og:image:width" content="1920" />
+  <meta property="og:image:height" content="1080" />
+  <meta property="og:image:alt" content="CytoCount v2.7 counting real 10x HEK293FT cells on a Fuchs-Rosenthal hemocytometer" />
+  <meta name="twitter:card" content="summary_large_image" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -218,7 +228,7 @@
             </div>
             <div class="summary-top">
               <div>
-                <div class="field-caption">Concentration <span class="conc-unit">· cells/mL</span> <span id="dilutionHeroBadge" class="metric-pill" title="Active dilution factor">2×</span></div>
+                <div class="field-caption">Concentration <span class="conc-unit">· cells/mL</span> <span id="dilutionHeroBadge" class="metric-pill" title="Dilution factor and chamber depth in use">2× · 0.1 mm</span></div>
                 <div class="conc-line">
                   <span class="conc-value mono" id="concValue">--</span>
                 </div>

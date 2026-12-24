@@ -47,13 +47,17 @@ struct ReviewView: View {
 
             if let image = appState.workingImage, let analysis = appState.analysis {
                 VStack(spacing: 10) {
+                    if let alert = analysis.alertText {
+                        QCAlertBanner(message: alert).padding(.horizontal, 12)
+                    }
+
                     // Compact Live Metric Header Bar
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(ScientificFormatter.concentration(analysis.summary.concentrationPerML))
                                 .font(.system(.headline, design: .monospaced).weight(.bold))
                                 .foregroundColor(p.textPrimary)
-                            Text("cells/mL · ±\(String(format: "%.1f%%", analysis.summary.poissonCVPercent)) CV")
+                            Text("cells/mL · \(analysis.cvText) CV")
                                 .font(.caption2)
                                 .foregroundColor(p.textSecondary)
                         }

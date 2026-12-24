@@ -236,7 +236,7 @@ export function decodeTIFF(input) {
   if (sampleFormat !== 1) throw new Error("Signed or floating-point TIFF is not supported");
   if (photometric > 2) throw new Error("Only grayscale and RGB TIFFs are supported");
   if (photometric === 2 && spp < 3) throw new Error("RGB TIFF has fewer than 3 channels");
-  if (spp > 4) throw new Error(`TIFF with ${spp} channels is not supported; export single-channel 2D TIFFs`);
+  if (spp < 1 || spp > 4) throw new Error(`TIFF with ${spp} channels is not supported; export single-channel 2D TIFFs`);
   if (![1, 5, 32773].includes(compression)) throw new Error(`${COMPRESSION_NAMES[compression] || `Type ${compression}`} TIFF compression is not supported`);
   if (predictor !== 1 && predictor !== 2) throw new Error("TIFF predictor is not supported");
 

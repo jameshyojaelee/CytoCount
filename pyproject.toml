@@ -1,9 +1,10 @@
 [project]
 name = "cytocount"
-version = "2.7.0"
+version = "2.7.1"
 description = "Laboratory-grade automated hemocytometer cell counting & Trypan Blue viability engine, web lab app, and benchmark suite."
 readme = "README.md"
-requires-python = ">=3.9"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",

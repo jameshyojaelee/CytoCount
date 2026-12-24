@@ -1,4 +1,4 @@
-"""End-to-end quantitative + visual benchmark suite for CytoCount 2.6.
+"""End-to-end quantitative + visual benchmark suite for CytoCount 2.7.
 
 Two viability metrics are reported because they answer different questions. ViabAcc is the share of matched
 cells with the right live/dead label. ViabErr is the slide-level error, |measured - true viability| in
@@ -178,7 +178,7 @@ def _save_visual_plate(items, out_path: Path) -> None:
         for spine in ax.spines.values():
             spine.set_edgecolor("#1E293B")
     fig.suptitle(
-        "CytoCount 2.6: Visual Benchmark Plate (Green = Live, Red = Dead, White Dot = Ground Truth)",
+        "CytoCount 2.7: Visual Benchmark Plate (Green = Live, Red = Dead, White Dot = Ground Truth)",
         color="#F8FAFC",
         fontsize=13,
         fontweight="bold",
@@ -208,7 +208,7 @@ def _save_metrics_chart(rows: List[Dict], out_path: Path) -> None:
     ax.axhline(90, color="#94A3B8", linestyle="--", linewidth=0.9, alpha=0.6)
     ax.set_ylim(0, 114)
     ax.set_ylabel("Score (%)", color="#E2E8F0")
-    ax.set_title("CytoCount 2.6: Benchmark Accuracy Across Microscopy Conditions", color="#F8FAFC", fontweight="bold", pad=12)
+    ax.set_title("CytoCount 2.7: Benchmark Accuracy Across Microscopy Conditions", color="#F8FAFC", fontweight="bold", pad=12)
     ax.set_xticks(x)
     ax.set_xticklabels(names, color="#CBD5E1", fontsize=8.5)
     ax.tick_params(axis="y", colors="#CBD5E1")

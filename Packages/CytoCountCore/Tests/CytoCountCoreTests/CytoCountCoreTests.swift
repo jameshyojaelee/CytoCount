@@ -654,7 +654,7 @@ final class CytoCountCoreTests: XCTestCase {
         func status(_ hits: Int, of total: Int) -> QCStatus {
             let cells = (0 ..< 30).map { i in
                 DetectedCell(
-                    id: i, x: i < hits ? 320 : 260, y: 260, radiusPx: 4, diameterUm: 12, areaPx: 50,
+                    id: i, x: i < hits ? 320 : 260, y: 260, radiusPx: 4, diameterUm: 16, areaPx: 50,
                     circularity: 1, solidity: 1, isLive: true, confidence: 1, isIncluded: i < total
                 )
             }
@@ -666,7 +666,11 @@ final class CytoCountCoreTests: XCTestCase {
         }
         XCTAssertTrue(status(7, of: 20) == .warn)
         XCTAssertTrue(status(6, of: 20) == .pass)
-        XCTAssertTrue(status(11, of: 11) == .pass)
+        // With fewer than 12 cells, most of them have to lie on rulings.
+        XCTAssertTrue(status(11, of: 11) == .warn)
+        XCTAssertTrue(status(4, of: 6) == .warn)
+        XCTAssertTrue(status(3, of: 6) == .pass)
+        XCTAssertTrue(status(5, of: 5) == .pass)
     }
 
     // MARK: Engine audit, shared with CytoCountSelfTest
@@ -687,6 +691,11 @@ final class CytoCountCoreTests: XCTestCase {
     func testAuditImageLoading() { audit(.imageLoading) }
     func testAuditCsv() { audit(.csv) }
     func testAuditSavedFiles() { audit(.savedFiles) }
+    func testAuditEyepieceRuling() { audit(.eyepieceRuling) }
+    func testAuditChamberMixup() { audit(.chamberMixup) }
+    func testAuditFocusNoise() { audit(.focusNoise) }
+    func testAuditSmallCells() { audit(.smallCells) }
+    func testAuditInvalidInput() { audit(.invalidInput) }
 
     private func audit(_ scenario: AuditScenario) {
         for (passed, message) in scenario.run(size: 0.7) { XCTAssertTrue(passed, message) }

@@ -223,7 +223,7 @@ public final class AppState: ObservableObject {
     }
 
     public func updateDilution(_ dilution: Double) {
-        guard var current = analysis, dilution > 0 else { return }
+        guard var current = analysis, dilution.isFinite, dilution > 0 else { return }
         SettingsStore.shared.dilutionFactor = dilution
         current.params.dilutionFactor = dilution
         recompute(&current)

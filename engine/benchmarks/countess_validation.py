@@ -46,10 +46,7 @@ import cytocount
 from cytocount import CellDetector, DetectionParams
 from cytocount.models import GridMode
 
-DEFAULT_DATA = Path(
-    "/Users/hyojaelee/Library/Mobile Documents/com~apple~CloudDocs/PhD/"
-    "Vickovic lab/009-decoding-behavior/Countess"
-)
+DEFAULT_DATA = Path(os.environ.get("CYTOCOUNT_COUNTESS_DIR", ""))
 # A subfolder, because countess_results/ itself holds the hand-reviewed legacy-scale report and its figures
 OUT_DIR = Path(__file__).parent / "countess_results" / "optical_scale"
 SF_DATALESS = 0x40000000  # macOS: file content is evicted, a read would download it
@@ -1033,9 +1030,17 @@ def main() -> None:
     ap.add_argument("--arm", default=PRIMARY, choices=[PRIMARY, LEGACY, "tuned"], help="configuration for `detect`")
     ap.add_argument("--legacy-scale", action="store_true", help="`report`: also score the older radius-derived scale")
     ap.add_argument("--part", help="k/n: run one slice of the tuning grid")
-    ap.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    ap.add_argument("--data", type=Path, default=None)
     ap.add_argument("--cache", type=Path, default=Path(tempfile.gettempdir()) / "cytocount_countess_cache")
     args = ap.parse_args()
+    data_dir = args.data if args.data is not None else (DEFAULT_DATA if os.environ.get("CYTOCOUNT_COUNTESS_DIR", "").strip() else None)
+    if data_dir is None:
+        raise SystemExit(
+            "Countess data directory not set. Pass --data <path> or set the CYTOCOUNT_COUNTESS_DIR environment variable."
+        )
+    if not data_dir.is_dir():
+        raise SystemExit(f"Countess data directory does not exist: {data_dir}")
+    args.data = data_dir
     t0 = time.time()
     caps, log = discover(args.data)
     print(f"{log['json_total']} captures, {len(log['duplicates'])} duplicates, {len(log['skipped'])} skipped, {len(caps)} analysed")

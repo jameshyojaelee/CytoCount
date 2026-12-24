@@ -8,9 +8,9 @@ public struct PreprocessedFrame: Sendable {
     public let scaleFactor: Double
     public let luma: [Float]
     let clippedColor: [Bool]
-    public let flatR: [Float]
-    public let flatG: [Float]
-    public let flatB: [Float]
+    public internal(set) var flatR: [Float]
+    public internal(set) var flatG: [Float]
+    public internal(set) var flatB: [Float]
     public let flatLuma: [Float]
     public let illumination: [Float]
     public let fovMask: [Bool]
@@ -27,11 +27,15 @@ public struct PreprocessedFrame: Sendable {
 }
 
 public enum ImagePreprocessor {
+    private static let focusBlur: Float = 1.5
+    /// Brings a sharp slide with only a few cells just above the default limit of 25.
+    private static let focusGain = 100.0
+
     /// Probe at thumbnail size before choosing the working resolution. Never enlarge the input buffer.
     static func workingDimension(_ image: RGBImageBuffer, params: DetectionParams) -> Int {
         let limit = params.effectiveMaxProcessingDim
         let side = max(image.width, image.height)
-        guard params.gridMode == .singleSquare1mm, limit >= 1280, limit < 1600, side > limit else { return limit }
+        guard params.gridMode == .singleSquare1mm, limit >= 1280, limit < 1800, side > limit else { return limit }
         let w = image.width * 320 / side, h = image.height * 320 / side
         guard min(w, h) >= PreprocessedFrame.minimumSide else { return limit }
         let probe = image.resized(toWidth: w, height: h)
@@ -39,7 +43,7 @@ public enum ImagePreprocessor {
         for i in luma.indices { luma[i] = 0.2126 * probe.r[i] + 0.7152 * probe.g[i] + 0.0722 * probe.b[i] }
         let (mask, circular) = detectEyepieceFOV(luma: luma, width: w, height: h)
         let coverage = Double(mask.filter { $0 }.count) / Double(w * h)
-        return circular && coverage < 0.72 ? min(side, 1600) : limit
+        return circular && coverage < 0.72 ? min(side, 1800) : limit
     }
 
     public static func preprocess(_ image: RGBImageBuffer, maxDim: Int = 1280) -> PreprocessedFrame {
@@ -259,12 +263,21 @@ public enum ImagePreprocessor {
         return (illum, flatR, flatG, flatB, flatLuma, uniformity)
     }
 
+    /// Variance of the Laplacian that comes from edges and not from noise.
+    ///
+    /// Sensor noise alone would make a noisy photo score as sharp however far it is out of focus. A light blur removes
+    /// most of it. The rest is the same everywhere, unlike edges, so its variance shows in the median and is subtracted.
     static func computeFocusScore(flatLuma: [Float], fovMask: [Bool], width w: Int, height h: Int) -> Double {
         guard w >= 5, h >= 5 else { return 0 }
+        // Plain glass where the mask is off, so that nothing outside of it bleeds in.
+        let flatLuma = FloatImageOps.gaussianBlur(
+            zip(flatLuma, fovMask).map { $1 ? $0 : 1 }, width: w, height: h, sigma: focusBlur
+        )
         let inner = FloatImageOps.erodeMask(fovMask, width: w, height: h, iterations: 3)
         var sum = 0.0
         var sumSq = 0.0
         var n = 0
+        var sizes: [Float] = []
         for y in 2 ..< (h - 2) {
             let row = y * w
             for x in 2 ..< (w - 2) {
@@ -275,12 +288,14 @@ public enum ImagePreprocessor {
                 ) * 200.0
                 sum += lap
                 sumSq += lap * lap
+                if n % 7 == 0 { sizes.append(Float(abs(lap))) }
                 n += 1
             }
         }
         guard n > 1 else { return 0 }
         let mean = sum / Double(n)
-        let variance = max(0.0, sumSq / Double(n) - mean * mean)
+        let noise = 1.4826 * Double(FloatImageOps.median(sizes))
+        let variance = max(0.0, sumSq / Double(n) - mean * mean - noise * noise) * focusGain
         return (variance * 100.0).rounded() / 100.0
     }
 

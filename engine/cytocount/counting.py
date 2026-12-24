@@ -232,7 +232,10 @@ class CountingEngine:
         # Concentration (cells/mL) = cells per mm^2 / (depth in mm / 1000 mm^3 per mL) * dilution_factor
         depth_mm = params.effective_depth_mm
         per_mm2_to_ml = (1000.0 / depth_mm) * params.dilution_factor
+        per_ml_per_cell = per_mm2_to_ml / max(counted_area, 1e-12)
         conc = mean_per_mm2 * per_mm2_to_ml
+        if not (math.isfinite(per_mm2_to_ml) and math.isfinite(per_ml_per_cell) and math.isfinite(conc)):
+            raise ValueError("Computed concentration is not finite; check dilution_factor, depth, and scale")
 
         # Viability (%) of the counted cells only; 0 if there are none
         viability = (100.0 * included_live / included_total) if included_total > 0 else 0.0
@@ -247,7 +250,9 @@ class CountingEngine:
             # Seeing no cells still allows up to 3.69 expected cells in the counted area
             cv_pct = 0.0
             ci_low = 0.0
-            ci_high = ZERO_COUNT_UPPER_95 / counted_area * per_mm2_to_ml
+            ci_high = ZERO_COUNT_UPPER_95 * per_ml_per_cell
+        if not (math.isfinite(ci_low) and math.isfinite(ci_high)):
+            raise ValueError("Computed confidence interval is not finite; check dilution_factor, depth, and scale")
 
         # Density guidance
         warnings: List[str] = []
@@ -413,12 +418,16 @@ def pool_replicate_summaries(summaries: Sequence[CountSummary], sample_name: str
         raise ValueError("pool_replicate_summaries needs at least one CountSummary")
     n = len(summaries)
     concs = [s.concentration_per_ml for s in summaries]
+    if not all(math.isfinite(c) and c >= 0 for c in concs):
+        raise ValueError("All replicate concentrations must be finite and non-negative")
     # Concentration that one counted cell stands for, in each photo
     per_cell = [
         c / s.included_total if s.included_total > 0 and c > 0
-        else s.dilution_factor * 1000.0 / (s.chamber_depth_mm * s.counted_area_mm2)
+        else s.dilution_factor * 1000.0 / max(s.chamber_depth_mm * s.counted_area_mm2, 1e-12)
         for c, s in zip(concs, summaries)
     ]
+    if not all(math.isfinite(k) and k > 0 for k in per_cell):
+        raise ValueError("Replicate volume calibration is not finite")
     inliers = CountingEngine.robust_inliers(concs, threshold=2.8, per_count=per_cell)
     mean = sum(concs) / n
     sd = math.sqrt(sum((c - mean) ** 2 for c in concs) / (n - 1)) if n > 1 else None
@@ -433,6 +442,8 @@ def pool_replicate_summaries(summaries: Sequence[CountSummary], sample_name: str
     else:
         # No cells in any photo: the photos add up to one larger empty volume
         ci_low, ci_high = 0.0, ZERO_COUNT_UPPER_95 / sum(1.0 / k for k in per_cell)
+    if not (math.isfinite(ci_low) and math.isfinite(ci_high)):
+        raise ValueError("Pooled confidence interval is not finite")
 
     stained = [s for s in summaries if s.viability_available]
     live = sum(s.included_live for s in stained)

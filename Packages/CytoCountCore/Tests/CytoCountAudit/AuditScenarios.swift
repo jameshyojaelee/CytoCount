@@ -8,6 +8,7 @@ public typealias AuditCheck = (passed: Bool, message: String)
 public enum AuditScenario: String, CaseIterable {
     case eyepiece, chamberScales, countessDefaults, partialCenterGrid, grayscale, tiltedGrid, tiltedBlank, wideGridRecall
     case estimatedScale, squareStatistics, pooledInterval, colorFringe, tinyImages, imageLoading, csv, savedFiles
+    case eyepieceRuling, chamberMixup, focusNoise, smallCells, invalidInput
 
     /// `size` scales the photos. Unoptimized builds are slow, so the unit tests use smaller ones than the self-test.
     public func run(size: Double = 1) -> [AuditCheck] {
@@ -28,6 +29,11 @@ public enum AuditScenario: String, CaseIterable {
         case .imageLoading: return Self.checkImageLoading()
         case .csv: return Self.checkCSV()
         case .savedFiles: return Self.checkSavedFiles()
+        case .eyepieceRuling: return Self.checkEyepieceRuling()
+        case .chamberMixup: return Self.checkChamberMixup()
+        case .focusNoise: return Self.checkFocusNoise()
+        case .smallCells: return Self.checkSmallCells()
+        case .invalidInput: return Self.checkInvalidInput()
         }
     }
 
@@ -100,6 +106,219 @@ public enum AuditScenario: String, CaseIterable {
         ]
     }
 
+    /// A Fuchs-Rosenthal slide as seen through an eyepiece: thin rulings, slightly bent and tilted, with triple lines
+    /// every 1 mm that have dark edges and bright grooves.
+    private static func checkEyepieceRuling() -> [AuditCheck] {
+        [0.0, 1.8].flatMap { tilt -> [AuditCheck] in
+            let blank = CellDetector.analyze(image: bentRuling(tilt: tilt, cells: []), params: fuchs)
+            // On the lines and off them: a cell on a ruling is still a cell.
+            let planted = (0 ..< 36).map { i in
+                (x: 330 + Double(i % 6) * 62.0, y: 340 + Double(i / 6) * 62.0)
+            }
+            let cells = CellDetector.analyze(image: bentRuling(tilt: tilt, cells: planted), params: fuchs).cells
+            let found = planted.filter { p in cells.contains { hypot($0.x - p.x, $0.y - p.y) < 6 } }.count
+            return [
+                (
+                    abs(blank.calibration.rotationDeg - tilt) < 0.35 && near(blank.calibration.pxPerMicron, 0.5, 0.02),
+                    String(format: "Bent rulings at %.1f°: found %.2f°, %.4f px/µm for 0.5", tilt, blank.calibration.rotationDeg, blank.calibration.pxPerMicron)
+                ),
+                (blank.cells.count <= 1, String(format: "Bent rulings at %.1f°: %d cells on a blank slide", tilt, blank.cells.count)),
+                (found >= 34 && cells.count <= 38, String(format: "Bent rulings at %.1f°: %d of 36 cells found, %d in all", tilt, found, cells.count)),
+            ]
+        }
+    }
+
+    private static let fuchs = DetectionParams(chamberType: .fuchsRosenthal)
+
+    private static func bentRuling(tilt: Double, cells: [(x: Double, y: Double)]) -> RGBImageBuffer {
+        let n = 1000, scale = 0.5, a = tilt * .pi / 180
+        var luma = [Float](repeating: 0.8, count: n * n)
+        for y in 0 ..< n {
+            for x in 0 ..< n {
+                let dx = Double(x) - 499.5, dy = Double(y) - 499.5
+                // Pincushion bend of about 4 px at the edge.
+                let k = 1 + 1.6e-5 * (dx * dx + dy * dy) / 499.5
+                let gx = (cos(a) * dx - sin(a) * dy) * k / scale, gy = (sin(a) * dx + cos(a) * dy) * k / scale
+                for v in [gx, gy] where abs(v) < 1030 {
+                    let steps = (v / 250).rounded()
+                    // Borders at -500 and 500 µm, so that one whole square is in the middle.
+                    let isBorder = Int(steps) % 4 == 2 || Int(steps) % 4 == -2
+                    for line in isBorder ? [-22.0, 0, 22] : [0.0] {
+                        let d = abs(v - steps * 250 - line) * scale
+                        if d < 1.2 { luma[y * n + x] *= 0.74 } else if d < 2.6 { luma[y * n + x] *= 1.06 }
+                    }
+                }
+            }
+        }
+        for cell in cells {
+            for y in Int(cell.y) - 12 ... Int(cell.y) + 12 {
+                for x in Int(cell.x) - 12 ... Int(cell.x) + 12 {
+                    let d = hypot(Double(x) - cell.x, Double(y) - cell.y) / 4.5
+                    luma[y * n + x] *= Float(1 + exp(-pow(d / 0.56, 2)) * 0.3 - exp(-pow((d - 1) / 0.25, 2)) * 0.38)
+                }
+            }
+        }
+        luma = FloatImageOps.gaussianBlur(luma, width: n, height: n, sigma: 0.7)
+        return RGBImageBuffer(width: n, height: n, r: luma.map { min(1, $0) }, g: luma.map { min(1, $0 * 1.01) }, b: luma.map { min(1, $0 * 0.98) })
+    }
+
+    private static func checkChamberMixup() -> [AuditCheck] {
+        let image = bentRuling(tilt: 1.8, cells: [])
+        let wrong = CellDetector.analyze(image: image), right = CellDetector.analyze(image: image, params: fuchs)
+        let corner = CellDetector.analyze(image: neubauer(centerX: 2350, centerY: 2350))
+        let side = CellDetector.analyze(image: neubauer(centerX: 1500, centerY: 500))
+        return [
+            (
+                near(wrong.calibration.pxPerMicron, right.calibration.pxPerMicron, 1e-6) && !wrong.calibration.isPartialGrid,
+                String(format: "The default chamber reads a Fuchs-Rosenthal slide at the same scale (%.4f)", wrong.calibration.pxPerMicron)
+            ),
+            (
+                wrong.quality.status != .pass && wrong.quality.warnings.contains { $0.contains("Check the chamber type") }
+                    && !right.quality.warnings.contains { $0.contains("Check the chamber type") },
+                "A ruling that does not belong to the selected chamber is a warning"
+            ),
+            (
+                near(corner.calibration.pxPerMicron, 0.72, 0.01) && !corner.quality.warnings.contains { $0.contains("Check the chamber type") }
+                    && !corner.quality.warnings.contains { $0.contains("Ambiguous") },
+                String(format: "The corner square of a Neubauer slide raises no chamber warning (scale %.4f)", corner.calibration.pxPerMicron)
+            ),
+            (
+                side.quality.status != .pass && side.quality.warnings.contains { $0.contains("Ambiguous") },
+                "Squares of 0.20 by 0.25 mm next to it make the scale uncertain, which is a warning"
+            ),
+        ]
+    }
+
+    /// Photo of an improved Neubauer slide around a point in µm: corner squares ruled every 250 µm, 200 µm along one axis in
+    /// the squares between them, 50 µm in the center, and triple lines at every 1 mm.
+    private static func neubauer(centerX: Double, centerY: Double) -> RGBImageBuffer {
+        let n = 1000, scale = 0.72, a = 2.5 * Double.pi / 180
+        func isLine(_ v: Double, across: Double) -> Bool {
+            func near(_ pitch: Double, _ shift: Double = 0) -> Bool {
+                abs(v - shift - ((v - shift) / pitch).rounded() * pitch) < 1.7
+            }
+            if near(1000) || near(1000, 22) || near(1000, -22) { return true }
+            guard v > 1000, v < 2000 else { return near(250) }
+            return near(across > 1000 && across < 2000 ? 50 : 200)
+        }
+        var luma = [Float](repeating: 0.82, count: n * n)
+        var state: UInt64 = 5
+        for y in 0 ..< n {
+            for x in 0 ..< n {
+                let dx = (Double(x) - 500) / scale, dy = (Double(y) - 500) / scale
+                let gx = cos(a) * dx - sin(a) * dy + centerX, gy = sin(a) * dx + cos(a) * dy + centerY
+                let isOnGrid = min(gx, gy) > -25 && max(gx, gy) < 3025
+                if isOnGrid, isLine(gx, across: gy) || isLine(gy, across: gx) { luma[y * n + x] *= 0.75 }
+                state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                luma[y * n + x] += (Float(state >> 40) / Float(1 << 24) - 0.5) * 0.02
+            }
+        }
+        return RGBImageBuffer(width: n, height: n, r: luma, g: luma, b: luma.map { $0 * 0.98 })
+    }
+
+    private static func checkFocusNoise() -> [AuditCheck] {
+        let ruling = DrawnSlide.ruling(250, 4)
+        let sharp = DrawnSlide(linesX: ruling, linesY: ruling, cells: spread(49, x0: 0, y0: 0, side: 1000), noise: 0.02).image()
+        func blurred(_ plane: [Float]) -> [Float] {
+            let soft = FloatImageOps.gaussianBlur(plane, width: 1000, height: 1000, sigma: 3)
+            var state: UInt64 = 3
+            return soft.map {
+                state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                return $0 + (Float(state >> 40) / Float(1 << 24) - 0.5) * 0.1
+            }
+        }
+        var soft = sharp
+        (soft.r, soft.g, soft.b) = (blurred(soft.r), blurred(soft.g), blurred(soft.b))
+        let focused = CellDetector.analyze(image: sharp).quality, defocused = CellDetector.analyze(image: soft).quality
+        // Far out of focus, live cells turn into dark bodies with a bright halo.
+        var inverted = RGBImageBuffer(
+            width: 640, height: 640, r: .init(repeating: 0.8, count: 640 * 640), g: .init(repeating: 0.8, count: 640 * 640),
+            b: .init(repeating: 0.79, count: 640 * 640)
+        )
+        for i in 0 ..< 25 {
+            let cx = 70 + (i % 5) * 120, cy = 70 + (i / 5) * 120
+            for y in cy - 24 ... cy + 24 {
+                for x in cx - 24 ... cx + 24 {
+                    let d = hypot(Double(x - cx), Double(y - cy)) / 8
+                    let f = Float(1 - exp(-pow(d / 0.8, 4)) * 0.3 + exp(-pow((d - 1.4) / 0.3, 2)) * 0.14)
+                    inverted.r[y * 640 + x] *= f
+                    inverted.g[y * 640 + x] *= f
+                    inverted.b[y * 640 + x] *= f
+                }
+            }
+        }
+        let halo = CellDetector.analyze(image: inverted, params: DetectionParams(gridMode: .freeFOV, manualPxPerMicron: 1)).quality
+        return [
+            (defocused.status != .pass && defocused.focusScore < 25 && defocused.focusScore < 0.4 * focused.focusScore,
+             "Noise does not hide a blurred photo: \(defocused.focusScore) against \(focused.focusScore)"),
+            (halo.status != .pass && halo.warnings.contains { $0.contains("bright halo") }, "Dark cells with a bright halo are a warning"),
+        ]
+    }
+
+    private static func checkSmallCells() -> [AuditCheck] {
+        func analyze(_ scale: Double) -> QualityMetrics {
+            var slide = DrawnSlide(width: 1000, height: 1000, pxPerUm: scale, anchor: (60, 60))
+            slide.linesX = DrawnSlide.ruling(250, scale < 0.5 ? 12 : 4)
+            slide.linesY = slide.linesX
+            return CellDetector.analyze(
+                image: slide.image(), params: DetectionParams(gridMode: scale < 0.5 ? .fullGrid3mm : .singleSquare1mm)
+            ).quality
+        }
+        let wide = analyze(0.28), close = analyze(0.72)
+        return [
+            (wide.status != .pass && wide.warnings.contains { $0.contains("very small") }, "Cells under 7 px are a warning"),
+            (!close.warnings.contains { $0.contains("very small") }, "Cells of the usual size are not"),
+        ]
+    }
+
+    private static func checkInvalidInput() -> [AuditCheck] {
+        let ruling = DrawnSlide.ruling(250, 4)
+        let slide = DrawnSlide(
+            width: 400, height: 400, pxPerUm: 0.3, anchor: (50, 50), linesX: ruling, linesY: ruling,
+            cells: spread(9, x0: 0, y0: 0, side: 1000)
+        ).image()
+        let values = [Double.nan, .infinity, -.infinity, 0, -2, 1e308, 1e-308]
+        var cases: [(String, DetectionParams)] = []
+        for v in values {
+            cases += [
+                ("dilution \(v)", DetectionParams(dilutionFactor: v)), ("depth \(v)", DetectionParams(customDepthMm: v)),
+                ("dilution and depth \(v)", DetectionParams(dilutionFactor: v, customDepthMm: v)),
+                ("smallest cell \(v)", DetectionParams(minCellDiameterUm: v)), ("largest cell \(v)", DetectionParams(maxCellDiameterUm: v)),
+                ("sensitivity \(v)", DetectionParams(sensitivity: v)), ("scale \(v)", DetectionParams(manualPxPerMicron: v)),
+            ]
+        }
+        cases += [
+            ("huge cells", DetectionParams(minCellDiameterUm: 500, maxCellDiameterUm: 2000)),
+            ("inverted sizes", DetectionParams(minCellDiameterUm: 40, maxCellDiameterUm: 10)),
+            ("scale 1000", DetectionParams(manualPxPerMicron: 1000)), ("scale 1e-5", DetectionParams(manualPxPerMicron: 1e-5)),
+            ("size 0", DetectionParams(maxProcessingDim: 0)), ("size -5", DetectionParams(maxProcessingDim: -5)),
+        ]
+        let failed = cases.filter { _, params in
+            let r = CellDetector.analyze(image: slide, params: params)
+            let encoder = JSONEncoder() // throws on NaN and infinity
+            let saved: [Data?] = [
+                try? encoder.encode(r.params), try? encoder.encode(r.summary), try? encoder.encode(r.calibration),
+                try? encoder.encode(r.quality), try? encoder.encode(r.cells),
+            ]
+            return saved.contains(nil) || !r.summary.concentrationPerML.isFinite || !r.summary.concentrationCI95High.isFinite
+        }.map(\.0)
+        let nan = CellDetector.analyze(image: slide, params: DetectionParams(dilutionFactor: .nan))
+        let one = CellDetector.analyze(image: slide, params: DetectionParams(dilutionFactor: 1))
+        let plan = CountingEngine.seedingPlan(concentrationPerML: .infinity, targetCellsPerWell: .nan, volumePerWellML: .infinity)
+        return [
+            (failed.isEmpty, "Results of \(cases.count) invalid settings can be saved \(failed)"),
+            (
+                nan.summary.concentrationPerML == one.summary.concentrationPerML && nan.summary.dilutionFactor == 1
+                    && nan.summary.warnings.contains { $0.contains("dilution factor") },
+                "An unusable dilution counts as 1, with a warning"
+            ),
+            (
+                [plan.totalCellsNeeded, plan.totalFinalVolumeML, plan.cellSuspensionML, plan.freshMediaML].allSatisfy(\.isFinite),
+                "A seeding plan never holds NaN or infinity"
+            ),
+        ]
+    }
+
     // MARK: Helpers
 
     private static func near(_ a: Double, _ b: Double, _ relative: Double) -> Bool { abs(a - b) <= abs(b) * relative }
@@ -163,6 +382,7 @@ public enum AuditScenario: String, CaseIterable {
             ("Malassez, 3x3 mode", .malassez, .fullGrid3mm, 0.28, Slide.ruling(250, 12), Slide.ruling(200, 15)),
             ("Bürker", .burker, .singleSquare1mm, 0.72, Slide.doubleRuling(4), Slide.doubleRuling(4)),
             ("Bürker-Türk", .burkerTurk, .singleSquare1mm, 0.62, Slide.doubleRuling(4), Slide.doubleRuling(4)),
+            ("Bürker-Türk, 5x5 mode", .burkerTurk, .center5x5Subsquares, 0.72, Slide.ruling(200, 5), Slide.ruling(200, 5)),
             ("Bürker, 3x3 mode", .burker, .fullGrid3mm, 0.28, Slide.doubleRuling(12), Slide.doubleRuling(12)),
             ("Bürker, 5x5 mode", .burker, .center5x5Subsquares, 0.72, Slide.doubleRuling(4), Slide.doubleRuling(4)),
             ("Bürker with single lines", .burker, .singleSquare1mm, 0.72, quarter, quarter),
@@ -191,6 +411,11 @@ public enum AuditScenario: String, CaseIterable {
         let image = RGBImageBuffer(width: 648, height: 486, r: blank, g: blank, b: blank)
         let auto = CellDetector.analyze(image: image, params: DetectionParams(chamberType: .countess3))
         let manual = CellDetector.analyze(image: image, params: DetectionParams(chamberType: .countess3, manualPxPerMicron: 0.5))
+        let square = [Float](repeating: 0.8, count: 600 * 600)
+        let crop = CellDetector.analyze(
+            image: RGBImageBuffer(width: 600, height: 600, r: square, g: square, b: square),
+            params: DetectionParams(chamberType: .countess3)
+        )
         return [
             (
                 auto.params.gridMode == .freeFOV && near(auto.calibration.pxPerMicron, 1.1481 * 648 / 2592, 1e-4),
@@ -198,6 +423,10 @@ public enum AuditScenario: String, CaseIterable {
             ),
             (near(auto.summary.countedAreaMm2, 3.823, 0.001) && !auto.scaleEstimated, "Countess 3 counts 3.823 mm²"),
             (manual.calibration.pxPerMicron == 0.5 && manual.params.gridMode == .singleSquare1mm, "An entered scale wins"),
+            (
+                near(crop.calibration.pxPerMicron, 1.1481, 1e-4) && crop.calibration.rotationDeg == 0,
+                "A cropped Countess photo keeps the scale of the instrument"
+            ),
         ]
     }
 

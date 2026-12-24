@@ -116,6 +116,7 @@ class GridAnalysis:
     rotation_deg: float
     rulings: Optional[RulingLayer] = None  # None without a detected ruling
     large_areas: int = 0  # dark areas far larger than a cell, counted during cell detection
+    inverted_cells: int = 0  # dark-body + bright-halo cells (phase contrast or defocus)
 
 
 class GridDetector:
@@ -251,7 +252,7 @@ class GridDetector:
                 min_dim = view_dim
             ratio = sub_spacing_work / min_dim
             if grid_mode == GridMode.CENTER_5X5_SUBSQUARES:
-                if double_lines:
+                if double_lines and chamber_type != ChamberType.BURKER_TURK:
                     # Burker squares repeat every 0.25 mm, so 1 mm holds four of them and not five
                     comb_squares = 4
                     large_sq_work = GridDetector._large_square_px(sub_spacing_work, (250.0,), min_dim * TYPICAL_LARGE_SQUARE_RATIO)
@@ -313,6 +314,8 @@ class GridDetector:
                 else:
                     # 1000 um large squares (3 per 3mm)
                     large_sq_work = sub_spacing_work
+                    if ratio > 0.14:
+                        scale_warnings.append(GridDetector._ambiguous(1000.0, (250.0,)))
             else:
                 large_sq_work = sub_spacing_work * 4.0 if ratio < 0.3 else sub_spacing_work
 
@@ -392,7 +395,8 @@ class GridDetector:
         # 4) Mark the rulings and take them out of flat_luma so they don't cause false positives
         rulings, grid_mask = None, np.zeros((h, w), dtype=bool)
         if traces is not None and px_per_um_orig * scale_factor >= min_px_per_um:
-            pitch = max(min([0.25 * large_sq_orig * scale_factor, *spacings]), 12.0)
+            ruling_frac = min(ruling_um) / 1000.0 if ruling_um else 0.25
+            pitch = float(np.clip(min([ruling_frac * large_sq_orig * scale_factor, *spacings]), 12.0, float(max(h, w))))
             rulings, grid_mask = GridDetector._find_rulings(flat_luma, fov_mask, traces, pitch, detected, confirmed)
         inpainted = GridDetector.remove_rulings(flat_luma, rulings if enable_suppression else None)
 
@@ -515,6 +519,16 @@ class GridDetector:
         n = cal.grid_mode.squares_per_side
         edges = np.arange(n + 1) * cal.grid_mode.square_um * cal.px_per_micron
         cal.square_coverages = GridDetector._box_coverages(fov_mask, inv_scale, shift + cal.origin_x + edges, shift + cal.origin_y + edges)
+        if (
+            cal.grid_mode == GridMode.FULL_GRID_3MM
+            and cal.auto_detected
+            and not any(w.startswith(SCALE_AMBIGUOUS_WARNING) for w in cal.warnings)
+            and sum(c >= CLIP_COVERAGE for c in cal.square_coverages) <= 1
+        ):
+            cal.warnings.append(
+                f"{SCALE_AMBIGUOUS_WARNING}: at most 1 of 9 squares fits in view for 3x3 mm mode; "
+                "confirm scale or switch to 1x1 mm mode."
+            )
         if cal.grid_mode != GridMode.SINGLE_SQUARE_1MM or cal.square_coverages[0] >= CLIP_COVERAGE or not scale_known:
             return
 
@@ -944,13 +958,22 @@ class GridDetector:
         phase = int(votes.argmax())
         if votes[phase] < 0.6 * marked.size:
             return None
-        curve = np.polyfit(number, centers, 2 if number.size >= 5 else 1)
+        linear = np.polyfit(number, centers, 1)
+        curve = np.polyfit(number, centers, 2) if number.size >= 5 else linear
+        n_min, n_max = int(number[0]), int(number[-1])
         borders = []
-        for n in range(int(number[0]) - per_mm, int(number[-1]) + per_mm + 1):
+        # Never extrapolate a degree-2 polynomial outside observed line indices (barrel distortion explodes);
+        # allow linear extrapolation by at most 1 sub-square step outside observed lines.
+        for n in range(n_min - 1, n_max + 2):
             if n % per_mm == phase:
                 hit = np.flatnonzero(number == n)
-                borders.append(centers[hit[0]] if hit.size else np.polyval(curve, n))
-        return np.array(borders)
+                if hit.size:
+                    borders.append(float(centers[hit[0]]))
+                elif n_min <= n <= n_max:
+                    borders.append(float(np.polyval(curve, n)))
+                else:
+                    borders.append(float(np.polyval(linear, n)))
+        return np.array(borders) if borders else None
 
     @staticmethod
     def _photo_point(traces: Tuple[RulingTrace, RulingTrace], u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:

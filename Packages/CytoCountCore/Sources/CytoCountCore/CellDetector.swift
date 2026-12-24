@@ -8,6 +8,8 @@ public enum CellDetector {
     private static let ghostFaintDistance = 2.0 // outer radii: a hit this close ...
     private static let ghostFaintRatio = 0.3 // ... with less than this share of the contrast is a halo artifact
     private static let rimFragmentDistance = 1.5 // outer radii: unstained dark hits this close are pieces of the rim
+    private static let rulingHaloPx = 2 // working pixels beside a removed ruling where hits are checked like those on it
+    static let smallCellPx = 7.0 // working pixels: below this the bright core of a live cell blurs away
     private static let fringeLabB = -12.0 // stained hits on a live rim that are paler than this are color fringes
 
     public static func analyze(
@@ -18,27 +20,31 @@ public enum CellDetector {
         var timings: [String: Double] = [:]
 
         let t0 = Date()
-        let params = params.resolved(imageWidth: image.sourceWidth)
+        let params = params.sanitized().resolved(imageWidth: image.sourceWidth, imageHeight: image.sourceHeight)
+        // An unruled slide has nothing to straighten or to remove.
+        let isRuled = params.chamberType.rulingPitchUm != nil
         let prep = ImagePreprocessor.preprocess(image, maxDim: ImagePreprocessor.workingDimension(image, params: params))
         timings["preprocess"] = Date().timeIntervalSince(t0) * 1000.0
 
         let t1 = Date()
         let grid = GridDetector.analyze(
             flatLuma: prep.flatLuma,
+            color: (prep.flatR, prep.flatG, prep.flatB),
             fovMask: prep.fovMask,
             width: prep.width,
             height: prep.height,
             gridMode: params.gridMode,
             manualPxPerMicron: params.manualPxPerMicron,
-            enableSuppression: params.enableGridSuppression,
+            enableSuppression: params.enableGridSuppression && isRuled,
             scaleFactor: prep.scaleFactor,
-            chamberType: params.chamberType
+            chamberType: params.chamberType,
+            autoDeskew: isRuled
         )
         timings["grid_detection"] = Date().timeIntervalSince(t1) * 1000.0
 
         let t2 = Date()
         let isLargeEnough = min(prep.width, prep.height) >= PreprocessedFrame.minimumSide
-        var cells = isLargeEnough ? detectCells(prep: prep, grid: grid, params: params) : []
+        var (cells, invertedCount) = isLargeEnough ? detectCells(prep: prep, grid: grid, params: params) : ([], 0)
         timings["cell_detection"] = Date().timeIntervalSince(t2) * 1000.0
 
         let t3 = Date()
@@ -51,8 +57,13 @@ public enum CellDetector {
             viabilityAvailable: !(prep.isGrayscale && cells.allSatisfy(\.isLive))
         )
         let quality = buildQuality(
-            prep: prep, params: params, grid: grid, cells: cells, countWarnings: summary.warnings
+            prep: prep, params: params, grid: grid, cells: cells, countWarnings: summary.warnings,
+            invertedCount: invertedCount
         )
+        // Report the values that were used, so that the result can always be saved.
+        var reported = params
+        reported.dilutionFactor = params.effectiveDilutionFactor
+        if params.customDepthMm != nil, params.effectiveDepthMm != params.customDepthMm { reported.customDepthMm = nil }
         timings["counting"] = Date().timeIntervalSince(t3) * 1000.0
         timings["total"] = Date().timeIntervalSince(tStart) * 1000.0
 
@@ -63,7 +74,7 @@ public enum CellDetector {
             calibration: grid.calibration,
             quality: quality,
             summary: summary,
-            params: params,
+            params: reported,
             timingsMs: timings
         )
     }
@@ -82,14 +93,21 @@ public enum CellDetector {
         prep: PreprocessedFrame,
         grid: GridAnalysisResult,
         params: DetectionParams
-    ) -> [DetectedCell] {
+    ) -> (cells: [DetectedCell], invertedCount: Int) {
+        var prep = prep
+        if let planes = grid.cleaned?.planes, planes.count == 4 {
+            // Rulings are colored too: molded lines have blue edges that look like stain.
+            (prep.flatR, prep.flatG, prep.flatB) = (planes[1], planes[2], planes[3])
+        }
         let w = prep.width
         let h = prep.height
         let count = w * h
         let pxPerUmWork = grid.calibration.pxPerMicron * prep.scaleFactor
 
-        let minR = max(1.5, (params.minCellDiameterUm * 0.5) * pxPerUmWork)
-        let maxR = min(Double(min(w, h)) * 0.12, max(minR + 2.2, (params.maxCellDiameterUm * 0.5) * pxPerUmWork))
+        // A cell far larger than the photo would otherwise turn the size range upside down.
+        let smallest = max(1.5, (params.minCellDiameterUm * 0.5) * pxPerUmWork)
+        let maxR = min(Double(min(w, h)) * 0.12, max(smallest + 2.2, (params.maxCellDiameterUm * 0.5) * pxPerUmWork))
+        let minR = min(smallest, maxR)
 
         let luma = grid.inpaintedLuma
 
@@ -113,7 +131,7 @@ public enum CellDetector {
                 fovLumaSamples.append(luma[i])
             }
         }
-        guard fovLumaSamples.count >= 64 else { return [] }
+        guard fovLumaSamples.count >= 64 else { return ([], 0) }
         let bgMed = FloatImageOps.median(fovLumaSamples)
         let bgMad = FloatImageOps.median(fovLumaSamples.map { abs($0 - bgMed) }) * 1.4826
         // Broad shading inflates global MAD. Adjacent-pixel differences estimate the local
@@ -158,7 +176,7 @@ public enum CellDetector {
             }
         }
 
-        let borderMargin = max(2, Int((minR * 0.6).rounded()))
+        let borderMargin = min(max(2, Int((minR * 0.6).rounded())), max(2, min(w, h) / 20))
         let innerFOV = FloatImageOps.erodeMask(prep.fovMask, width: w, height: h, iterations: borderMargin)
         let useFOV = innerFOV.contains(true) ? innerFOV : prep.fovMask
         for i in 0 ..< count where !useFOV[i] {
@@ -274,9 +292,18 @@ public enum CellDetector {
             }
         }
 
+        // Through an eyepiece, cells are textured and lit from one side, so one cell gives several hits. On a ruled
+        // slide the cells of the photo itself show how large and how bright a whole one is.
+        let look = grid.cleaned.map {
+            PhotoLook(
+                hits: validatedLive, luma: luma, prep: prep, cleaned: $0, maxR: maxR,
+                minDiameter: params.minCellDiameterUm * pxPerUmWork
+            )
+        }
         validatedLive = refineLiveCells(
-            validatedLive, luma: luma, background: Double(bgMed), prep: prep, pxPerUm: pxPerUmWork, params: params
+            validatedLive, luma: luma, background: Double(bgMed), prep: prep, pxPerUm: pxPerUmWork, params: params, look: look
         )
+        if let look { validatedDark = look.wholeDarkCells(validatedDark, live: validatedLive) }
         // A bright ring can yield several small LoG peaks around a single dark cell.
         validatedLive.removeAll { peak in
             let onHalo = validatedDark.contains { body in
@@ -306,7 +333,46 @@ public enum CellDetector {
         for i in 0 ..< kept.count {
             kept[i].id = i + 1
         }
-        return kept
+        let inverted = countInvertedCells(
+            darkMax: darkMax, sigma: darkBestSigma, luma: luma, visible: useFOV, width: w, height: h,
+            background: Double(bgMed), minR: minR, maxR: maxR, floor: 0.06 * sensScale
+        )
+        return (kept, inverted)
+    }
+
+    /// Number of round dark bodies with a bright halo on nearly all sides: live cells in phase contrast, or ones far out
+    /// of focus. The body has to be dark all over, which the dark ring of an ordinary live cell is not.
+    private static func countInvertedCells(
+        darkMax: [Float], sigma: [Float], luma: [Float], visible: [Bool], width w: Int, height h: Int, background: Double,
+        minR: Double, maxR: Double, floor: Double
+    ) -> Int {
+        let radius = max(2, Int((minR * 1.2).rounded()))
+        guard min(w, h) > 2 * radius else { return 0 }
+        var found = 0
+        for y in radius ..< (h - radius) {
+            for x in radius ..< (w - radius) {
+                let i = y * w + x
+                let depth = background - Double(luma[i])
+                guard visible[i], Double(darkMax[i]) >= 0.6 * floor, depth >= floor else { continue }
+                let r = Double(sigma[i]) * sqrt(2.0)
+                guard r >= minR, r <= maxR, isLocalMaximum(darkMax, width: w, height: h, x: x, y: y, radius: radius) else { continue }
+                var body = 0.0, brightest = -Double.infinity, halos = 0
+                for ray in rays {
+                    func at(_ d: Double) -> Double {
+                        let px = max(0, min(w - 1, Int((Double(x) + d * ray.x).rounded())))
+                        let py = max(0, min(h - 1, Int((Double(y) + d * ray.y).rounded())))
+                        return Double(luma[py * w + px])
+                    }
+                    let v = (at(0) + at(0.35 * r) + at(0.6 * r)) / 3
+                    body += v / Double(rays.count)
+                    brightest = max(brightest, v)
+                    let halo = stride(from: 0.9 * r, through: 1.8 * r + 1, by: 0.5).map(at).max() ?? 0
+                    if halo > background + max(0.03, 0.25 * depth) { halos += 1 }
+                }
+                if background - body >= floor, brightest <= background - 0.4 * (background - body), halos >= 12 { found += 1 }
+            }
+        }
+        return found
     }
 
     /// Radius in working pixels at which the dark rim of a live cell has half faded.
@@ -349,11 +415,11 @@ public enum CellDetector {
     /// `radiusPx` stays the radius of the bright core, which overlap removal relies on.
     private static func refineLiveCells(
         _ cells: [DetectedCell], luma: [Float], background: Double, prep: PreprocessedFrame, pxPerUm: Double,
-        params: DetectionParams
+        params: DetectionParams, look: PhotoLook?
     ) -> [DetectedCell] {
         let scale = prep.scaleFactor
         var measured: [(cell: DetectedCell, outer: Double)] = []
-        for var cell in cells {
+        for var cell in cells where look?.isWholeCell(cell) ?? true {
             // Without a usable profile, fall back to the usual ratio between core and whole cell.
             let outer = outerRadius(
                 x: cell.x * scale, y: cell.y * scale, luma: luma, background: background, width: prep.width,
@@ -372,6 +438,7 @@ public enum CellDetector {
                 let distance = hypot(candidate.cell.x - strong.cell.x, candidate.cell.y - strong.cell.y)
                 if distance < 1.4 * strong.outer, candidate.cell.radiusPx < 0.6 * strong.cell.radiusPx,
                    candidate.cell.coreContrast < 0.5 * strong.cell.coreContrast { adjacentRims += 1 }
+                if let look, look.isSameCell(candidate.cell, strong.cell, background: background) { return true }
                 return distance < ghostCenterDistance * strong.outer
                     || (distance <= ghostFaintDistance * strong.outer
                         && candidate.cell.coreContrast < ghostFaintRatio * strong.cell.coreContrast)
@@ -753,11 +820,18 @@ public enum CellDetector {
                 }
                 if (wide ?? 99) > 1.75 { return nil }
                 if -coreContrast < max(0.16 * sensScale, noiseSigma * 4.8) { return nil }
+                // Without color, a stained cell is nothing but a soft dark spot either.
+                if grid.cleaned != nil, !prep.isGrayscale, isSoftShade(luma, width: w, height: h, x: cx, y: cy, radius: rW) { return nil }
             }
             let outerThresh = coreLuma + (softStain ? minimum * 0.8 : max(0.075 * sensScale, noiseSigma * 2.5))
             let brightSectors = bgSectorMax.filter { $0 > outerThresh }.count
             if brightSectors < (isDead ? 5 : 7) { return nil }
         }
+
+        if let cleaned = grid.cleaned, isRulingRemnant(
+            cand, cleaned: cleaned, luma: luma, width: w, height: h, background: bgLuma, contrast: coreContrast,
+            minR: params.minCellDiameterUm * 0.5 * grid.calibration.pxPerMicron * prep.scaleFactor
+        ) { return nil }
 
         // Local weighted aspect ratio & solidity
         func deviation(_ px: Int, _ py: Int) -> Double {
@@ -776,7 +850,7 @@ public enum CellDetector {
         }
         // A live center can be narrower than the ruling, so look for its surrounding rim too.
         // Only contrast beyond the mask supports a body, even if the groove itself is blue.
-        if params.enableGridSuppression, Double(coreGridHits) / Double(coreCount) > 0.45 {
+        if grid.cleaned == nil, params.enableGridSuppression, Double(coreGridHits) / Double(coreCount) > 0.45 {
             let extent = cand.isBrightChannel ? bgHi : bodyLim
             let threshold = max(0.055, noiseSigma * 2.5)
             var area = 0, offLineCount = 0, supported = 0
@@ -837,6 +911,80 @@ public enum CellDetector {
             coreContrast: (coreContrast * 1000).rounded() / 1000,
             wasClumpSplit: cand.wasSplit
         )
+    }
+
+    /// Narrowest and widest extent, over eight directions, of the spot at a point: how far it keeps at least 40% of
+    /// its contrast to the background.
+    private static func spotSpan(
+        _ luma: [Float], width w: Int, height h: Int, x cx: Double, y cy: Double, background: Double, limit: Double
+    ) -> (least: Double, most: Double) {
+        func value(_ x: Double, _ y: Double) -> Double {
+            Double(luma[max(0, min(h - 1, Int(y.rounded()))) * w + max(0, min(w - 1, Int(x.rounded())))]) - background
+        }
+        let x0 = cx.rounded(), y0 = cy.rounded()
+        let core = (value(x0, y0) + value(x0 + 1, y0) + value(x0 - 1, y0) + value(x0, y0 + 1) + value(x0, y0 - 1)) / 5
+        let sign = core < 0 ? -1.0 : 1.0
+        let reach = rays.map { ray -> Double in
+            var d = 0.5
+            while d < limit, value(cx + d * ray.x, cy + d * ray.y) * sign >= 0.4 * abs(core) { d += 0.5 }
+            return d
+        }
+        let spans = (0 ..< 8).map { reach[$0] + reach[$0 + 8] }
+        return (spans.min() ?? 0, spans.max() ?? 0)
+    }
+
+    /// Whether a dark spot fades out gradually and has no bright rim: dirt on a lens or on the outside of the slide,
+    /// far out of focus. A cell in the plane of the ruling has a distinct edge.
+    private static func isSoftShade(
+        _ luma: [Float], width w: Int, height h: Int, x cx: Double, y cy: Double, radius r: Double
+    ) -> Bool {
+        let steps = max(8, Int((4.4 * r).rounded(.up)))
+        let profile = (0 ... steps).map { i -> Double in
+            let ring = rays.map { ray -> Float in
+                let x = Int((cx + 0.5 * Double(i) * ray.x).rounded()), y = Int((cy + 0.5 * Double(i) * ray.y).rounded())
+                return luma[max(0, min(h - 1, y)) * w + max(0, min(w - 1, x))]
+            }
+            return Double(FloatImageOps.median(ring))
+        }
+        let outside = profile[Int(Double(steps) * 0.8)...].sorted()
+        let far = outside[outside.count / 2], depth = far - (profile.min() ?? far)
+        guard depth > 0 else { return true }
+        let steepest = (3 ... steps).map { (profile[$0] - profile[$0 - 3]) / 1.5 }.max() ?? 0
+        return (profile.max() ?? far) - far < 0.15 * depth && steepest * r / depth < 1.6
+    }
+
+    static let rays = (0 ..< 16).map { (x: cos(Double($0) * .pi / 8), y: sin(Double($0) * .pi / 8)) }
+
+    /// Whether a hit is what is left of a ruling and not a cell.
+    ///
+    /// On a ruling band, a cell has to stand out from the unevenness of the band and be as wide as a cell in every
+    /// direction, where remnants are narrow beads or streaks along the line. A streak beside a band is a line that was
+    /// not taken out.
+    private static func isRulingRemnant(
+        _ cand: RawCandidate, cleaned: CleanedPlanes, luma: [Float], width w: Int, height h: Int, background: Double,
+        contrast: Double, minR: Double
+    ) -> Bool {
+        let minR = max(1.5, minR)
+        let limit = max(14, minR * 7)
+        let (least, most) = spotSpan(luma, width: w, height: h, x: cand.x, y: cand.y, background: background, limit: limit)
+        if most > 1.4 * limit, most > 3 * least { return true }
+        // The halo of a line reaches a little beyond its band.
+        let cx = Int(cand.x.rounded()), cy = Int(cand.y.rounded()), margin = rulingHaloPx
+        var isOnBand = false
+        var residual: Float = 0
+        for y in max(0, cy - margin) ... max(0, min(h - 1, cy + margin)) {
+            for x in max(0, cx - margin) ... max(0, min(w - 1, cx + margin)) where cleaned.bandMask[y * w + x] {
+                isOnBand = true
+                if abs(x - cx) <= 1, abs(y - cy) <= 1 { residual = max(residual, cleaned.residual[y * w + x]) }
+            }
+        }
+        guard isOnBand else { return false }
+        if abs(contrast) < 5 * Double(residual) { return true }
+        if least < 1.6 * minR || most > 3 * least { return true }
+        // The smallest hits are the likeliest to be remnants, so they also have to stand out more.
+        if cand.isBrightChannel, cand.r < 0.75 * minR, abs(contrast) < 0.25 { return true }
+        if cand.isBrightChannel, cand.r < 3, contrast < 0.16 { return true }
+        return !cand.isBrightChannel && cand.r < 1.8 * minR
     }
 
     /// Ratio of the long to the short axis of a weighted patch; nil if all weights are 0.
@@ -902,7 +1050,8 @@ public enum CellDetector {
     }
 
     static func buildQuality(
-        prep: PreprocessedFrame, params: DetectionParams, grid: GridAnalysisResult, cells: [DetectedCell], countWarnings: [String]
+        prep: PreprocessedFrame, params: DetectionParams, grid: GridAnalysisResult, cells: [DetectedCell], countWarnings: [String],
+        invertedCount: Int = 0
     ) -> QualityMetrics {
         let calibration = grid.calibration
         var warnings = countWarnings
@@ -919,7 +1068,8 @@ public enum CellDetector {
                 guard x >= 0, y >= 0, x < prep.width, y < prep.height else { return false }
                 return grid.gridMask[y * prep.width + x]
             }.count
-            if included.count >= 12, onGrid * 100 >= 35 * included.count {
+            // Below 12 cells chance alone reaches 35%, so most of them have to lie there.
+            if included.count >= 12 ? onGrid * 100 >= 35 * included.count : included.count >= 6 && onGrid * 2 > included.count {
                 warnings.append("\(onGrid) of \(included.count) included detections lie on rulings. Review the count.")
                 if status == .pass { status = .warn }
             }
@@ -928,9 +1078,39 @@ public enum CellDetector {
                 flatLuma: prep.flatLuma, fovMask: offGrid, width: prep.width, height: prep.height
             )
             if focus < params.minFocusScore, prep.focusScore >= params.minFocusScore {
-                warnings.append(String(format: "Low focus away from rulings (%.1f). Check cell focus.", focus))
+                let isBlank = cells.filter(\.isIncluded).count < 8
+                warnings.append(String(format: "Low focus away from rulings (%.1f). ", focus) + (isBlank
+                        ? "Expected on a blank slide; if there should be cells, refocus." : "Check cell focus."))
                 if status == .pass { status = .warn }
             }
+        }
+        if grid.looksLikeOtherChamber {
+            warnings.append(
+                "The 0.25 mm ruling continues past the 1 mm borders, as on a Fuchs-Rosenthal slide and not on a Neubauer one. "
+                    + "Check the chamber type; the chamber depth sets the concentration."
+            )
+            if status == .pass { status = .warn }
+        }
+        if invertedCount >= 8, Double(invertedCount) > 0.15 * Double(cells.count) {
+            warnings.append(
+                "Many cells are dark with a bright halo, as in phase contrast or far out of focus. Fainter ones are missed, so "
+                    + "the count may read low. In brightfield, refocus until live cells have bright centers."
+            )
+            if status == .pass { status = .warn }
+        }
+        // A typical cell lies between the size limits. Measured sizes count once there are enough cells, up to 20 µm,
+        // because dirt on a blank 4x slide measures larger than cells do.
+        let workingScale = calibration.pxPerMicron * prep.scaleFactor
+        let diameters = cells.filter { !$0.isManual }.map(\.diameterUm).sorted()
+        let usual = (params.minCellDiameterUm * params.maxCellDiameterUm).squareRoot()
+        let typicalUm = diameters.count >= 20 ? min(20, diameters[diameters.count / 2]) : usual
+        if typicalUm * workingScale < smallCellPx {
+            warnings.append(String(
+                format: "Cells are very small at this magnification (about %.1f px; under %.0f px many are missed). "
+                    + "Live/dead viability may underestimate live cells. Use 10x.",
+                typicalUm * workingScale, smallCellPx
+            ))
+            if status == .pass { status = .warn }
         }
         if prep.focusScore < params.minFocusScore {
             warnings.append(String(format: "Low focus sharpness (%.0f < %.0f).", prep.focusScore, params.minFocusScore))

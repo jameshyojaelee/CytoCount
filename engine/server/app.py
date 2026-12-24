@@ -1,4 +1,4 @@
-"""FastAPI backend + static Web Lab App for CytoCount 2.6."""
+"""FastAPI backend + static Web Lab App for CytoCount 2.7."""
 
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ class BodySizeLimitMiddleware:
         await self.app(scope, limited_receive, send)
 
 
-app = FastAPI(title="CytoCount 2.6", version=cytocount.__version__)
+app = FastAPI(title="CytoCount 2.7", version=cytocount.__version__)
 app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_BODY_BYTES)
 app.add_middleware(
     CORSMiddleware,
@@ -316,20 +316,25 @@ def analyze_upload(
 @app.post("/api/recompute")
 def recompute_counts(req: RecomputeRequest) -> Dict[str, Any]:
     params = _parse_params(req.params)
-    cal_d = dict(req.calibration)
-    cal_d["grid_mode"] = GridMode(cal_d["grid_mode"]) if isinstance(cal_d.get("grid_mode"), str) else params.grid_mode
-    cal = GridCalibration(**{k: v for k, v in cal_d.items() if k in GridCalibration.__dataclass_fields__})
+    if req.image_width <= 0 or req.image_height <= 0:
+        raise HTTPException(status_code=400, detail="image_width and image_height must be positive")
+    try:
+        cal_d = dict(req.calibration)
+        cal_d["grid_mode"] = GridMode(cal_d["grid_mode"]) if isinstance(cal_d.get("grid_mode"), str) else params.grid_mode
+        cal = GridCalibration(**{k: v for k, v in cal_d.items() if k in GridCalibration.__dataclass_fields__})
 
-    cells = [
-        DetectedCell(**{k: v for k, v in c.items() if k in DetectedCell.__dataclass_fields__})
-        for c in req.cells
-    ]
-    summary = CountingEngine.summarize(
-        cells=cells,
-        calibration=cal,
-        params=params,
-        image_size=(req.image_width, req.image_height),
-    )
+        cells = [
+            DetectedCell(**{k: v for k, v in c.items() if k in DetectedCell.__dataclass_fields__})
+            for c in req.cells
+        ]
+        summary = CountingEngine.summarize(
+            cells=cells,
+            calibration=cal,
+            params=params,
+            image_size=(req.image_width, req.image_height),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid recompute request: {exc}") from exc
     return {
         "cells": [c.to_dict() for c in cells],
         "summary": summary.to_dict(),
@@ -338,15 +343,27 @@ def recompute_counts(req: RecomputeRequest) -> Dict[str, Any]:
 
 @app.post("/api/seeding")
 def compute_seeding(req: SeedingRequest) -> Dict[str, Any]:
-    plan = CountingEngine.seeding_plan(
-        concentration_per_ml=req.concentration_per_ml,
-        target_cells_per_well=req.target_cells_per_well,
-        num_wells=req.num_wells,
-        volume_per_well_ml=req.volume_per_well_ml,
-        overage_percent=req.overage_percent,
-        use_live_only=req.use_live_only,
-        viability_percent=req.viability_percent,
-    )
+    try:
+        for field_name in (
+            "concentration_per_ml",
+            "target_cells_per_well",
+            "volume_per_well_ml",
+            "overage_percent",
+            "viability_percent",
+        ):
+            if not math.isfinite(getattr(req, field_name)):
+                raise ValueError(f"{field_name} must be finite")
+        plan = CountingEngine.seeding_plan(
+            concentration_per_ml=req.concentration_per_ml,
+            target_cells_per_well=req.target_cells_per_well,
+            num_wells=req.num_wells,
+            volume_per_well_ml=req.volume_per_well_ml,
+            overage_percent=req.overage_percent,
+            use_live_only=req.use_live_only,
+            viability_percent=req.viability_percent,
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid seeding request: {exc}") from exc
     return plan.to_dict()
 
 
@@ -357,14 +374,17 @@ def list_samples(q: str = Query(default="")) -> List[Dict[str, Any]]:
 
 @app.post("/api/samples")
 def save_sample(req: SaveSampleRequest) -> Dict[str, Any]:
-    return store.save_sample(
-        analysis=req.analysis,
-        name=req.name,
-        project=req.project,
-        operator=req.operator,
-        notes=req.notes,
-        thumbnail_b64=req.thumbnail_b64,
-    )
+    try:
+        return store.save_sample(
+            analysis=req.analysis,
+            name=req.name,
+            project=req.project,
+            operator=req.operator,
+            notes=req.notes,
+            thumbnail_b64=req.thumbnail_b64,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid sample payload: {exc}") from exc
 
 
 @app.get("/api/samples/{sample_id}")
@@ -386,31 +406,37 @@ def delete_sample(sample_id: str) -> Dict[str, bool]:
 def _content_disposition(filename: str) -> str:
     clean = re.sub(r"[\r\n\"\\/]+", "_", filename).strip() or "cytocount_export"
     ascii_name = re.sub(r"[^\x20-\x7e]+", "_", clean)
-    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(clean)}'
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(clean, errors="replace")}'
 
 
 @app.post("/api/export/summary.csv")
 def download_summary_csv(req: ExportRequest) -> Response:
-    csv_text = export_summary_csv(
-        req.analysis,
-        sample_name=req.sample_name,
-        project=req.project,
-        operator=req.operator,
-        notes=req.notes,
-    )
+    try:
+        csv_text = export_summary_csv(
+            req.analysis,
+            sample_name=req.sample_name,
+            project=req.project,
+            operator=req.operator,
+            notes=req.notes,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid analysis payload: {exc}") from exc
     return Response(
-        content=csv_text,
-        media_type="text/csv",
+        content=csv_text.encode("utf-8", errors="replace"),
+        media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": _content_disposition(f"{req.sample_name}_summary.csv")},
     )
 
 
 @app.post("/api/export/detections.csv")
 def download_detections_csv(req: ExportRequest) -> Response:
-    csv_text = export_detections_csv(req.analysis)
+    try:
+        csv_text = export_detections_csv(req.analysis)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid analysis payload: {exc}") from exc
     return Response(
-        content=csv_text,
-        media_type="text/csv",
+        content=csv_text.encode("utf-8", errors="replace"),
+        media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": _content_disposition(f"{req.sample_name}_detections.csv")},
     )
 
@@ -418,14 +444,17 @@ def download_detections_csv(req: ExportRequest) -> Response:
 @app.post("/api/export/report.pdf")
 def download_pdf_report(req: ExportRequest) -> Response:
     img = _decode_b64_image(req.image_b64) if req.image_b64 else None
-    pdf_bytes = export_pdf_report(
-        req.analysis,
-        image=img,
-        sample_name=req.sample_name,
-        project=req.project,
-        operator=req.operator,
-        notes=req.notes,
-    )
+    try:
+        pdf_bytes = export_pdf_report(
+            req.analysis,
+            image=img,
+            sample_name=req.sample_name,
+            project=req.project,
+            operator=req.operator,
+            notes=req.notes,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid analysis payload: {exc}") from exc
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -438,7 +467,10 @@ def download_annotated_png(req: ExportRequest) -> Response:
     if not req.image_b64:
         raise HTTPException(status_code=400, detail="image_b64 is required")
     img = _decode_b64_image(req.image_b64)
-    ann = render_annotated_image(img, req.analysis)
+    try:
+        ann = render_annotated_image(img, req.analysis)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid analysis payload: {exc}") from exc
     buf = io.BytesIO()
     ann.save(buf, format="PNG")
     return Response(

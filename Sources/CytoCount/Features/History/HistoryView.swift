@@ -66,6 +66,7 @@ struct HistoryView: View {
                                         .foregroundColor(p.textSecondary)
                                 }
                                 Spacer()
+                                QCStatusBadge(status: rec.qcStatus)
                             }
                         }
                         .listRowBackground(p.surface)
@@ -179,7 +180,11 @@ private struct SampleDetailSheet: View {
                 }
                 LabCard {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(record.name).font(.headline)
+                        HStack {
+                            Text(record.name).font(.headline)
+                            Spacer()
+                            QCStatusBadge(status: record.qcStatus)
+                        }
                         Text("\(ScientificFormatter.concentration(record.concentrationPerML)) cells/mL")
                             .font(.system(.title3, design: .monospaced).weight(.bold))
                             .foregroundColor(p.accent)

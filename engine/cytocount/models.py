@@ -19,6 +19,14 @@ SCALE_AMBIGUOUS_WARNING = "Ruling spacing is ambiguous"  # followed by the detai
 # Doubts about the detections themselves; these lower ``qc_status`` too
 RULING_ARTIFACT_WARNING = "Many counted objects lie on the ruling lines"
 LARGE_AREA_WARNING = "Ignored dark areas far larger than a cell"
+SMALL_CELL_WARNING = (
+    "Cells are very small at this magnification (<7 px); live/dead viability may underestimate live cells "
+    "- use 10x for viability."
+)
+INVERTED_CELL_WARNING = (
+    "Many cells are dark with a bright halo, as in phase contrast or out of focus; "
+    "refocus microscope until live cells have bright centers."
+)
 
 
 def rotate_offset(dx: float, dy: float, degrees: float) -> Tuple[float, float]:
@@ -217,8 +225,8 @@ class DetectionParams:
                 raise ValueError(f"{name} must be a finite number, got {getattr(self, name)!r}")
             return value
 
-        if number("dilution_factor") <= 0:
-            raise ValueError(f"dilution_factor must be greater than 0, got {self.dilution_factor!r}")
+        if not 1e-4 <= number("dilution_factor") <= 1e9:
+            raise ValueError(f"dilution_factor must be between 1e-4 and 1e9, got {self.dilution_factor!r}")
         if number("min_cell_diameter_um") <= 0:
             raise ValueError(f"min_cell_diameter_um must be greater than 0, got {self.min_cell_diameter_um!r}")
         if number("max_cell_diameter_um") <= number("min_cell_diameter_um"):
@@ -232,6 +240,12 @@ class DetectionParams:
             raise ValueError(
                 f"manual_px_per_micron must be at least {MIN_PX_PER_MICRON}, got {self.manual_px_per_micron!r}"
             )
+        if self.custom_depth_mm is not None:
+            depth = number("custom_depth_mm")
+            if depth > 0 and not 1e-4 <= depth <= 100.0:
+                raise ValueError(f"custom_depth_mm must be between 1e-4 and 100, got {self.custom_depth_mm!r}")
+        if number("max_processing_dim") < 64:
+            raise ValueError(f"max_processing_dim must be at least 64, got {self.max_processing_dim!r}")
 
     @property
     def effective_depth_mm(self) -> float:
@@ -347,10 +361,19 @@ class QualityMetrics:
     def __post_init__(self) -> None:
         # Every concentration rests on the scale, so a doubtful scale never passes. Nor do counts that may be
         # mostly pieces of the ruling, or that leave out part of the view. A status is only lowered.
-        if SCALE_ESTIMATED_WARNING in self.warnings:
+        if SCALE_ESTIMATED_WARNING in self.warnings or any(
+            w.startswith(SCALE_AMBIGUOUS_WARNING) and "read as 1 mm" in w for w in self.warnings
+        ):
             self.qc_status = "fail"
         elif self.qc_status == "pass" and any(
-            w.startswith((SCALE_AMBIGUOUS_WARNING, RULING_ARTIFACT_WARNING, LARGE_AREA_WARNING)) for w in self.warnings
+            w.startswith((
+                SCALE_AMBIGUOUS_WARNING,
+                RULING_ARTIFACT_WARNING,
+                LARGE_AREA_WARNING,
+                SMALL_CELL_WARNING,
+                INVERTED_CELL_WARNING,
+            ))
+            for w in self.warnings
         ):
             self.qc_status = "warn"
 

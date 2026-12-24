@@ -56,7 +56,7 @@ public enum PDFReportExporter {
                 s.viabilityAvailable
                     ? ("LIVE / DEAD", "\(s.includedLive) / \(s.includedDead)")
                     : ("CELLS COUNTED", "\(s.includedTotal)"),
-                ("POISSON CV", String(format: "±%.1f%%", s.poissonCVPercent)),
+                ("POISSON CV", analysis.cvText),
             ]
             for (i, item) in metrics.enumerated() {
                 let r = CGRect(x: 40 + CGFloat(i) * (cardW + 6), y: boxY, width: cardW, height: 54)

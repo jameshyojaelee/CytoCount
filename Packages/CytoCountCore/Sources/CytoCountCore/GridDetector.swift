@@ -2,9 +2,13 @@ import Foundation
 
 public struct GridAnalysisResult: Sendable {
     let ambiguousPitch: Bool
+    /// The 250 µm ruling runs on past a 1 mm border, which it never does on the selected chamber.
+    var looksLikeOtherChamber = false
     public let calibration: GridCalibration
     public let gridMask: [Bool]
     public let inpaintedLuma: [Float]
+    /// The planes with the rulings divided out; nil without a traced ruling or with suppression turned off.
+    var cleaned: CleanedPlanes?
 }
 
 /// Answers "how much of this rectangle is visible?" from a summed-area table of the field-of-view mask.
@@ -105,6 +109,27 @@ public enum GridDetector {
         chamberType: ChamberType = .neubauerImproved,
         autoDeskew: Bool = true
     ) -> GridAnalysisResult {
+        analyze(
+            flatLuma: flatLuma, color: nil, fovMask: fovMask, width: w, height: h, gridMode: gridMode,
+            manualPxPerMicron: manualPxPerMicron, enableSuppression: enableSuppression, scaleFactor: scaleFactor,
+            chamberType: chamberType, autoDeskew: autoDeskew
+        )
+    }
+
+    /// `color` holds the flat-fielded red, green and blue planes, which are then cleaned of rulings as well.
+    static func analyze(
+        flatLuma: [Float],
+        color: (r: [Float], g: [Float], b: [Float])?,
+        fovMask: [Bool],
+        width w: Int,
+        height h: Int,
+        gridMode: GridMode,
+        manualPxPerMicron: Double?,
+        enableSuppression: Bool,
+        scaleFactor: Double,
+        chamberType: ChamberType,
+        autoDeskew: Bool
+    ) -> GridAnalysisResult {
         let count = w * h
         let invScale = 1.0 / max(scaleFactor, 1e-6)
         let hasManualScale = (manualPxPerMicron ?? 0) > 0
@@ -129,7 +154,7 @@ public enum GridDetector {
         let photoMask = fovMask
         var fovMask = fovMask
         let tilt = autoDeskew ? estimateTilt(deviation, fovMask: fovMask, width: w, height: h) : 0
-        let rotationDeg = abs(tilt) >= 0.35 ? tilt : 0
+        var rotationDeg = abs(tilt) >= 0.35 ? tilt : 0
         if rotationDeg != 0 {
             deviation = rotated(deviation, width: w, height: h, degrees: -rotationDeg)
             fovMask = rotated(fovMask, width: w, height: h, degrees: -rotationDeg)
@@ -166,13 +191,39 @@ public enum GridDetector {
             for i in 0 ..< count where !photoMask[i] { gridMask[i] = false }
         }
 
-        let hLines = chamberType.hasDoubleRuling ? mergingLinePairs(rows.lines) : rows.lines
-        let vLines = chamberType.hasDoubleRuling ? mergingLinePairs(cols.lines) : cols.lines
+        // The center of a Bürker-Türk chamber is ruled like that of a Neubauer chamber, without double lines.
+        let mergesPairs = chamberType.hasDoubleRuling && !(chamberType == .burkerTurk && gridMode == .center5x5Subsquares)
+        let hLines = mergesPairs ? mergingLinePairs(rows.lines) : rows.lines
+        let vLines = mergesPairs ? mergingLinePairs(cols.lines) : cols.lines
         let minGap = full ? 0.026 : (gridMode == .center5x5Subsquares ? 0.022 : 0.035)
         let spacingH = estimateSpacing(lines: hLines, dim: h, minimumSpan: active, minGap: minGap)
         let spacingV = estimateSpacing(lines: vLines, dim: w, minimumSpan: active, minGap: minGap)
         let spacings = [spacingH, spacingV].compactMap { $0 }
         let subSpacingWork: Double? = spacings.isEmpty ? nil : spacings.reduce(0, +) / Double(spacings.count)
+
+        let remover = RulingRemover(
+            width: w, height: h, fov: photoMask, planes: [flatLuma] + (color.map { [$0.r, $0.g, $0.b] } ?? []),
+            degrees: rotationDeg
+        )
+        // The two lines of a double ruling are traced one by one, at the distance between them.
+        func traced(_ lines: [Int], _ spacing: Double?, horizontal: Bool) -> [RulingBand] {
+            guard !lines.isEmpty else { return [] }
+            let isDouble = mergesPairs && lines.count >= 2
+            let closest = zip(lines.dropFirst(), lines).map { Double($0 - $1) }.min()
+            return remover.trace(
+                lines: lines, spacing: isDouble ? closest : spacing, fillsGaps: !isDouble, horizontal: horizontal
+            )
+        }
+        let rowBands = traced(rows.lines, spacingH, horizontal: true)
+        let colBands = traced(cols.lines, spacingV, horizontal: false)
+
+        // Triple lines are the borders of the 1 mm squares, which settles both the scale and where a square starts.
+        let hasBorders = !chamberType.hasDoubleRuling && chamberType.rulingPitchUm?.short == 250
+            && (gridMode == .singleSquare1mm || full)
+        let tripleStep = hasBorders ? tripleLineStep([rowBands, colBands]) : nil
+        let box = tripleStep == 4 && (full || subSpacingWork.map { !isFineRuling($0, viewed: active) } ?? false)
+            ? borderBox(rows: rowBands, cols: colBands, squares: gridMode.squaresPerSide, fovMask: fovMask, width: w, height: h)
+            : nil
 
         var autoDetected = false
         var confidence = 0.0
@@ -190,10 +241,11 @@ public enum GridDetector {
         } else if !spacings.isEmpty, hLines.count >= 2, vLines.count >= 2 {
             let found = readRuling(
                 hLines: hLines, vLines: vLines, spacingH: spacingH, spacingV: spacingV, minDim: max(1, active),
-                gridMode: gridMode, chamberType: chamberType
+                gridMode: gridMode, chamberType: chamberType, tripleStep: tripleStep
             )
             ruling = found
-            pxPerUmOrig = found.pxPerUm * invScale
+            if let box { ruling?.pxPerUm = box.side / 1000 }
+            pxPerUmOrig = (ruling?.pxPerUm ?? found.pxPerUm) * invScale
             autoDetected = true
             confidence = max(0, min(1, 0.5 * (rows.strength + cols.strength)))
         } else {
@@ -243,8 +295,27 @@ public enum GridDetector {
             if let y { originY = y * invScale }
             confirmedBorders = x != nil && y != nil
         }
-        let ambiguousPitch = autoDetected && gridMode == .singleSquare1mm && !confirmedBorders
-            && (min(hLines.count, vLines.count) <= 3 || (subSpacingWork ?? 0) > active * 0.34)
+        if let box, abs(box.side * invScale / largeSqOrig - 1) < 0.12 {
+            // The optics bend the rulings, so their tilt is measured where they pass the square.
+            let turn = box.lean * .pi / 180
+            let dx = box.centerX - Double(w - 1) / 2, dy = box.centerY - Double(h - 1) / 2
+            let x = Double(w - 1) / 2 + cos(turn) * dx - sin(turn) * dy
+            let y = Double(h - 1) / 2 + sin(turn) * dx + cos(turn) * dy
+            originX = x * invScale - gridWOrig / 2
+            originY = y * invScale - gridHOrig / 2
+            confirmedBorders = true
+            if box.lean != 0 {
+                rotationDeg = ((rotationDeg + box.lean) * 100).rounded() / 100
+                fovMask = rotated(photoMask, width: w, height: h, degrees: -rotationDeg)
+            }
+        }
+        // Whether lines are 50, 200 or 250 µm apart shows in the borders, or in how many equal steps there are.
+        let isOddRun = chamberType == .neubauerImproved && tripleStep == nil && ruling?.lineX == 250
+            && [hLines, vLines].contains { lines in
+                (spacings.min().map { combTeeth(lines: lines, pitch: $0).last?.index ?? 0 } ?? 0) > 5
+            }
+        var ambiguousPitch = autoDetected && gridMode == .singleSquare1mm && !confirmedBorders
+            && (min(hLines.count, vLines.count) <= 3 || (subSpacingWork ?? 0) > active * 0.34 || isOddRun)
 
         // Visible fraction of each counting square; 1×1 mm squares that are cut off fall back to small squares.
         let coverage = CoverageMap(mask: fovMask, width: w, height: h)
@@ -275,12 +346,26 @@ public enum GridDetector {
             }
         }
 
-        let inpainted = (enableSuppression && gridMask.contains(true))
+        // On a Neubauer chamber, lines at different distances along the two axes, or a cut-off square without its borders,
+        // can be any of its three rulings.
+        if chamberType == .neubauerImproved, gridMode == .singleSquare1mm, autoDetected {
+            let isUneven = spacingH.flatMap { h in spacingV.map { abs(log(h / $0)) > 0.12 } } ?? false
+            if isUneven || (lattice != nil && !confirmedBorders) { ambiguousPitch = true }
+        }
+
+        // Straight bands do not follow rulings bent by the optics, so each one is traced through the photo.
+        var cleaned: CleanedPlanes?
+        if enableSuppression, !rowBands.isEmpty || !colBands.isEmpty {
+            let result = remover.removing(rows: rowBands, cols: colBands)
+            gridMask = result.bandMask
+            cleaned = result
+        }
+        let inpainted = cleaned?.luma ?? ((enableSuppression && gridMask.contains(true))
             ? removeRulings(
                 flatLuma, mask: gridMask, fov: photoMask, width: w, height: h,
                 rows: rows.mask, cols: cols.mask, tilt: rotationDeg, pxPerUm: pxPerUmOrig * scaleFactor
             )
-            : flatLuma
+            : flatLuma)
 
         // So far the photo was turned about its center. Give the grid as turned about its own center instead: find
         // where that center is in the photo and place the untilted grid around it.
@@ -333,13 +418,110 @@ public enum GridDetector {
             scaleEstimated: !autoDetected && !hasManualScale
         )
 
-        return GridAnalysisResult(ambiguousPitch: ambiguousPitch, calibration: cal, gridMask: gridMask, inpaintedLuma: inpainted)
+        let looksLikeOtherChamber = chamberType == .neubauerImproved && tripleStep == 4 && ruling?.lineX == 250
+            && isEvenAcrossBorders([rowBands, colBands])
+        return GridAnalysisResult(
+            ambiguousPitch: ambiguousPitch, looksLikeOtherChamber: looksLikeOtherChamber, calibration: cal, gridMask: gridMask,
+            inpaintedLuma: inpainted, cleaned: cleaned
+        )
+    }
+
+    /// Steps from one triple line to the next, or nil without at least one triple line between single ones.
+    private static func tripleLineStep(_ axes: [[RulingBand]]) -> Int? {
+        let mixed = axes.filter { bands in bands.contains { $0.isTriple } && bands.contains { !$0.isTriple } }
+        guard !mixed.isEmpty else { return nil }
+        let steps = mixed.flatMap { bands -> [Int] in
+            let gaps = zip(bands.dropFirst(), bands).map { $0.pos - $1.pos }.sorted()
+            let triples = bands.filter(\.isTriple).map(\.pos)
+            guard let step = gaps.isEmpty ? nil : gaps[gaps.count / 2] else { return [] }
+            return zip(triples.dropFirst(), triples).map { Int((($0 - $1) / step).rounded()) }
+        }.sorted()
+        guard !steps.isEmpty else { return 4 } // every chamber with single lines next to a border has 250 µm squares
+        return steps[steps.count / 2] == 5 ? 5 : 4
+    }
+
+    /// Lines so close that they are read as the 50 µm ruling in the center of a Neubauer chamber: with 250 µm between
+    /// them, 1 mm would be further from its usual size in a photo.
+    private static func isFineRuling(_ spacing: Double, viewed: Double) -> Bool {
+        abs(log(spacing * 20 / (viewed * 0.75))) < abs(log(spacing * 4 / (viewed * 0.75)))
+    }
+
+    /// Where the counting grid lies between triple lines, in the straightened photo.
+    private struct BorderBox {
+        var centerX: Double
+        var centerY: Double
+        /// 1 mm in working pixels.
+        var side: Double
+        /// Tilt in degrees that is left where the lines pass the box.
+        var lean: Double
+    }
+
+    /// The best visible box of `squares` × `squares` mm between triple lines, then the most central one. Nil when none is
+    /// nearly complete.
+    private static func borderBox(
+        rows: [RulingBand], cols: [RulingBand], squares: Int, fovMask: [Bool], width w: Int, height h: Int
+    ) -> BorderBox? {
+        func pairs(_ bands: [RulingBand]) -> [(RulingBand, RulingBand)] {
+            let triples = bands.filter(\.isTriple)
+            guard let side = zip(triples.dropFirst(), triples).map({ $0.pos - $1.pos }).min() else { return [] }
+            return triples.flatMap { a in
+                triples.filter { abs(($0.pos - a.pos) / side - Double(squares)) < 0.12 * Double(squares) }.map { (a, $0) }
+            }
+        }
+        let rowPairs = pairs(rows), colPairs = pairs(cols)
+        guard !rowPairs.isEmpty, !colPairs.isEmpty else { return nil }
+        let coverage = CoverageMap(mask: fovMask, width: w, height: h)
+        var sumX = 0.0, sumY = 0.0, seen = 0.0
+        for y in stride(from: 0, to: h, by: 4) {
+            for x in stride(from: 0, to: w, by: 4) where fovMask[y * w + x] { sumX += Double(x); sumY += Double(y); seen += 1 }
+        }
+        var best: (box: BorderBox, visible: Double, distance: Double)?
+        for (top, bottom) in rowPairs {
+            for (left, right) in colPairs {
+                // Each line is read where it passes the middle of the box.
+                let midX = (left.pos + right.pos) / 2, midY = (top.pos + bottom.pos) / 2
+                let x0 = left.center(at: midY), x1 = right.center(at: midY)
+                let y0 = top.center(at: midX), y1 = bottom.center(at: midX)
+                guard abs(log((x1 - x0) / (y1 - y0))) < 0.16 else { continue }
+                let visible = (min(0.98, coverage.fraction(x0: x0, y0: y0, x1: x1, y1: y1)) * 25).rounded() / 25
+                let centerX = (x0 + x1) / 2, centerY = (y0 + y1) / 2
+                let distance = hypot(centerX - sumX / max(seen, 1), centerY - sumY / max(seen, 1))
+                if let best, (best.visible, -best.distance) >= (visible, -distance) { continue }
+                let side = (x1 - x0 + y1 - y0) / Double(2 * squares)
+                best = (BorderBox(centerX: centerX, centerY: centerY, side: side, lean: 0), visible, distance)
+            }
+        }
+        guard var box = best?.box, let visible = best?.visible,
+              squares > 1 || visible >= GridCalibration.minCompleteCoverage else { return nil }
+        /// Typical slope, at the middle of the box, of the four lines nearest to it.
+        func slope(_ bands: [RulingBand], near across: Double, at along: Double) -> Double {
+            let near = bands.sorted { abs($0.pos - across) < abs($1.pos - across) }.prefix(4)
+            let slopes = near.map { band -> Double in
+                let n = Double(max(band.length - 1, 1))
+                return (band.slope + 2 * band.bend * (2 * along / n - 1)) * 2 / n
+            }.sorted()
+            return 0.5 * (slopes[(slopes.count - 1) / 2] + slopes[slopes.count / 2])
+        }
+        let lean = 0.5 * (slope(cols, near: box.centerX, at: box.centerY) - slope(rows, near: box.centerY, at: box.centerX))
+        if abs(lean) > 0.004, abs(lean) < 0.05 { box.lean = atan(lean) * 180 / .pi }
+        return box
+    }
+
+    /// Whether single lines continue at the same distance on both sides of a triple line, along both axes. On a Neubauer
+    /// chamber the squares on one side of every border are ruled at another distance.
+    private static func isEvenAcrossBorders(_ axes: [[RulingBand]]) -> Bool {
+        axes.allSatisfy { bands in
+            bands.indices.dropFirst().dropLast().contains { i in
+                guard bands[i].isTriple, !bands[i - 1].isTriple, !bands[i + 1].isTriple else { return false }
+                return abs(log((bands[i + 1].pos - bands[i].pos) / (bands[i].pos - bands[i - 1].pos))) < 0.1
+            }
+        }
     }
 
     /// Works out how many µm lie between neighboring lines, and the scale in working pixels.
     private static func readRuling(
         hLines: [Int], vLines: [Int], spacingH: Double?, spacingV: Double?, minDim: Double,
-        gridMode: GridMode, chamberType: ChamberType
+        gridMode: GridMode, chamberType: ChamberType, tripleStep: Int?
     ) -> Ruling {
         let pitch = chamberType.rulingPitchUm ?? (250, 250)
         let spacings = [spacingH, spacingV].compactMap { $0 }
@@ -375,7 +557,8 @@ public enum GridDetector {
             var line: Double
             switch gridMode {
             case .center5x5Subsquares:
-                line = closest(spacing, chamberType == .neubauerImproved ? [200, 50, 1000] : [250, 1000])
+                let isNeubauerCenter = chamberType == .neubauerImproved || chamberType == .burkerTurk
+                line = closest(spacing, isNeubauerCenter ? [200, 50, 1000] : [250, 1000])
             case .fullGrid3mm:
                 line = closest(spacing, [250, 1000])
             case .freeFOV:
@@ -391,12 +574,21 @@ public enum GridDetector {
                     let finestGap = gaps.filter { $0 >= minDim * 0.08 }.min() ?? spacing
                     if finestGap < spacing * 0.75 { spacing = finestGap }
                 } else if line == 250, chamberType == .neubauerImproved {
-                    // No part of this chamber has more than four 250 µm or five 200 µm squares in a row; only the
-                    // 50 µm squares in the center go on for longer.
+                    // A triple line marks every 1 mm: four 250 µm or five 200 µm squares. Without one, count the equal
+                    // steps in a row. More than twelve are the 50 µm squares in the center, and so are fewer if 1 mm
+                    // would otherwise be much smaller than usual. Other runs of more than five fit no part of this
+                    // chamber: 250 µm is then the ruling of another one, and the scale is reported as ambiguous.
+                    let isFine = isFineRuling(spacing, viewed: minDim)
                     let steps = [hLines, vLines].map { lines in
                         combTeeth(lines: lines, pitch: spacing).last?.index ?? 0
                     }
-                    if steps.contains(where: { $0 >= 7 }) { line = 50 } else if steps.allSatisfy({ $0 >= 5 }) { line = 200 }
+                    if let tripleStep {
+                        line = tripleStep == 5 ? 200 : (isFine ? 50 : 250)
+                    } else if steps.contains(where: { $0 > 12 }) || (isFine && steps.contains { $0 >= 6 }) {
+                        line = 50
+                    } else if steps.allSatisfy({ $0 == 5 }) {
+                        line = 200
+                    }
                 }
             }
             lineX = line
@@ -499,7 +691,12 @@ public enum GridDetector {
         var inView: [Int] = []
         for y in 0 ..< sh {
             for x in 0 ..< sw {
-                small[y * sw + x] = dark[y * step * w + x * step]
+                // The strongest pixel of each block: plain striding would skip right over some of the thin lines.
+                var peak: Float = 0
+                for yy in (y * step) ..< min(h, (y + 1) * step) {
+                    for xx in (x * step) ..< min(w, (x + 1) * step) { peak = max(peak, dark[yy * w + xx]) }
+                }
+                small[y * sw + x] = peak
                 if fovMask[y * step * w + x * step] { inView.append(y * sw + x) }
             }
         }

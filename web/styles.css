@@ -736,10 +736,11 @@ html, body {
 .qc-alert-title {
   font-size: 12px;
   font-weight: 700;
-  color: var(--dead);
+  color: #b80012; /* --dead is under 4.5:1 on the tinted banner */
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
+[data-theme="dark"] .qc-alert-title { color: #ff8a80; }
 .qc-alert-text {
   font-size: 12px;
   line-height: 1.35;
@@ -751,12 +752,12 @@ html, body {
   min-height: 44px;
   padding: 6px 11px;
   border-radius: 8px;
-  background: var(--dead);
+  background: #d70015;
   color: #ffffff;
   border-color: transparent;
   font-weight: 600;
 }
-.qc-alert-btn:hover:not(:disabled) { opacity: 0.88; }
+.qc-alert-btn:hover:not(:disabled) { background: #b80012; }
 
 .conc-value.is-estimated {
   opacity: 0.45;

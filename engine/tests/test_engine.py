@@ -1,4 +1,4 @@
-"""Comprehensive unit & integration test suite for CytoCount 2.6."""
+"""Comprehensive unit & integration test suite for CytoCount 2.7."""
 
 from __future__ import annotations
 

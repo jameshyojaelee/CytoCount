@@ -190,7 +190,7 @@ public enum CountingEngine {
         let meanPerSq = countedAreaMm2 > 0 ? Double(includedTotal) / (countedAreaMm2 / squareArea) : 0
 
         let depthFactor = ChamberType.volumeFactorPerML(depthMm: params.effectiveDepthMm)
-        let concPerCell = countedAreaMm2 > 0 ? depthFactor * params.dilutionFactor / countedAreaMm2 : 0
+        let concPerCell = countedAreaMm2 > 0 ? depthFactor * params.effectiveDilutionFactor / countedAreaMm2 : 0
         let conc = Double(includedTotal) * concPerCell
         let viability = includedTotal > 0 ? 100.0 * Double(includedLive) / Double(includedTotal) : 0.0
 
@@ -219,6 +219,9 @@ public enum CountingEngine {
             warnings.append(calibration.gridMode == .freeFOV
                 ? "No scale was entered and no grid was found, so the concentration is only a guess. Enter the scale."
                 : "Grid lines not detected; the scale is estimated. Confirm the scale or switch to Calibrated FOV.")
+        }
+        if !params.hasUsableDilution {
+            warnings.append("The dilution factor is not a usable number; 1 was used. Enter the dilution.")
         }
         let clippedCounted = selectedIndices.filter(isClipped).count
         if isPartial {
@@ -270,7 +273,7 @@ public enum CountingEngine {
             concentrationCI95Low: (ciLow * 10).rounded() / 10,
             concentrationCI95High: (ciHigh * 10).rounded() / 10,
             squaresCounted: squaresCounted,
-            dilutionFactor: params.dilutionFactor,
+            dilutionFactor: params.effectiveDilutionFactor,
             chamberType: params.chamberType,
             gridMode: calibration.gridMode,
             perSquare: perSquare,
@@ -346,8 +349,12 @@ public enum CountingEngine {
         useLiveOnly: Bool = true,
         viabilityPercent: Double = 100.0
     ) -> SeedingPlan {
-        let effConc = concentrationPerML * (useLiveOnly ? viabilityPercent / 100.0 : 1.0)
-        let overageMult = 1.0 + max(0.0, overagePercent) / 100.0
+        // NaN and infinity count as 0, so that the plan can always be shown and saved.
+        func number(_ value: Double) -> Double { value.isFinite ? max(0, min(1e15, value)) : 0 }
+        let targetCellsPerWell = number(targetCellsPerWell), volumePerWellML = number(volumePerWellML)
+        let overagePercent = number(overagePercent)
+        let effConc = number(concentrationPerML) * (useLiveOnly ? number(viabilityPercent) / 100.0 : 1.0)
+        let overageMult = 1.0 + overagePercent / 100.0
         let totalCells = targetCellsPerWell * Double(max(1, numWells)) * overageMult
         let totalVol = volumePerWellML * Double(max(1, numWells)) * overageMult
 

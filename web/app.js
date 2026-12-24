@@ -70,6 +70,8 @@ import {
   chamberDepth,
   drawFluorescenceRings,
   drawSquares,
+  effectiveQuality,
+  isGrayscale,
   poolBlocker,
   pooledName,
   poolReplicateRecords,
@@ -87,6 +89,15 @@ const COUNTESS_ASPECT = 2592 / 1944;
 
 // Which squares are counted, kept per grid because the numbering differs.
 const SQUARE_DEFAULTS = { full_grid_3mm: [0, 2, 6, 8], center_5x5_1mm: [0, 4, 12, 20, 24] };
+
+/** Scale range the app accepts, in px/µm. */
+const SCALE_MIN = 0.02, SCALE_MAX = 50;
+
+/**
+ * A scale set by hand belongs to one image size, so its source and the long side (px) of the canvas it was set
+ * on are kept with it. Source: "two_tap", "grid_drag", "typed", or null.
+ */
+const NO_MANUAL_SCALE = { manual_px_per_micron: null, manualScaleSource: null, manualScaleRefDim: null };
 
 const newFluorescence = () => ({
   // Also set by some sources: isDemo, savedView, countess, gatesBefore (gates to restore after the demo).
@@ -122,7 +133,8 @@ const state = {
   panY: 0,
   autoFit: true,          // refit on resize until the user zooms or pans
   isPanning: false,
-  activePointer: null,    // pointer that owns the current pan, lasso, or grid drag
+  activePointer: null,    // pointer that owns the current tap, pan, lasso, or grid drag
+  pendingTap: null,       // { sx, sy, imgPt } of a press that acts when it lifts, unless it becomes a drag or pinch
   spaceHeld: false,
   panStart: { x: 0, y: 0 },
 
@@ -147,7 +159,7 @@ const state = {
     underlay: "original",
   },
 
-  params: defaultParams(),
+  params: { ...defaultParams(), ...NO_MANUAL_SCALE },
   manualGridOverride: null, // preserves user-adjusted grid box across Recount for the current photo
   twoTap: { p1: null, p2: null, hoverPt: null, spanUm: 250 },
   cameraStream: null,
@@ -190,6 +202,9 @@ function storeText(kind, key, value) {
 
 const canvas = $("#mainCanvas");
 const ctx = canvas.getContext("2d");
+
+/** Context of a canvas whose pixels are read back. Only the first getContext call of a canvas sets this. */
+const readable2d = (c) => c.getContext("2d", { willReadFrequently: true });
 
 // Web Worker with graceful main-thread fallback
 let worker = null;
@@ -280,6 +295,7 @@ function init() {
   initWorker();
   populateDemoMenu();
   initVoice();
+  initChamber();
   initScopeProfiles();
   initFlControl();
   bindEvents();
@@ -498,20 +514,23 @@ function bindEvents() {
       state.countess = null; // chosen by hand, so there is nothing to put back
       $("[data-preset='countess_3']").classList.remove("active");
     }
-    recomputeCounts();
+    chamberPicked();
   });
   $("#depthInput").addEventListener("change", (e) => {
     const v = parseFloat(e.target.value);
     state.params.custom_depth_mm = v > 0 ? v : null;
     if (!(v > 0)) e.target.value = "";
-    recomputeCounts();
+    chamberPicked();
   });
   $("#gridModeSelect").addEventListener("change", (e) => {
     state.params.grid_mode = e.target.value;
+    forgetDemoSettings();
     if (e.target.value === "free_fov") return;
-    state.frameScale = null; // counted as a grid from now on, not as a Countess frame
+    // Counted as a grid from now on, not as a Countess frame. A Countess 3 file is never anything else.
+    if (!state.analysis?.calibration?.chamber_lock) state.frameScale = null;
     if (state.countess) {
       leaveCountess();
+      rememberChamber();
       syncParamsUI();
       recomputeCounts();
     }
@@ -587,12 +606,15 @@ function bindEvents() {
       handleEscape();
       return;
     }
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    // A slider keeps the focus after a drag and has no undo of its own, so Undo still means the photo's.
+    const isUndoKey = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z";
+    const onSlider = document.activeElement?.type === "range";
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && !(isUndoKey && onSlider)) return;
     // Behind an open dialog, the shortcuts would change a photo nobody can see.
     if (isOpen("#cameraModal") || isOpen("#historyDrawer")) return;
     if (e.code === "Space" && spacePresses(document.activeElement)) return;
     if (e.code === "Space") { state.spaceHeld = true; canvas.style.cursor = "grab"; e.preventDefault(); }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+    if (isUndoKey) {
       e.preventDefault();
       if (e.shiftKey) redo(); else undo();
     }
@@ -635,7 +657,9 @@ function handleEscape() {
 
 function setTool(tool) {
   if (state.mode === "fluorescence" && (tool === "add_dead" || tool === "calibrate" || tool === "two_tap_scale")) return;
-  if (tool !== state.tool && (state.tool === "two_tap_scale" || tool === "two_tap_scale")) {
+  if (tool === "two_tap_scale" && refuseScaleChange()) return;
+  state.pendingTap = null;
+  if (tool !== state.tool) {
     state.twoTap.p1 = null;
     state.twoTap.p2 = null;
     state.twoTap.hoverPt = null;
@@ -680,8 +704,43 @@ function renderTwoTapBar() {
   $("#twoTapAutoBtn").disabled = !state.baseCanvas;
 }
 
+/** Why the scale of the open photo cannot be set by hand, or "". */
+function scaleLock() {
+  if (state.mode !== "brightfield") return "";
+  if (state.analysis?.calibration?.chamber_lock) return "Scale is set by the Countess 3 image";
+  if (isCountess(state.params)) return "The Countess 3 chamber sets the scale. Choose another preset first.";
+  return "";
+}
+
+function refuseScaleChange() {
+  const why = scaleLock();
+  if (why) toast(why, { ms: 5000 });
+  return !!why;
+}
+
+const longSide = (c) => (c ? Math.max(c.width, c.height) : null);
+
+const isValidScale = (v) => v >= SCALE_MIN && v <= SCALE_MAX;
+
+/** Use a scale measured in pixels of the open photo. It replaces a Countess frame scale and a dragged grid. */
+function setManualScale(value, source) {
+  Object.assign(state.params, { manual_px_per_micron: value, manualScaleSource: source, manualScaleRefDim: longSide(state.baseCanvas) });
+  state.frameScale = null;
+}
+
+/**
+ * The same settings with a scale set by hand converted to the size of this canvas. Files and Auto-snap are
+ * counted at 1600 px, Snap at the camera's own size, and Z-Sweep at 1200 px.
+ */
+function paramsForCanvas(params, base) {
+  const { manual_px_per_micron: scale, manualScaleRefDim: ref } = params;
+  const side = longSide(base);
+  if (!(scale > 0) || ref === side) return params;
+  return { ...params, manual_px_per_micron: ref > 0 ? (scale * side) / ref : scale, manualScaleRefDim: side };
+}
+
 function startTwoTapScale() {
-  if (state.mode !== "brightfield" || !state.analysis) return;
+  if (state.mode !== "brightfield" || !state.analysis || refuseScaleChange()) return;
   if (state.calibratingDeadCell) setCalibratingDeadCell(false);
   setTool("two_tap_scale");
   const { top, bottom } = $("#canvasViewport").getBoundingClientRect();
@@ -696,18 +755,27 @@ function resetScaleToAuto() {
     if (state.analysis) runFluorescence();
     return;
   }
-  state.params.manual_px_per_micron = null;
+  if (state.analysis?.calibration?.chamber_lock) {
+    refuseScaleChange();
+    return;
+  }
+  const undo = state.analysis && editSnapshot({ recount: true });
+  Object.assign(state.params, NO_MANUAL_SCALE);
   state.frameScale = null;
   state.manualGridOverride = null;
   if (state.tool === "two_tap_scale") setTool("toggle");
   renderScale();
   renderGridAlignControls();
   toast("Scale reset to Auto");
-  if (state.baseCanvas) analyzeCurrentCanvas();
+  if (state.baseCanvas) analyzeCurrentCanvas({ undo });
 }
 
 function handleTwoTapPoint(imgPt) {
   if (!state.analysis || !state.baseCanvas) return;
+  if (refuseScaleChange()) {
+    setTool("toggle");
+    return;
+  }
   const { image_width: w, image_height: h } = state.analysis;
   if (imgPt.x < 0 || imgPt.y < 0 || imgPt.x > w || imgPt.y > h) {
     toast("Tap inside the slide image");
@@ -726,17 +794,21 @@ function handleTwoTapPoint(imgPt) {
     toast("Tap a different grid line at least 5 px away");
     return;
   }
+  const pxPerUm = Math.round((distPx / state.twoTap.spanUm) * 100000) / 100000;
+  if (!isValidScale(pxPerUm)) {
+    toast(`These taps give ${pxPerUm} px/µm, outside ${SCALE_MIN} to ${SCALE_MAX}. Tap lines ${state.twoTap.spanUm / 1000} mm apart.`, { ms: 5000 });
+    return;
+  }
+  const undo = editSnapshot({ recount: true });
   state.twoTap.p2 = { x: imgPt.x, y: imgPt.y };
   state.twoTap.hoverPt = null;
-  const pxPerUm = Math.round((distPx / state.twoTap.spanUm) * 100000) / 100000;
-  state.params.manual_px_per_micron = pxPerUm;
-  state.frameScale = null;
+  setManualScale(pxPerUm, "two_tap");
   state.manualGridOverride = null;
   renderTwoTapBar();
   renderScale();
   draw();
   toast(`Scale calibrated: ${pxPerUm.toFixed(3)} px/µm (${Math.round(distPx)} px)`);
-  analyzeCurrentCanvas().then(() => {
+  analyzeCurrentCanvas({ undo }).then(() => {
     if (state.tool === "two_tap_scale") setTool("toggle");
   });
 }
@@ -798,16 +870,32 @@ function renderGridAlignControls() {
   recountBtn.disabled = !hasManual || !state.baseCanvas;
 }
 
-/** Shown next to the concentration, so an unexpected 1× or 2× is seen at once. */
-function renderDilutionBadge(val) {
+/** Shown next to the concentration, so an unexpected dilution or chamber depth is seen at once. */
+function renderDilutionBadge(val, depth) {
   const badge = $("#dilutionHeroBadge");
-  if (badge) badge.textContent = Number.isFinite(val) ? `${val}×` : "--";
+  if (badge) badge.textContent = Number.isFinite(val) ? `${val}×${depth > 0 ? ` · ${depth} mm` : ""}` : "--";
+}
+
+/** Chamber in use for the open photo. A Countess 3 image brings its own. */
+const activeChamber = () => (state.analysis?.calibration?.chamber_lock ? COUNTESS_CHAMBER : state.params);
+
+/** Dilution and chamber beside the result, also while no photo is open. */
+function renderChamber() {
+  const { chamber_type, custom_depth_mm } = activeChamber();
+  const depth = chamberDepth(chamber_type, custom_depth_mm) ?? 0.1;
+  renderDilutionBadge(state.params.dilution_factor, depth);
+  $("#chamberLabel").textContent = state.mode === "fluorescence" ? `${depth} mm deep` : chamberLabel(chamber_type, custom_depth_mm);
 }
 
 function setDilution(val) {
   state.params.dilution_factor = val;
   if (state.countess) delete state.countess.dilution_factor; // chosen by hand, so leaving the preset keeps it
-  renderDilutionBadge(val);
+  if (beforeDemo?.countess && ownsDemoSettings()) {
+    beforeDemo.settings.dilution_factor = val;
+    delete beforeDemo.countess.dilution_factor;
+  }
+  rememberChamber();
+  renderChamber();
   $("#dilutionInput").value = val;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === val));
   recomputeCounts();
@@ -832,6 +920,8 @@ function applyPreset(key) {
     state.countess = chamberSettings();
   }
   Object.assign(state.params, PRESETS[key]);
+  forgetDemoSettings();
+  rememberChamber();
   $$("[data-preset]").forEach((b) => b.classList.toggle("active", b.dataset.preset === key));
   syncParamsUI();
   if (had !== !!state.countess) recomputeCounts(); // chamber and dilution changed
@@ -848,6 +938,87 @@ function leaveCountess() {
   Object.assign(state.params, state.countess);
   state.countess = null;
   $("[data-preset='countess_3']").classList.remove("active");
+}
+
+/* ---------- Chamber, Depth & Dilution Between Visits ---------- */
+
+const CHAMBER_KEY = "cytocount-chamber";
+
+/** Keep the chamber, depth, and dilution of this mode for the next visit. Those of an open History record are not the user's. */
+function rememberChamber() {
+  if (state.recordStash) return;
+  const own = { ...chamberSettings(), ...state.countess }; // with the Countess preset on, what comes back when it is left
+  if (state.countess) own.countess_dilution = state.params.dilution_factor;
+  writeStored("localStorage", CHAMBER_KEY, { ...readStored("localStorage", CHAMBER_KEY), [state.mode]: own });
+}
+
+function initChamber() {
+  const stored = readStored("localStorage", CHAMBER_KEY);
+  const isDilution = (v) => Number.isFinite(v) && v > 0;
+  for (const [mode, params] of [["brightfield", state.params], ["fluorescence", parkedSessions.fluorescence.params]]) {
+    const { chamber_type, custom_depth_mm: depth, dilution_factor } = stored[mode] || {};
+    if (Object.hasOwn(CHAMBERS, chamber_type ?? "")) params.chamber_type = chamber_type;
+    if (Number.isFinite(depth) && depth > 0) params.custom_depth_mm = depth;
+    if (isDilution(dilution_factor)) params.dilution_factor = dilution_factor;
+  }
+  const inPreset = stored.brightfield?.countess_dilution;
+  if (isDilution(inPreset)) {
+    applyPreset("countess_3");
+    if (inPreset !== state.params.dilution_factor) setDilution(inPreset);
+  }
+  syncParamsUI();
+}
+
+/** The chamber or its depth was chosen by hand. */
+function chamberPicked() {
+  // After a demo, the Countess preset used before it no longer comes back.
+  if (beforeDemo?.countess && ownsDemoSettings()) Object.assign(beforeDemo, { settings: { grid_mode: defaultParams().grid_mode }, countess: null });
+  rememberChamber();
+  renderChamber();
+  recomputeCounts();
+}
+
+/* ---------- Settings a Demo Changes ---------- */
+
+/**
+ * The user's own settings from before a demo, for their next photo: { settings, countess, scale }. `settings` is
+ * null once the user picks a grid or preset by hand.
+ */
+let beforeDemo = null;
+
+function keepSettingsBeforeDemo() {
+  const { grid_mode, manual_px_per_micron, manualScaleSource, manualScaleRefDim } = state.params;
+  const kept = beforeDemo?.settings ? beforeDemo : {
+    settings: { grid_mode, ...(state.countess && chamberSettings()) },
+    countess: state.countess && { ...state.countess },
+  };
+  const scale = manualScaleSource === "typed" ? { manual_px_per_micron, manualScaleSource, manualScaleRefDim } : beforeDemo?.scale;
+  beforeDemo = { ...kept, scale };
+}
+
+/** Choices made in Fluorescence or on an open History record say nothing about the next brightfield photo. */
+const ownsDemoSettings = () => state.mode === "brightfield" && !state.recordStash;
+
+function forgetDemoSettings() {
+  if (beforeDemo && ownsDemoSettings()) Object.assign(beforeDemo, { settings: null, countess: null });
+}
+
+/**
+ * Settings for a new photo. A scale from two taps or a dragged grid belongs to the photo it was measured on, and
+ * the grid of a demo to the demo. A typed scale describes the microscope, so it stays.
+ */
+function nextPhotoParams(params) {
+  const next = { ...params, ...beforeDemo?.settings };
+  if (next.manualScaleSource !== "typed") Object.assign(next, NO_MANUAL_SCALE, beforeDemo?.scale);
+  return next;
+}
+
+/** Make them the session's settings, once the new photo is really shown. */
+function adoptNextPhotoParams(base) {
+  state.params = paramsForCanvas(nextPhotoParams(state.params), base);
+  if (beforeDemo?.countess) state.countess = beforeDemo.countess;
+  beforeDemo = null;
+  $("[data-preset='countess_3']").classList.toggle("active", !!state.countess);
 }
 
 /**
@@ -938,14 +1109,14 @@ function sameLattice(a, b) {
 
 function syncParamsUI() {
   const locked = !!state.analysis?.calibration?.chamber_lock;
-  const { chamber_type, custom_depth_mm } = locked ? COUNTESS_CHAMBER : state.params;
+  const { chamber_type, custom_depth_mm } = activeChamber();
   $("#chamberSelect").value = chamber_type;
   $("#depthInput").value = custom_depth_mm ?? "";
   ["#chamberSelect", "#depthInput"].forEach((id) => {
     $(id).disabled = locked;
     $(id).title = locked ? "Set by the Countess 3 image" : "";
   });
-  renderDilutionBadge(state.params.dilution_factor);
+  renderChamber();
   $("#dilutionInput").value = state.params.dilution_factor;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === state.params.dilution_factor));
   $("#gridModeSelect").value = state.params.grid_mode;
@@ -964,7 +1135,7 @@ function syncParamsUI() {
 function canvasFromRGBA(rgba, w, h) {
   const c = document.createElement("canvas");
   c.width = w; c.height = h;
-  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(rgba), w, h), 0, 0);
+  readable2d(c).putImageData(new ImageData(new Uint8ClampedArray(rgba), w, h), 0, 0);
   return c;
 }
 
@@ -990,7 +1161,7 @@ function makeThumbnailB64(sourceCanvas, maxSide = 160) {
 function scaleCanvas(source, w, h) {
   const c = document.createElement("canvas");
   c.width = w; c.height = h;
-  c.getContext("2d").drawImage(source, 0, 0, w, h);
+  readable2d(c).drawImage(source, 0, 0, w, h);
   return c;
 }
 
@@ -1026,7 +1197,7 @@ async function decodeFileToCanvas(file, maxSide = WORK_SIDE) {
   const h = Math.max(1, Math.round(bmp.height * sc));
   const c = document.createElement("canvas");
   c.width = w; c.height = h;
-  c.getContext("2d").drawImage(bmp, 0, 0, w, h);
+  readable2d(c).drawImage(bmp, 0, 0, w, h);
   c.origWidth = bmp.width;
   c.origHeight = bmp.height;
   if (bmp.close) bmp.close();
@@ -1040,13 +1211,13 @@ async function loadDemo(name) {
   try {
     const { grid_mode } = DEMO_PRESETS.find((d) => d.name === name) || DEMO_PRESETS[0];
     const { params, squares, countess } = state.recordStash || state;
-    const settings = countParams({ params: { ...params, ...countess, grid_mode, manual_px_per_micron: null }, squares });
+    const settings = countParams({ params: { ...params, ...countess, grid_mode, ...NO_MANUAL_SCALE }, squares });
     const { result, imageBuffer, width, height } = await runWorkerJob("demo", { name, params: settings });
     if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
     releaseRecord();
+    keepSettingsBeforeDemo();
     leaveCountess();
-    state.params.grid_mode = grid_mode;
-    state.params.manual_px_per_micron = null;
+    Object.assign(state.params, { grid_mode, ...NO_MANUAL_SCALE });
     const base = canvasFromRGBA(new Uint8ClampedArray(imageBuffer), width, height);
     showPhoto({ id: newId(), base, result, frameScale: null, name, saved: null, split: null });
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
@@ -1062,6 +1233,16 @@ async function loadDemo(name) {
 
 let viewJob = 0;       // a newer photo, sample, or record takes over the view
 let photosRunning = false;
+let photoJob = 0;      // the viewJob of the photos being counted
+let recountDue = null; // { undo } of a recount that was asked for and has not reached the view yet
+let photoWaiting = null; // { token, show } of a photo counted while Fluorescence was open
+
+/** Photos on their way into the view always win over a recount of the one they replace. */
+const photoComing = () => photosRunning && viewJob === photoJob;
+
+/** Settings that decide which cells are found. The others are applied without counting again. */
+const detectionKey = ({ dilution_factor, custom_depth_mm, selected_squares, manualScaleSource, manualScaleRefDim, ...rest }) =>
+  JSON.stringify(Object.entries(rest).sort(([a], [b]) => (a < b ? -1 : 1)));
 
 const fileStem = (file) => file.name.replace(/\.[^.]+$/, "");
 const captureName = () => `Capture_${new Date().toTimeString().slice(0, 8).replace(/:/g, "")}`;
@@ -1095,7 +1276,8 @@ function countessScale(base, origWidth) {
 }
 
 /** Count one image. Does not touch the view. */
-async function countCanvas(base, frameScale, { params, countess }) {
+async function countCanvas(base, frameScale, { params: given, countess }) {
+  const params = paramsForCanvas(given, base);
   const { width, height } = base;
   const origWidth = base.origWidth || width;
   const scale = frameScale || (countess ? countessScale(base, origWidth) : null);
@@ -1103,7 +1285,7 @@ async function countCanvas(base, frameScale, { params, countess }) {
   // A Countess frame has a known scale and no counting grid.
   const used = scale ? { ...params, grid_mode: "free_fov", manual_px_per_micron: scale, enable_grid_suppression: false } : { ...params };
   if (locked) Object.assign(used, COUNTESS_CHAMBER);
-  const read = () => ({ buffer: base.getContext("2d").getImageData(0, 0, width, height).data.buffer, width, height, params: used });
+  const read = () => ({ buffer: readable2d(base).getImageData(0, 0, width, height).data.buffer, width, height, params: used });
   const payload = read();
   const { result } = await runWorkerJob("analyze", payload, { transfer: [payload.buffer], reload: read });
   if (scale) {
@@ -1132,11 +1314,12 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
     return;
   }
   photosRunning = true;
-  const token = ++viewJob;
+  const token = photoJob = ++viewJob;
+  photoWaiting = null;
   const inView = () => state.mode === "brightfield" && token === viewJob;
   // Everything below is read once. Opening History or typing during a batch must not relabel the rest.
   const session = state.recordStash || state;
-  const settings = countSettings(session);
+  const settings = countSettings({ params: nextPhotoParams(session.params), squares: session.squares });
   const hadPhoto = state.recordStash ? state.recordStash.hadPhoto : !!state.analysis;
   const meta = nextPhotoMeta();
   const unrelated = pool.on && looksUnrelated(names);
@@ -1154,6 +1337,7 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
         name = photo.name;
         const { base, frameScale } = photo;
         const result = await countCanvas(base, frameScale, settings);
+        settings.params.manualScaleRefDim ??= longSide(base); // typed before any photo was open
         const counted = { id: newId(), base, result, frameScale, name, saved: null, from: goal === "show" ? "file" : from };
         last = counted; // from here on it is shown even if saving fails, so the count is never lost
         if (goal === "show") {
@@ -1188,17 +1372,33 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
     if (inView()) showAnalyzing(false);
     renderCameraControls();
   }
-  let moved = false;
-  if (last && inView()) {
+  let moved = false, shown = false;
+  const show = () => {
+    const wanted = recountDue;
     releaseRecord();
+    adoptNextPhotoParams(last.base);
     showPhoto(last);
-    moved = kept > 0 && goal === "save" && state.dirty;
-  }
+    shown = true;
+    // A typed scale or a color profile chosen while this photo was counted applies to it too.
+    const isStale = !!wanted && detectionKey(countParams()) !== detectionKey({ ...settings.params, manual_px_per_micron: last.result.params.manual_px_per_micron });
+    moved = kept > 0 && goal === "save" && (state.dirty || isStale);
+    if (isStale) analyzeCurrentCanvas();
+  };
+  if (last && inView()) show();
+  else if (last && token === viewJob) photoWaiting = { token, show };
+  else if (!last && recountDue && inView()) analyzeCurrentCanvas(recountDue); // nothing replaced the open photo
   if (goal === "save" && kept) refreshHistoryCount();
-  if (last && (goal !== "pool" || kept === 0)) {
+  if (last && (shown || kept) && (goal !== "pool" || kept === 0)) {
     announceAnalysis(last.name, last.result.summary, last.result.calibration, last.result.quality);
   }
-  report(photoMessage({ n, kept, last, goal, problems }), problems.length ? 6000 : undefined);
+  if (last && goal === "show" && !shown) {
+    toast(photoWaiting ? `Counted ${last.name}. Switch to Brightfield to see it.` : `Not shown: ${last.name}. Something else was opened while it was counted. Open it again.`, { ms: 6000 });
+  } else report(photoMessage({ n, kept, last, goal, problems }), problems.length ? 6000 : undefined);
+  const { manual_px_per_micron: typed, manualScaleRefDim: typedAt } = settings.params;
+  if (last && typed > 0 && !settings.countess && !last.frameScale) {
+    const here = paramsForCanvas(settings.params, last.base).manual_px_per_micron;
+    toast(`Kept your typed scale: ${here.toFixed(3)} px/µm${longSide(last.base) === typedAt ? "" : ", adjusted to this photo's size"}. Check it if the zoom changed.`, { ms: 6000 });
+  }
   if (moved) toast(`Settings changed while counting. ${n > 1 ? "Saved counts use" : "The saved count uses"} ${settings.params.dilution_factor}× and the earlier settings.`, { ms: 6000 });
   if (unrelated) toast("Not pooled: these names look like different samples. Select them in History to pool them.", { ms: 6000 });
 }
@@ -1239,14 +1439,22 @@ function showPhoto({ id, base, result, frameScale, name, saved, notes, split, fr
   state.twoTap.p1 = null;
   state.twoTap.p2 = null;
   state.twoTap.hoverPt = null;
+  recountDue = null; // it was for the photo this one replaces
   hydrateSession(result, base, { adopt });
+  if (state.tool === "two_tap_scale" && scaleLock()) setTool("toggle");
   const next = $("#nextPhotoBtn");
   next.dataset.from = from;
   next.classList.toggle("hidden", from === "file");
 }
 
-async function analyzeCurrentCanvas() {
+/** Count the open photo again. `undo` is the snapshot from before a scale change, which then becomes an undo step. */
+async function analyzeCurrentCanvas({ undo = null } = {}) {
   if (!state.baseCanvas) return;
+  recountDue = { undo };
+  if (photoComing()) {
+    toast("Still counting the new photo");
+    return;
+  }
   const base = state.baseCanvas;
   const token = ++viewJob;
   const override = state.manualGridOverride && state.manualGridOverride.photoId === state.photoId
@@ -1255,7 +1463,8 @@ async function analyzeCurrentCanvas() {
   showAnalyzing(true);
   try {
     const result = await countCanvas(base, state.frameScale, countSettings());
-    if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
+    if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting; setMode or runPhotos picks it up
+    recountDue = null;
     if (override && override.grid_mode === result.calibration.grid_mode) {
       Object.assign(result.calibration, {
         origin_x: override.origin_x,
@@ -1288,6 +1497,7 @@ async function analyzeCurrentCanvas() {
     const keep = picked && sameLattice(state.analysis?.calibration, result.calibration);
     hydrateSession(result, base);
     if (keep) setSquares(picked);
+    if (undo) pushUndo(undo);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
     announceAnalysis(
       $("#sampleNameInput").value.trim() || "Sample",
@@ -1296,6 +1506,7 @@ async function analyzeCurrentCanvas() {
       state.analysis.quality
     );
   } catch (err) {
+    if (token === viewJob) recountDue = null;
     toast(`Count failed: ${err.message}`);
   } finally {
     if (token === viewJob) showAnalyzing(false);
@@ -1312,7 +1523,8 @@ function hydrateSession(result, baseCanvas, { adopt = false } = {}) {
   if (adopt) {
     state.countess = null;
     // Records saved before the depth override existed used the chamber's own depth.
-    state.params = { ...state.params, custom_depth_mm: null, thresholds: {}, threshold_auto: {}, ...params };
+    state.params = { ...state.params, custom_depth_mm: null, thresholds: {}, threshold_auto: {}, ...NO_MANUAL_SCALE, ...params };
+    state.params.manualScaleRefDim ??= longSide(baseCanvas);
     if (!cal.is_partial_grid && SQUARE_DEFAULTS[cal.grid_mode] && params.selected_squares) {
       state.squares = { ...state.squares, [cal.grid_mode]: [...params.selected_squares] };
     }
@@ -1440,7 +1652,11 @@ function updateSeeding() {
     return;
   }
   const viability = s.fluorescence ? null : viabilityOf(s);
-  if (!s.fluorescence) renderLiveOnly(viability === null);
+  if (!s.fluorescence) renderLiveOnly(isGrayscale(s));
+  if (!s.fluorescence && state.analysis.calibration.scale_estimated === true) {
+    clearCalculators("Align grid or run 2-Tap Scale first"); // volumes from a guessed scale can be off many times over
+    return;
+  }
   const liveOnly = (sel) => viability !== null && $(sel).checked;
   const plan = computeSeedingPlan({
     concentration_per_ml: s.concentration_per_ml,
@@ -1505,7 +1721,9 @@ function updateSeeding() {
   $("#chromiumCellsToLoad").textContent = cr.cells_to_load.toLocaleString("en-US");
   $("#chromiumMultiplet").textContent = `${cr.estimated_multiplet_pct.toFixed(1)}%`;
   $("#chromiumGuidance").textContent = cr.recommendation_text;
-  $("#chromiumWarnings").innerHTML = cr.warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+  // With no cells there is no viability either, but not because the photo is grayscale.
+  const isBlank = !s.fluorescence && s.included_total === 0;
+  $("#chromiumWarnings").innerHTML = cr.warnings.filter((w) => !(isBlank && /grayscale/i.test(w))).map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
 }
 
 function bindCalculatorEvents() {
@@ -1572,6 +1790,7 @@ function renderInspector({ syncFold = false } = {}) {
   const s = a.summary;
   const q = a.quality || {};
   const cal = a.calibration;
+  renderDilutionBadge(s.dilution_factor, s.chamber_depth_mm ?? chamberDepth(s.chamber_type, a.params.custom_depth_mm) ?? 0.1);
   if (s.fluorescence) {
     $("#qcAlertBanner")?.classList.add("hidden");
     $("#concValue").classList.remove("is-estimated");
@@ -1580,28 +1799,12 @@ function renderInspector({ syncFold = false } = {}) {
     return;
   }
 
-  const scaleEstimated = Boolean(cal.scale_estimated === true);
-  const rawWarnings = [...new Set([...(q.warnings || []), ...(s.warnings || [])])];
-  const filteredWarnings = (!scaleEstimated && cal.user_adjusted)
-    ? rawWarnings.filter((w) => !/^(Grid not found|Scale unknown)/i.test(w))
-    : rawWarnings;
-  const allWarnings = enrichDensityWarnings(filteredWarnings, s);
-  const hasAmbiguousScaleWarn = Boolean(cal.scale_ambiguous) || allWarnings.some((w) => /ambiguous|scale unknown|grid not found/i.test(w));
+  const { status: effectiveQc, scaleEstimated, checkScale, warnings } = effectiveQuality(a);
+  const allWarnings = enrichDensityWarnings(warnings, s);
 
-  let effectiveQc = q.qc_status || "pass";
-  if (scaleEstimated) {
-    effectiveQc = "fail";
-  } else if (effectiveQc === "fail" && cal.user_adjusted && (q.focus_score ?? 100) >= (a.params?.min_focus_score ?? 25) * 0.35) {
-    effectiveQc = hasAmbiguousScaleWarn ? "warn" : "pass";
-  }
-  if (effectiveQc === "pass" && (scaleEstimated || hasAmbiguousScaleWarn)) {
-    effectiveQc = "warn";
-  }
-
-  renderDilutionBadge(s.dilution_factor);
   $("#concValue").textContent = formatSci(s.concentration_per_ml);
   $("#concValue").classList.toggle("is-estimated", scaleEstimated);
-  $("#concCI").textContent = s.included_total > 0
+  $("#concCI").textContent = Number.isFinite(s.concentration_ci95_high)
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
     : "95% CI --";
 
@@ -1615,18 +1818,19 @@ function renderInspector({ syncFold = false } = {}) {
         ? "Grid not found. Tap 2-Tap Scale or drag grid to calibrate."
         : (allWarnings[0] || "Image quality failed QC. Verify focus and grid alignment.");
       const calBtn = $("#qcAlertCalBtn");
-      calBtn.classList.toggle("hidden", !state.baseCanvas);
+      calBtn.classList.toggle("hidden", !state.baseCanvas || !!scaleLock());
       calBtn.disabled = !state.baseCanvas;
     }
   }
 
   const viability = viabilityOf(s);
-  const stained = viability !== null;
+  const stained = !isGrayscale(s);
   const pct = Math.max(0, Math.min(100, viability ?? 0));
   $("#viabBarFill").style.width = `${pct.toFixed(1)}%`;
-  $("#viabBar").style.visibility = stained ? "" : "hidden";
-  $("#viabValue").textContent = stained ? `${pct.toFixed(1)}%` : "N/A";
-  $("#viabNote").classList.toggle("hidden", stained);
+  $("#viabBar").style.visibility = viability !== null ? "" : "hidden";
+  $("#viabValue").textContent = viability !== null ? `${pct.toFixed(1)}%` : "N/A";
+  $("#viabNote").classList.toggle("hidden", viability !== null);
+  $("#viabNote").textContent = s.included_total === 0 ? "No cells" : "Grayscale";
 
   $("#liveDot").classList.toggle("hidden", !stained);
   $("#liveLabel").textContent = stained ? "Live" : "Cells";
@@ -1664,7 +1868,7 @@ function renderInspector({ syncFold = false } = {}) {
   qcBadge.textContent = effectiveQc === "pass"
     ? "Good"
     : effectiveQc === "warn"
-      ? (hasAmbiguousScaleWarn ? "Check scale" : "Check")
+      ? (checkScale ? "Check scale" : "Check")
       : qcFailLabel;
 
   const qcFold = $("#qcFold");
@@ -2093,9 +2297,17 @@ function drawDetections() {
 
 /* ---------- Editing & Undo/Redo ---------- */
 
-/** Everything an edit can change: cells, the grid position, and the spillover settings. */
-const editSnapshot = () => JSON.parse(JSON.stringify({
+const scaleSettings = ({ manual_px_per_micron = null, manualScaleSource = null, manualScaleRefDim = null }) =>
+  ({ manual_px_per_micron, manualScaleSource, manualScaleRefDim });
+
+/**
+ * Everything an edit can change: cells, the grid position, the scale set by hand, and the spillover settings.
+ * With `recount`, also what a new count replaces.
+ */
+const editSnapshot = ({ recount = false } = {}) => JSON.parse(JSON.stringify({
   cells: state.analysis.cells, calibration: state.analysis.calibration, spillover: state.flSpillover,
+  scale: scaleSettings(state.params), frameScale: state.frameScale, manualGridOverride: state.manualGridOverride,
+  ...(recount && { counted: { quality: state.analysis.quality, params: state.analysis.params }, partialSquares: state.partialSquares }),
 }));
 
 function pushUndo(snapshot = null) {
@@ -2116,9 +2328,16 @@ function redo() {
 
 function stepHistory(from, to) {
   if (!from.length || !state.analysis || state.dragHandle) return;
-  to.push(editSnapshot());
-  const { cells, calibration, spillover } = from.pop();
-  Object.assign(state.analysis, { cells, calibration });
+  if (isOpen("#analyzingOverlay")) {
+    toast("Still counting"); // the result would bring back what is undone here
+    return;
+  }
+  const { cells, calibration, spillover, scale, frameScale, manualGridOverride, counted, partialSquares } = from.pop();
+  to.push(editSnapshot({ recount: !!counted }));
+  Object.assign(state.analysis, { cells, calibration, ...counted });
+  Object.assign(state.params, scale);
+  Object.assign(state, { frameScale, manualGridOverride });
+  if (counted) state.partialSquares = partialSquares;
   const f = state.analysis.summary.fluorescence;
   if (f) {
     state.flSpillover = spillover;
@@ -2170,7 +2389,7 @@ function startPan(e, sx, sy) {
 function endDrag() {
   if (state.activePointer !== null && canvas.hasPointerCapture?.(state.activePointer)) canvas.releasePointerCapture(state.activePointer);
   Object.assign(state, {
-    activePointer: null, isPanning: false, isLassoing: false, lassoPoints: [],
+    activePointer: null, pendingTap: null, isPanning: false, isLassoing: false, lassoPoints: [],
     dragHandle: null, dragStartImg: null, dragOrigCal: null, dragSnapshot: null,
   });
   updateCursor();
@@ -2178,6 +2397,50 @@ function endDrag() {
 
 /** A second finger, or the end of a pointer that is not the one dragging. */
 const isOtherPointer = (e) => state.activePointer !== null && e.pointerId !== state.activePointer;
+
+const TAP_SLOP_PX = 10; // a press that moves further is a drag
+
+/** Does a press here edit something? It then waits until it lifts, because it may be the first finger of a pinch. */
+function isTapTarget(imgPt) {
+  const isFl = !!state.analysis.summary.fluorescence;
+  if (state.tool === "add_live" || state.tool === "add_dead") return true;
+  if (isFl) return false;
+  return state.calibratingDeadCell || state.tool === "two_tap_scale" || (state.tool === "toggle" && !!findCellNear(imgPt.x, imgPt.y));
+}
+
+function commitTap(imgPt) {
+  const isFl = !!state.analysis.summary.fluorescence;
+  if (state.calibratingDeadCell && !isFl) handleDeadCellCalibrationTap(imgPt);
+  else if (state.tool === "two_tap_scale" && !isFl) handleTwoTapPoint(imgPt);
+  else if (state.tool === "toggle") {
+    const hit = isFl ? null : findCellNear(imgPt.x, imgPt.y);
+    if (!hit) return;
+    pushUndo();
+    hit.is_live = !hit.is_live;
+    hit.is_manual = true;
+    recomputeCounts();
+  } else if (isFl && state.tool === "add_live") addFluorescenceCell(imgPt);
+  else if (state.tool === "add_live" || state.tool === "add_dead") {
+    pushUndo();
+    const cal = state.analysis.calibration;
+    const defaultR = Math.max(5.5, 7.0 * cal.px_per_micron);
+    const maxId = state.analysis.cells.reduce((m, c) => Math.max(m, c.id), 0);
+    state.analysis.cells.push({
+      id: maxId + 1,
+      x: Math.round(imgPt.x * 100) / 100,
+      y: Math.round(imgPt.y * 100) / 100,
+      radius_px: Math.round(defaultR * 10) / 10,
+      diameter_um: Math.round(((2 * defaultR) / Math.max(cal.px_per_micron, 1e-4)) * 10) / 10,
+      area_px: Math.round(Math.PI * defaultR * defaultR),
+      circularity: 1, solidity: 1,
+      is_live: state.tool === "add_live",
+      confidence: 1,
+      hue: 0, saturation: 0, value: 0, lab_l: 50, lab_a: 0, lab_b: 0, core_contrast: 0,
+      was_clump_split: false, square_index: null, is_included: true, is_manual: true,
+    });
+    recomputeCounts();
+  }
+}
 
 function onPointerDown(e) {
   if (!state.analysis) return;
@@ -2212,45 +2475,11 @@ function onPointerDown(e) {
     return;
   }
 
-  if (state.calibratingDeadCell && !state.analysis.summary.fluorescence) {
-    handleDeadCellCalibrationTap(imgPt);
-    return;
-  }
-
-  const isFl = !!state.analysis.summary.fluorescence;
-  if (state.tool === "two_tap_scale" && !isFl) {
-    handleTwoTapPoint(imgPt);
-    return;
-  }
-  if (state.tool === "toggle") {
-    const hit = isFl ? null : findCellNear(imgPt.x, imgPt.y);
-    if (hit) {
-      pushUndo();
-      hit.is_live = !hit.is_live;
-      hit.is_manual = true;
-      recomputeCounts();
-    } else startPan(e, sx, sy);
-  } else if (isFl && state.tool === "add_live") {
-    addFluorescenceCell(imgPt);
-  } else if (state.tool === "add_live" || state.tool === "add_dead") {
-    pushUndo();
-    const cal = state.analysis.calibration;
-    const defaultR = Math.max(5.5, 7.0 * cal.px_per_micron);
-    const maxId = state.analysis.cells.reduce((m, c) => Math.max(m, c.id), 0);
-    state.analysis.cells.push({
-      id: maxId + 1,
-      x: Math.round(imgPt.x * 100) / 100,
-      y: Math.round(imgPt.y * 100) / 100,
-      radius_px: Math.round(defaultR * 10) / 10,
-      diameter_um: Math.round(((2 * defaultR) / Math.max(cal.px_per_micron, 1e-4)) * 10) / 10,
-      area_px: Math.round(Math.PI * defaultR * defaultR),
-      circularity: 1, solidity: 1,
-      is_live: state.tool === "add_live",
-      confidence: 1,
-      hue: 0, saturation: 0, value: 0, lab_l: 50, lab_a: 0, lab_b: 0, core_contrast: 0,
-      was_clump_split: false, square_index: null, is_included: true, is_manual: true,
-    });
-    recomputeCounts();
+  if (isTapTarget(imgPt)) {
+    claimPointer(e);
+    state.pendingTap = { sx, sy, imgPt };
+  } else if (state.tool === "toggle") {
+    startPan(e, sx, sy);
   } else if (state.tool === "lasso") {
     claimPointer(e);
     state.isLassoing = true;
@@ -2341,6 +2570,13 @@ function onPointerMove(e) {
   }
   if (isOtherPointer(e)) return;
 
+  if (state.pendingTap) {
+    const { sx: x0, sy: y0 } = state.pendingTap;
+    if (Math.hypot(sx - x0, sy - y0) < TAP_SLOP_PX) return;
+    state.pendingTap = null;
+    startPan(e, x0, y0);
+  }
+
   const imgPt = screenToImage(sx, sy);
 
   const cal = state.analysis.calibration;
@@ -2349,17 +2585,17 @@ function onPointerMove(e) {
   const umY = ((at.y - cal.origin_y) / Math.max(cal.px_per_micron, 1e-4)).toFixed(0);
   $("#cursorPill").textContent = `${Math.round(imgPt.x)}, ${Math.round(imgPt.y)} px · ${umX}, ${umY} µm`;
 
-  if (state.tool === "two_tap_scale" && state.twoTap.p1 && !state.twoTap.p2) {
-    state.twoTap.hoverPt = imgPt;
-    draw();
-    return;
-  }
-
   if (state.isPanning) {
     const x = sx - state.panStart.x, y = sy - state.panStart.y;
     if (Math.hypot(x - state.panX, y - state.panY) >= 1) state.autoFit = false;
     state.panX = x;
     state.panY = y;
+    draw();
+    return;
+  }
+
+  if (state.tool === "two_tap_scale" && state.twoTap.p1 && !state.twoTap.p2) {
+    state.twoTap.hoverPt = imgPt;
     draw();
     return;
   }
@@ -2380,7 +2616,7 @@ function onPointerMove(e) {
     } else resizeWholeGrid(cal, o, state.dragHandle, dx, dy);
     if (dx || dy) {
       // Moving a grid whose size was only a guess does not make the size any better known.
-      if (state.dragHandle !== "move") cal.scale_estimated = false;
+      if (state.dragHandle !== "move") Object.assign(cal, { scale_estimated: false, scale_ambiguous: false });
       cal.user_adjusted = o.user_adjusted || o.auto_detected || state.dragHandle !== "move";
       cal.auto_detected = false;
     }
@@ -2432,9 +2668,14 @@ function onPointerUp(e) {
     return;
   }
   if (state.activePointer === null || isOtherPointer(e)) return;
-  const { isPanning, dragHandle, dragOrigCal, dragSnapshot, isLassoing, lassoPoints: pts } = state;
+  const { pendingTap, isPanning, dragHandle, dragOrigCal, dragSnapshot, isLassoing, lassoPoints: pts } = state;
   endDrag();
   if (!state.analysis || isPanning) return;
+  if (pendingTap) {
+    const rect = canvas.getBoundingClientRect();
+    if (Math.hypot(e.clientX - rect.left - pendingTap.sx, e.clientY - rect.top - pendingTap.sy) < TAP_SLOP_PX) commitTap(pendingTap.imgPt);
+    return;
+  }
   if (dragHandle) {
     const { calibration: cal, quality } = state.analysis;
     if (["origin_x", "origin_y", "grid_width_px"].every((k) => cal[k] === dragOrigCal[k])) {
@@ -2443,8 +2684,7 @@ function onPointerUp(e) {
     }
     pushUndo(dragSnapshot);
     if (dragHandle !== "move" && cal.px_per_micron > 0) {
-      state.params.manual_px_per_micron = cal.px_per_micron;
-      state.frameScale = null;
+      setManualScale(cal.px_per_micron, "grid_drag");
     }
     state.manualGridOverride = captureManualGridOverride(cal);
     // The frame and a round eyepiece edge are measured again on every count. Any other edge is not.
@@ -2578,14 +2818,16 @@ async function copySummaryRow() {
   const f = s.fluorescence;
   const viability = f ? null : viabilityOf(s);
   const hasConc = !f || f.scale_known;
+  const hasSplit = viability !== null || (!f && s.included_total === 0);
+  const est = !f && state.analysis.calibration?.scale_estimated === true ? " (est)" : "";
   // Spreadsheets run text that starts like a formula.
   const name = ($("#sampleNameInput").value.trim() || "Untitled").replace(/[\t\r\n]+/g, " ").replace(/^(?=[=+\-@])/, "'");
   const row = [
     name,
-    hasConc ? Math.round(s.concentration_per_ml || 0) : "",
+    hasConc ? `${Math.round(s.concentration_per_ml || 0)}${est}` : "",
     viability === null ? "" : viability.toFixed(1),
-    viability === null ? "" : s.included_live,
-    viability === null ? "" : s.included_dead,
+    hasSplit ? s.included_live : "",
+    hasSplit ? s.included_dead : "",
     f ? f.total : s.included_total,
     s.dilution_factor ?? "",
     hasConc && s.counted_area_mm2 > 0 ? s.counted_area_mm2.toFixed(4) : "",
@@ -2596,7 +2838,7 @@ async function copySummaryRow() {
     } else {
       throw new Error("no clipboard");
     }
-    toast("Copied to clipboard");
+    toast(est ? "Copied. The concentration is an estimate: grid not found" : "Copied to clipboard");
   } catch {
     try {
       const ta = document.createElement("textarea");
@@ -2607,7 +2849,7 @@ async function copySummaryRow() {
       ta.select();
       document.execCommand("copy");
       ta.remove();
-      toast("Copied to clipboard");
+      toast(est ? "Copied. The concentration is an estimate: grid not found" : "Copied to clipboard");
     } catch {
       toast("Copy is blocked in this browser");
     }
@@ -2724,7 +2966,7 @@ function fingerprintOf({ cells, calibration }) {
   }
 }
 
-function findPoolDuplicateWarnings() {
+function findDuplicateWarnings(items) {
   const { compareConstellations } = benchAssist;
   if (typeof compareConstellations !== "function") return [];
   const isRepeat = (a, b) => {
@@ -2735,8 +2977,8 @@ function findPoolDuplicateWarnings() {
     }
   };
   const warns = [];
-  pool.items.forEach((item, j) => {
-    const i = pool.items.findIndex((other, k) => k < j && isRepeat(other.fingerprint, item.fingerprint));
+  items.forEach((item, j) => {
+    const i = items.findIndex((other, k) => k < j && isRepeat(other.fingerprint, item.fingerprint));
     if (i >= 0) warns.push(`Photo #${j + 1} shows the same cells as photo #${i + 1}. Remove one of them.`);
   });
   return warns;
@@ -2753,6 +2995,7 @@ function putInPool({ id, name, base, result }) {
     id, name, summary,
     calibration: {
       scale_estimated: Boolean(result.calibration?.scale_estimated),
+      scale_ambiguous: effectiveQuality(result).ambiguous,
       px_per_micron: result.calibration?.px_per_micron ?? null,
     },
     fingerprint: fingerprintOf(result),
@@ -2785,7 +3028,7 @@ function renderPool() {
   $("#cameraPoolToggle").checked = pool.on;
   const n = pool.items.length;
   const p = poolReplicateRecords(pool.items);
-  duplicateWarnings ??= findPoolDuplicateWarnings();
+  duplicateWarnings ??= findDuplicateWarnings(pool.items);
   const allPoolWarnings = [...(p?.warnings || []), ...duplicateWarnings];
   $("#poolCount").textContent = n;
   $("#poolCount").classList.toggle("warn", !!allPoolWarnings.length);
@@ -2881,7 +3124,7 @@ function bindPoolEvents() {
 
 /* ---------- History ---------- */
 
-const history = { items: [], selected: new Set(), open: new Set(), poolOpen: false };
+const history = { items: [], selected: new Set(), open: new Set(), poolOpen: false, poolToken: 0, fingerprints: new Map() };
 const pendingDeletes = new Map(); // id -> commits the delete; still in the database until the Undo toast is gone
 const UNDO_MS = 5000;
 let historyTrigger = null;
@@ -2981,6 +3224,7 @@ async function loadHistory() {
     toast(`Could not read History: ${err.message}`);
     return;
   }
+  history.fingerprints.clear(); // a record may have been updated since
   const ids = new Set(history.items.map((r) => r.id));
   for (const id of history.selected) if (!ids.has(id)) history.selected.delete(id);
   $("#historyCount").textContent = history.items.length;
@@ -3093,8 +3337,29 @@ function renderHistorySelection() {
   renderHistoryPool();
 }
 
+/** The same cells saved twice would look like two perfect replicates. The list has no cells, so the records are read again. */
+async function warnHistoryDuplicates(records, list) {
+  const token = history.poolToken;
+  const { fingerprints } = history;
+  try {
+    for (const { id } of records) {
+      if (fingerprints.has(id)) continue;
+      const record = await getSampleRecord(id);
+      if (token !== history.poolToken) return;
+      fingerprints.set(id, record && fingerprintOf(record.analysis));
+    }
+  } catch (err) {
+    toast(`Could not check for repeated photos: ${err?.message || "database error"}`);
+    return;
+  }
+  for (const w of findDuplicateWarnings(records.map(({ id }) => ({ fingerprint: fingerprints.get(id) })))) {
+    list.insertAdjacentHTML("beforeend", `<div class="warning-box">${escapeHtml(w)}</div>`);
+  }
+}
+
 function renderHistoryPool() {
   const box = $("#historyPool");
+  history.poolToken++;
   box.classList.toggle("hidden", !history.poolOpen);
   if (!history.poolOpen) return;
   const records = selectedHistory().reverse(); // oldest first, so #1 is the first photo
@@ -3116,6 +3381,7 @@ function renderHistoryPool() {
     </div>
     <div class="warnings-list">${warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("")}</div>
     <div class="action-row"><button class="btn btn-primary">Save pooled</button><button class="btn btn-secondary">Copy</button></div>`;
+  warnHistoryDuplicates(records, box.querySelector(".warnings-list"));
   const [save, copy] = box.querySelectorAll("button");
   save.addEventListener("click", async () => {
     save.disabled = true;
@@ -3176,7 +3442,7 @@ async function openHistoryRecord(id) {
     if (item.image_b64) {
       const img = await loadImage(item.image_b64);
       if (stale()) return;
-      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      readable2d(c).drawImage(img, 0, 0, c.width, c.height);
     }
   } catch (err) {
     if (!stale()) toast(`Could not open ${item?.name || "this record"}: ${err?.message || "database error"}`, { ms: 5000 });
@@ -3253,17 +3519,19 @@ let autoSnapBurst = []; // full-size frames of the burst in progress, matched 1-
 let autoSnapExpectBurst = false; // true once stabilizing starts so burst frames come from the exact same capture
 const frameCanvases = new Map(); // one per size, because resizing a canvas on every tick is slow
 let cameraTrigger = null;
+let cameraOpening = false; // a second tap would open a second stream, which nothing ever stops
 let zSweepActive = false;
 let zSweepAborted = false;
 
 async function openCamera() {
   unlockVoice();
-  if (isOpen("#cameraModal")) return;
+  if (cameraOpening || isOpen("#cameraModal")) return;
   cameraTrigger = document.activeElement;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     $("#nativeCameraInput").click();
     return;
   }
+  cameraOpening = true;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
@@ -3274,8 +3542,14 @@ async function openCamera() {
     $("#cameraModal").classList.remove("hidden");
     renderCameraControls();
     if (autoSnapEnabled) startAutoSnap();
-  } catch {
-    $("#nativeCameraInput").click();
+  } catch (err) {
+    closeCamera(); // stops a stream that opened but could not be shown
+    const why = err?.name === "NotAllowedError" ? "Camera access is blocked" : err?.name === "NotFoundError" ? "No camera found" : "The camera could not be opened";
+    toast(`${why}. You can use a photo instead`, { ms: 12000, action: "Choose a photo", onAction: () => $("#fileInput").click() });
+    // The browser only opens a picker shortly after a tap, so after a slow answer the button above is the way.
+    if (navigator.userActivation?.isActive !== false) $("#nativeCameraInput").click();
+  } finally {
+    cameraOpening = false;
   }
 }
 
@@ -3328,7 +3602,16 @@ function startAutoSnap() {
     cooldownMs: 1800,
   });
   setCameraFocusHud({ visible: true, pill: "Hold steady", score: "", progress: 0 });
-  autoSnapTimer = setInterval(autoSnapTick, 120);
+  autoSnapTimer = setInterval(() => {
+    try {
+      autoSnapTick();
+    } catch (err) {
+      autoSnapEnabled = false; // it would fail again on every tick
+      stopAutoSnap();
+      renderCameraControls();
+      setCameraStatus(`Auto-snap stopped: ${err?.message || "the camera frame could not be read"}. Use Capture instead.`);
+    }
+  }, 120);
 }
 
 function stopAutoSnap() {
@@ -3508,7 +3791,7 @@ function snapCamera() {
   if (photosRunning || zSweepActive || !video.videoWidth) return;
   c.width = video.videoWidth;
   c.height = video.videoHeight;
-  c.getContext("2d").drawImage(video, 0, 0);
+  readable2d(c).drawImage(video, 0, 0);
   if (batch.keepOpen) setCameraStatus("Counting…");
   else closeCamera();
   // With the camera left open, the next capture replaces this one, so it has to be kept.
@@ -3545,7 +3828,12 @@ function unlockVoice({ silent = true } = {}) {
 
 function announceAnalysis(sampleName, summary, calibration = null, quality = null) {
   if (!voice.on || !summary) return;
-  announcer.speak(formatSpokenSummary({ sampleName, summary, calibration, quality }));
+  const isBf = !summary.fluorescence;
+  announcer.speak(formatSpokenSummary({
+    sampleName, calibration,
+    summary: isBf && viabilityOf(summary) === null ? { ...summary, viability_available: false } : summary,
+    quality: isBf && quality ? { ...quality, qc_status: effectiveQuality({ quality, calibration, summary }).status } : quality,
+  }));
 }
 
 function announcePool() {
@@ -3578,15 +3866,16 @@ function initScopeProfiles() {
 }
 
 /**
- * Trypan blue cutoffs of a saved profile, or the defaults without one.
+ * Trypan blue cutoffs of a saved profile, or the defaults without one. A profile may only relax them: one taken
+ * from a dark dead cell would otherwise call the pale dead cells of later slides live.
  * cv-core.js already performs per-channel local flat-field white balance, so profiles apply
  * only blue_lab_b_threshold and blue_excess_threshold.
  */
 function profileParams(profile) {
   const { blue_lab_b_threshold, blue_excess_threshold } = defaultParams();
   return {
-    blue_lab_b_threshold: profile?.blue_lab_b_threshold ?? blue_lab_b_threshold,
-    blue_excess_threshold: Number.isFinite(profile?.blue_excess_threshold) ? profile.blue_excess_threshold : blue_excess_threshold,
+    blue_lab_b_threshold: Number.isFinite(profile?.blue_lab_b_threshold) ? Math.max(profile.blue_lab_b_threshold, blue_lab_b_threshold) : blue_lab_b_threshold,
+    blue_excess_threshold: Number.isFinite(profile?.blue_excess_threshold) ? Math.min(profile.blue_excess_threshold, blue_excess_threshold) : blue_excess_threshold,
   };
 }
 
@@ -3594,7 +3883,7 @@ function renderScopeProfiles() {
   const sel = $("#scopeProfileSelect");
   if (!sel) return;
   sel.innerHTML = `<option value="">Default</option>` + state.scopeProfiles
-    .map((p) => `<option value="${escapeHtml(p.id)}"${p.id === state.activeScopeProfileId ? " selected" : ""}>${escapeHtml(p.name)} (b* ${p.blue_lab_b_threshold})</option>`)
+    .map((p) => `<option value="${escapeHtml(p.id)}"${p.id === state.activeScopeProfileId ? " selected" : ""}>${escapeHtml(p.name)} (b* ${profileParams(p).blue_lab_b_threshold})</option>`)
     .join("");
   $("#deleteScopeProfileBtn").disabled = !state.activeScopeProfileId;
   const canCal = state.mode === "brightfield" && !!state.baseCanvas && !!state.analysis && !state.analysis.summary.fluorescence;
@@ -3657,7 +3946,7 @@ function handleDeadCellCalibrationTap(imgPt) {
     toast("Tap a cell inside the photo");
     return;
   }
-  const { data } = state.baseCanvas.getContext("2d").getImageData(0, 0, width, height);
+  const { data } = readable2d(state.baseCanvas).getImageData(0, 0, width, height);
   const { calibration: cal, cells } = state.analysis;
   // A detected cell carries its measured color (lab_b, flatRGB); anything else is sampled from the photo.
   const tappedCell = findCellNear(imgPt.x, imgPt.y) || {
@@ -3687,7 +3976,7 @@ function handleDeadCellCalibrationTap(imgPt) {
   setScopeParams(profileParams(profile));
   syncParamsUI();
   renderScopeProfiles();
-  toast(`Saved ${profile.name} (b* ${profile.blue_lab_b_threshold})`);
+  toast(`Saved ${profile.name} (b* ${profileParams(profile).blue_lab_b_threshold})`);
   analyzeCurrentCanvas();
 }
 
@@ -3762,6 +4051,13 @@ function setMode(mode) {
   showSession();
   // Leaving mid-count cancels it, so finish the job on return.
   if (mode === "fluorescence" && !state.fl.counted && Object.keys(state.fl.channels).length) runFluorescence();
+  if (mode !== "brightfield") return;
+  if (photoComing()) showAnalyzing(true);
+  else if (photoWaiting?.token === viewJob) {
+    const { show } = photoWaiting;
+    photoWaiting = null;
+    show();
+  } else if (recountDue && state.baseCanvas) analyzeCurrentCanvas(recountDue);
 }
 
 /** Reflect whether the current mode has a counted image. */
@@ -3939,7 +4235,9 @@ async function loadChannels(items, { explicit = false } = {}) {
   showAnalyzing(true);
   try {
     for (const { file, slot, stem, core, tagged } of items) {
-      const image = await decodeChannelFile(file);
+      const image = await decodeChannelFile(file).catch((err) => {
+        throw new Error(`Could not open ${file.name}${openErrorHint(file, err)}`);
+      });
       Object.assign(image, { name: file.name, stem, core, tagged });
       if (image.pxPerUm) next.countess = true;
       if (image.pxPerUm && (isNew || next.scaleSource !== "Manual")) Object.assign(next, { pxPerUm: image.pxPerUm, scaleSource: "Countess 3" });
@@ -3954,7 +4252,7 @@ async function loadChannels(items, { explicit = false } = {}) {
     alignChannels(next);
   } catch (err) {
     if (token === flJob) showAnalyzing(false);
-    toast(`Could not open image: ${err.message}`, { ms: 5000 });
+    toast(err.message.startsWith("Could not open") ? err.message : `Could not open image: ${err.message}`, { ms: 5000 });
     return;
   }
 
@@ -3996,7 +4294,7 @@ async function decodeChannelFile(file) {
   const t = await decodeIfTIFF(file);
   if (t) return { ...t, rgba: null, canvas: tiffToCanvas(t) };
   const canvas = await decodeFileToCanvas(file);
-  const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+  const { data } = readable2d(canvas).getImageData(0, 0, canvas.width, canvas.height);
   return {
     canvas, plane: planeFromRGBA(data), white: 255, width: canvas.width, height: canvas.height,
     origWidth: canvas.origWidth, origHeight: canvas.origHeight, pxPerUm: null,
@@ -4038,7 +4336,7 @@ async function runFluorescence() {
     if (fl.countess) Object.assign(params, COUNTESS_CHAMBER);
     const white_levels = Object.fromEntries(keys.map((key) => [key, whiteLevel(fl.channels[key])]));
     const { result, signals } = await runWorkerJob("fluorescence", {
-      bf: fl.bf ? { rgba: fl.bf.canvas.getContext("2d").getImageData(0, 0, width, height).data } : null,
+      bf: fl.bf ? { rgba: readable2d(fl.bf.canvas).getImageData(0, 0, width, height).data } : null,
       channels: keys.map((key) => {
         const { plane, white, noise_gain } = fl.channels[key];
         return { key, data: plane, white, noise_gain };
@@ -4215,7 +4513,6 @@ function renderFluorescenceInspector() {
   const a = state.analysis;
   const s = a.summary;
   const f = s.fluorescence;
-  renderDilutionBadge(s.dilution_factor);
   $("#concValue").textContent = f.scale_known ? formatSci(s.concentration_per_ml) : "--";
   $("#concCI").textContent = f.scale_known && f.total
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
@@ -4441,7 +4738,8 @@ function renderScale() {
   // Brightfield mode: show manual override or current detected/estimated scale
   const a = state.analysis;
   const cal = a?.calibration;
-  const manual = state.params.manual_px_per_micron;
+  const lock = scaleLock();
+  const manual = lock ? null : state.params.manual_px_per_micron; // a Countess frame does not use it
   const hasManual = Number.isFinite(manual) && manual > 0;
   if (document.activeElement !== input) {
     input.value = hasManual ? +manual.toFixed(4) : "";
@@ -4450,9 +4748,12 @@ function renderScale() {
   input.disabled = false;
   source.textContent = a ? calibrationSource(a) : (hasManual ? "Manual" : "Auto");
   const estimated = Boolean(cal?.scale_estimated);
-  hint.textContent = estimated
-    ? "Grid not found. Enter px/µm, use 2-Tap Scale, or drag the grid."
-    : "Type a known px/µm, use 2-Tap Scale, or leave blank for Auto.";
+  // The scale is in pixels of the copy that is counted, which is smaller than most photos.
+  const shrink = a?.orig_width > a?.image_width ? a.image_width / a.orig_width : 0;
+  hint.textContent = lock ? `${lock.replace(/\.$/, "")}.` : [
+    estimated ? "Grid not found. Enter px/µm, use 2-Tap Scale, or drag the grid." : "Type a known px/µm, use 2-Tap Scale, or leave blank for Auto.",
+    shrink ? `Counted at ${a.image_width} px wide: multiply a full-size value by ${shrink.toFixed(3)}.` : "",
+  ].filter(Boolean).join(" ");
   hint.classList.toggle("hidden", false);
   if (autoBtn) autoBtn.disabled = !hasManual && !state.manualGridOverride;
 }
@@ -4460,7 +4761,8 @@ function renderScale() {
 function historyStats(item) {
   if (item.is_corrupt) return "Incomplete record";
   const f = item.analysis.summary.fluorescence;
-  if (!f) return `${formatSci(item.concentration_per_ml)} /mL · ${percentOr(viabilityOf(item.analysis.summary), "N/A")}`;
+  const est = item.analysis.calibration?.scale_estimated === true ? " (est)" : "";
+  if (!f) return `${formatSci(item.concentration_per_ml)} /mL${est} · ${percentOr(viabilityOf(item.analysis.summary), "N/A")}`;
   const conc = f.scale_known ? `${formatSci(item.concentration_per_ml)} /mL` : `${f.total} cells`;
   return `${conc} · ${f.channels.map((k) => `${k}+ ${f.by_channel[k].percent.toFixed(0)}%`).join(" ")}`;
 }
@@ -4769,6 +5071,23 @@ function bindFluorescenceEvents() {
   $("#layerNegative").addEventListener("change", (e) => { state.layers.negative = e.target.checked; draw(); });
   $("#scaleInput").addEventListener("change", (e) => {
     const v = parseFloat(e.target.value);
+    const isBlank = !e.target.value && !e.target.validity.badInput;
+    const reject = () => {
+      e.target.value = ""; // renderScale leaves a focused field alone
+      const kept = state.mode === "fluorescence" ? state.fl.pxPerUm : scaleLock() ? null : state.params.manual_px_per_micron;
+      if (kept > 0) e.target.value = +kept.toFixed(4);
+      renderScale();
+    };
+    if (!isBlank && scaleLock()) {
+      refuseScaleChange();
+      reject();
+      return;
+    }
+    if (!isBlank && !isValidScale(v)) {
+      toast(`Scale not changed: enter ${SCALE_MIN} to ${SCALE_MAX} px/µm`, { ms: 5000 });
+      reject();
+      return;
+    }
     if (state.mode === "fluorescence") {
       state.fl.pxPerUm = v > 0 ? v : null;
       state.fl.scaleSource = v > 0 ? "Manual" : "";
@@ -4777,12 +5096,12 @@ function bindFluorescenceEvents() {
       return;
     }
     if (v > 0) {
-      state.params.manual_px_per_micron = v;
-      state.frameScale = null;
+      const undo = state.analysis && editSnapshot({ recount: true });
+      setManualScale(v, "typed");
       state.manualGridOverride = null;
       renderScale();
       renderGridAlignControls();
-      if (state.baseCanvas) analyzeCurrentCanvas();
+      if (state.baseCanvas) analyzeCurrentCanvas({ undo });
     } else {
       resetScaleToAuto();
     }

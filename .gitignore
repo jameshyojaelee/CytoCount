@@ -1,5 +1,6 @@
 # Node / RN artifacts
 node_modules
+.expo/
 
 # macOS
 .DS_Store
