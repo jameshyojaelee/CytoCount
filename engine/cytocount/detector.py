@@ -1235,7 +1235,7 @@ class CellDetector:
         deviation = np.minimum(np.abs(luma - 1.0), 0.4) * prep.fov_mask
         body = ndimage.gaussian_filter(deviation, blur_um * um)
         size = max(3, int(body_um * um) | 1)
-        inside = ndimage.distance_transform_edt(np.pad(prep.fov_mask, 1))[1:-1, 1:-1] > 0.5 * params.min_cell_diameter_um * um
+        inside = prep.fov_edt > 0.5 * params.min_cell_diameter_um * um
         # Blur takes contrast from cells of only a few pixels
         gain = float(np.clip(TYPICAL_CELL_UM * um / FULL_CONTRAST_PX, 0.5, 1.0))
         rows, cols = np.nonzero((body == ndimage.maximum_filter(body, size=size)) & (body >= gain * BODY_PEAK_MIN) & inside)
@@ -1243,7 +1243,7 @@ class CellDetector:
         # Faint stain barely changes the brightness, so it gets candidates of its own
         tint_map = ndimage.gaussian_filter(excess, 4.5 * um)
         tint_map -= ndimage.gaussian_filter(excess, 12.0 * um)
-        rim = ndimage.distance_transform_edt(np.pad(prep.fov_mask, 1))[1:-1, 1:-1]
+        rim = prep.fov_edt
         faint = (tint_map == ndimage.maximum_filter(tint_map, size=max(3, int(10.0 * um) | 1))) & (tint_map > 0.25 * PALE_BLUE)
         pale = np.argwhere(faint & (rim > 12.0 * um))[:, ::-1]
         off_line = prep.fov_mask & ~grid.grid_mask
@@ -1601,7 +1601,7 @@ class CellDetector:
             labels[distance > reach] = 0
             sizes = np.bincount(labels.ravel())
             sizes[0] = 0
-            rim = ndimage.distance_transform_edt(np.pad(prep.fov_mask, 1))[1:-1, 1:-1] < LARGE_AREA_MARGIN_UM * um
+            rim = prep.fov_edt < LARGE_AREA_MARGIN_UM * um
             for index in np.flatnonzero(sizes > LARGE_AREA_CELLS * np.pi * (0.5 * params.max_cell_diameter_um * um) ** 2):
                 region = labels == index
                 # Uneven light also darkens wide areas, but these touch the rim of the view or are drawn out into bands
@@ -1645,7 +1645,7 @@ class CellDetector:
 
         glass = ndimage.binary_erosion(prep.fov_mask, iterations=side)
         if prep.vignette_detected:
-            rim = ndimage.distance_transform_edt(np.pad(prep.fov_mask, 1))[1:-1, 1:-1]
+            rim = prep.fov_edt
             glass &= rim > TILE_RIM_UM * grid.calibration.px_per_micron * scale
         if grid.grid_mask.any():
             glass &= ~ndimage.binary_dilation(grid.grid_mask, iterations=2)
