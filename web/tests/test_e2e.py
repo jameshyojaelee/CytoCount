@@ -612,9 +612,14 @@ def gate_4_nuclei_mode(browser: Browser, url: str) -> Dict[str, Any]:
         page.locator('button[data-tab="params"]').click()
         page.locator("#gridModeSelect").select_option("free_fov")
         page.locator('button[data-tab="results"]').click()
+        prev_n = page.evaluate("() => (window.__e2eWorkerTimings || []).length")
         page.locator("#scaleInput").fill("1.0")
         page.locator("#scaleInput").dispatch_event("change")
-        page.wait_for_timeout(400)
+        page.wait_for_function(
+            "(prev) => (window.__e2eWorkerTimings || []).length > prev && document.getElementById('analyzingOverlay').classList.contains('hidden')",
+            arg=prev_n,
+            timeout=20000,
+        )
 
         page.locator('button[data-tab="seeding"]').click()
         page.locator('button[data-calc-tab="chromium"]').click()
