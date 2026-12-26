@@ -62,4 +62,12 @@ make setup    # Python environment for the tests (needs uv)
 make test     # Python, Swift and JavaScript tests
 ```
 
+## Citation
+
+If you use CytoCount in your research, please cite it:
+
+> Lee, J. H., & CytoCount Contributors. *CytoCount* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25661533
+
+This DOI covers all versions. To cite the exact version you used, take its DOI from the [Zenodo page](https://doi.org/10.5281/zenodo.25661533).
+
 [MIT license](LICENSE). Research use only. Not validated as an in-vitro medical diagnostic device.

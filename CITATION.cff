@@ -10,6 +10,7 @@ authors:
   - name: "CytoCount Contributors"
 repository-code: "https://github.com/jameshyojaelee/CytoCount"
 license: MIT
+doi: "10.5281/zenodo.25661533"
 keywords:
   - "cell counting"
   - "hemocytometer"
