@@ -798,9 +798,15 @@ class GridDetector:
             bands.append(band[at] & fov_mask)
             cores.append(core[at] & fov_mask)
             across.append(u)
-        disk = GridDetector._disk
-        crossing = ndimage.binary_dilation(cores[0] & cores[1], structure=disk(max(1, int(round(0.015 * pitch)))))
-        around = ndimage.binary_dilation(crossing, structure=disk(max(2, int(round(0.09 * pitch))))) & (bands[0] | bands[1])
+        def dilate_disk(mask: np.ndarray, radius: int) -> np.ndarray:
+            if not mask.any():
+                return np.zeros_like(mask, dtype=bool)
+            if radius >= 4:
+                return ndimage.distance_transform_edt(~mask) <= radius
+            return ndimage.binary_dilation(mask, structure=GridDetector._disk(radius))
+
+        crossing = dilate_disk(cores[0] & cores[1], max(1, int(round(0.015 * pitch))))
+        around = dilate_disk(crossing, max(2, int(round(0.09 * pitch)))) & (bands[0] | bands[1])
         layer = RulingLayer(
             traces, fov_mask, pitch, across, [np.flatnonzero(b) for b in bands],
             np.flatnonzero(crossing & fov_mask), np.flatnonzero(around & ~crossing), cores[0] | cores[1],
