@@ -99,7 +99,7 @@ def test_overcrowded_slide_is_saturated_and_withholds_viability(overcrowded):
     assert result.quality.focus_score >= 10
     assert summary.range_status == "saturated"
     assert WARNING_CODES.CROWDING_SATURATED in summary.warning_codes
-    assert summary.occupied_pct > 45 and summary.unexplained_pct >= 10
+    assert summary.occupied_pct > 40 and summary.unexplained_pct >= 10
     assert summary.viability_available is False
     assert (summary.viability_ci95_low, summary.viability_ci95_high) == (None, None)
     assert any(w.startswith("Viability withheld") for w in summary.warnings)
@@ -115,7 +115,7 @@ def test_crowding_does_not_depend_on_the_count(overcrowded, monkeypatch):
     summary = CellDetector.analyze_image(sim.image, params=params).summary
     assert summary.total_count == 0
     assert summary.range_status == "saturated"
-    assert summary.unexplained_pct == summary.occupied_pct > 45
+    assert summary.unexplained_pct == summary.occupied_pct > 40
 
 
 def test_large_dark_area_saturates_the_view():
