@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use CytoCount in your research, please cite it using the metadata below."
+type: software
+title: "CytoCount"
+abstract: "CytoCount is an open-source application that counts cells and measures viability from hemocytometer images on the user's own device."
+authors:
+  - family-names: Lee
+    given-names: James Hyojae
+    orcid: "https://orcid.org/0000-0003-3079-5484"
+  - name: "CytoCount Contributors"
+repository-code: "https://github.com/jameshyojaelee/CytoCount"
+license: MIT
+keywords:
+  - "cell counting"
+  - "hemocytometer"
+  - "cell viability"
+  - "trypan blue"
