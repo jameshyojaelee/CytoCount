@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -42,6 +42,14 @@ class PreprocessedImage:
     illumination_uniformity: float
     vignette_detected: bool
     fov_coverage: float
+    _fov_edt: Optional[np.ndarray] = field(default=None, init=False, repr=False)
+
+    @property
+    def fov_edt(self) -> np.ndarray:
+        """Cached Euclidean distance from outside the FOV mask (computed once per image)."""
+        if self._fov_edt is None:
+            self._fov_edt = ndimage.distance_transform_edt(np.pad(self.fov_mask, 1))[1:-1, 1:-1]
+        return self._fov_edt
 
 
 def _high_bit_depth_to_8bit(img: Image.Image) -> Image.Image:

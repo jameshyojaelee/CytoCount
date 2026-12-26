@@ -14,8 +14,10 @@ After a reviewed, intended change of the engine, record the new scores with --wr
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -90,7 +92,15 @@ def match_detections(
     return tp, fp, fn, viab_correct, clump_tp, clump_total, n_pr
 
 
-def evaluate(scenarios: Sequence[SyntheticScenario]) -> Tuple[Dict, List]:
+_REAL_ANALYZE_IMAGE = CellDetector.analyze_image
+
+
+def _analyze_scenario_worker(args: Tuple[Any, DetectionParams]) -> Any:
+    img, params = args
+    return CellDetector.analyze_image(img, params=params, return_debug_layers=False)
+
+
+def evaluate(scenarios: Sequence[SyntheticScenario], workers: Optional[int] = None) -> Tuple[Dict, List]:
     """Run the engine on every scenario. Returns the summary and what the visual plate needs."""
     rows = []
     visual_items = []
@@ -98,9 +108,23 @@ def evaluate(scenarios: Sequence[SyntheticScenario]) -> Tuple[Dict, List]:
     print(f"{'Scenario':<28} {'GT':>4} {'Pred':>4} {'TP':>4} {'FP':>3} {'FN':>3} {'Prec':>6} {'Rec':>6} {'F1':>6} {'ViabAcc':>7} {'ViabErr':>7} {'ClumpR':>6} {'ScaleErr':>8} {'Time':>7}")
     print("-" * 120)
 
-    for sc in scenarios:
-        params = DetectionParams(grid_mode=sc.grid_mode, dilution_factor=sc.dilution_factor)
-        res = CellDetector.analyze_image(sc.image, params=params, return_debug_layers=False)
+    params_list = [DetectionParams(grid_mode=sc.grid_mode, dilution_factor=sc.dilution_factor) for sc in scenarios]
+    n_workers = workers if workers is not None else min(len(scenarios), max(1, os.cpu_count() or 1))
+    use_pool = (
+        n_workers > 1
+        and len(scenarios) > 1
+        and CellDetector.analyze_image is _REAL_ANALYZE_IMAGE
+    )
+    if use_pool:
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(_analyze_scenario_worker, [(sc.image, p) for sc, p in zip(scenarios, params_list)]))
+    else:
+        results = [
+            CellDetector.analyze_image(sc.image, params=p, return_debug_layers=False)
+            for sc, p in zip(scenarios, params_list)
+        ]
+
+    for sc, res in zip(scenarios, results):
 
         tp, fp, fn, viab_ok, clump_tp, clump_tot, n_pr = match_detections(sc.ground_truth, res.cells)
         n_gt = len(sc.ground_truth)
@@ -174,9 +198,9 @@ def evaluate(scenarios: Sequence[SyntheticScenario]) -> Tuple[Dict, List]:
     return summary, visual_items
 
 
-def run_benchmark(output_dir: Path) -> Dict:
+def run_benchmark(output_dir: Path, workers: Optional[int] = None) -> Dict:
     output_dir.mkdir(parents=True, exist_ok=True)
-    summary, visual_items = evaluate(build_benchmark_suite())
+    summary, visual_items = evaluate(build_benchmark_suite(), workers=workers)
 
     with open(output_dir / "benchmark_results.json", "w") as f:
         json.dump(summary, f, indent=2)
@@ -341,6 +365,7 @@ def _save_metrics_chart(rows: List[Dict], out_path: Path) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--workers", type=int, default=None, help="parallel worker processes (default: CPU count, 1 for serial)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", type=Path, metavar="BASELINE", help="exit with 1 if any scenario is worse than this file allows")
     mode.add_argument("--write-baseline", type=Path, metavar="BASELINE", help="record this run as the new baseline")
@@ -352,7 +377,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except ValueError as exc:
             print(f"BENCHMARK GATE: FAIL\n  - {exc}", file=sys.stderr)
             return 1
-    summary = run_benchmark(args.output_dir)
+    summary = run_benchmark(args.output_dir, workers=args.workers)
     if args.write_baseline:
         args.write_baseline.write_text(json.dumps(make_baseline(summary), indent=2) + "\n", encoding="utf-8")
         print(f"Wrote {args.write_baseline}")
