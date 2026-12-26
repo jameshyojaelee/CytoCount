@@ -121,8 +121,10 @@ public enum AuditScenario: String, CaseIterable {
         [0.0, 1.8].flatMap { tilt -> [AuditCheck] in
             let blank = CellDetector.analyze(image: bentRuling(tilt: tilt, cells: []), params: fuchs)
             // On the lines and off them: a cell on a ruling is still a cell.
-            let planted = (0 ..< 36).map { i in
-                (x: 330 + Double(i % 6) * 62.0, y: 340 + Double(i / 6) * 62.0)
+            let planted: [(x: Double, y: Double)] = (0 ..< 36).map { (i: Int) -> (x: Double, y: Double) in
+                let col = Double(i % 6)
+                let row = Double(i / 6)
+                return (x: 330.0 + col * 62.0, y: 340.0 + row * 62.0)
             }
             let cells = CellDetector.analyze(image: bentRuling(tilt: tilt, cells: planted), params: fuchs).cells
             let found = planted.filter { p in cells.contains { hypot($0.x - p.x, $0.y - p.y) < 6 } }.count
