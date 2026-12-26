@@ -60,6 +60,9 @@ def close(value: float):
 # ---- Contract: spec.json and capabilities.json ----
 
 
+pytestmark = pytest.mark.xdist_group("benchmark_gates")
+
+
 def test_contract_spec_has_every_section():
     assert set(SPEC["chambers"]) == {c.value for c in ChamberType}
     assert set(SPEC["grid_modes"]) == {m.value for m in GridMode}
