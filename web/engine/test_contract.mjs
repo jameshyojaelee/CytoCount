@@ -173,7 +173,7 @@ function assertFound({ found, invented, labeled }, cells, { share = 0.97, extra 
 // ---------- Constants ----------
 
 await test("Constants: chambers, grid modes and cell profiles match the contract", () => {
-  assert.equal(ENGINE_VERSION, "2.8.0");
+  assert.equal(ENGINE_VERSION, "2.9.0");
   assert.deepEqual(Object.keys(CHAMBER_SPECS).sort(), Object.keys(spec.chambers).sort());
   for (const [key, chamber] of Object.entries(spec.chambers)) {
     for (const [name, value] of Object.entries(chamber)) assert.deepEqual(CHAMBER_SPECS[key][name] ?? null, value, `${key}.${name}`);

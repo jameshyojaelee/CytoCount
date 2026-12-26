@@ -2,6 +2,20 @@ import CytoCountCore
 import SwiftUI
 import UIKit
 
+public struct ReplicatePoolEntry: Identifiable, Equatable {
+    public let id: UUID
+    public let label: String
+    public let summary: CountSummary
+    public let showsViability: Bool
+
+    public init(id: UUID = UUID(), label: String, summary: CountSummary, showsViability: Bool) {
+        self.id = id
+        self.label = label
+        self.summary = summary
+        self.showsViability = showsViability
+    }
+}
+
 @MainActor
 public final class AppState: ObservableObject {
     @Published public var selectedTab: Int = 0
@@ -11,6 +25,30 @@ public final class AppState: ObservableObject {
     @Published public var analysis: AnalysisResult?
     @Published public var isAnalyzing: Bool = false
     @Published public var errorMessage: String?
+
+    /// Active multi-square replicate pool feeding directly into Plating, Resuspension & 10x Chromium calculators.
+    @Published public var replicatePool: [ReplicatePoolEntry] = []
+    @Published public var usePoolForCalculators: Bool = true
+
+    /// Post-count non-destructive diameter gate bounds in µm (nil = open bound).
+    @Published public var diameterGateMinUm: Double? = nil
+    @Published public var diameterGateMaxUm: Double? = nil
+    private var baseIncludedByID: [Int: Bool] = [:]
+
+    public var pooledSummary: PooledReplicateSummary? {
+        guard replicatePool.count >= 2 else { return nil }
+        return CountingEngine.poolReplicates(replicatePool.map(\.summary))
+    }
+
+    public var activeConcentrationPerML: Double {
+        if usePoolForCalculators, let pool = pooledSummary { return pool.meanConcentrationPerML }
+        return analysis?.summary.concentrationPerML ?? 0
+    }
+
+    public var activeViabilityPercent: Double? {
+        if usePoolForCalculators, let pool = pooledSummary { return pool.viabilityPercent }
+        return analysis?.shownViabilityPercent
+    }
 
     /// Warnings about the photo itself (focus, glare, viability...). Manual edits cannot change these.
     @Published private var photoWarnings: [String] = []
@@ -129,6 +167,9 @@ public final class AppState: ObservableObject {
         analysis = nil
         usesVolumesAnyway = false
         photoWarnings = []
+        diameterGateMinUm = nil
+        diameterGateMaxUm = nil
+        baseIncludedByID.removeAll()
         undoStack.removeAll()
         redoStack.removeAll()
     }
@@ -144,6 +185,9 @@ public final class AppState: ObservableObject {
         var seen = Set(recount.summary.warnings)
         photoWarnings = (result.summary.warnings + result.quality.warnings).filter { seen.insert($0).inserted }
         usesVolumesAnyway = false
+        diameterGateMinUm = nil
+        diameterGateMaxUm = nil
+        baseIncludedByID = Dictionary(uniqueKeysWithValues: recount.cells.map { ($0.id, $0.isIncluded) })
         analysis = recount
         undoStack.removeAll()
         redoStack.removeAll()
@@ -252,10 +296,64 @@ public final class AppState: ObservableObject {
         analysis = current
     }
 
+    // MARK: - Replicate Pool & Non-Destructive Diameter Gate
+
+    public func addCurrentToPool() {
+        guard let current = analysis else { return }
+        let idx = replicatePool.count + 1
+        let label = "\(sampleName) #\(idx)"
+        replicatePool.append(
+            ReplicatePoolEntry(label: label, summary: current.summary, showsViability: current.showsViability)
+        )
+    }
+
+    public func removePoolEntry(id: UUID) {
+        replicatePool.removeAll { $0.id == id }
+    }
+
+    public func clearPool() {
+        replicatePool.removeAll()
+    }
+
+    public func applyDiameterGate(minUm: Double?, maxUm: Double?) {
+        guard var current = analysis else { return }
+        if baseIncludedByID.isEmpty {
+            baseIncludedByID = Dictionary(uniqueKeysWithValues: current.cells.map { ($0.id, $0.isIncluded) })
+        }
+        diameterGateMinUm = minUm
+        diameterGateMaxUm = maxUm
+        recompute(&current)
+        analysis = current
+    }
+
+    public func resetDiameterGate() {
+        applyDiameterGate(minUm: nil, maxUm: nil)
+    }
+
     private func recompute(_ current: inout AnalysisResult) {
         let doubts = current.verdicts.filter(\.withholdsVolumes)
         // Also takes into account what the photo showed besides the cells, such as crowding.
         current.recount()
+        // Snapshot grid-included flags and apply optional post-count diameter gate non-destructively.
+        for cell in current.cells where baseIncludedByID[cell.id] == nil {
+            baseIncludedByID[cell.id] = cell.isIncluded
+        }
+        if diameterGateMinUm != nil || diameterGateMaxUm != nil {
+            var filteredCells = current.cells
+            for i in filteredCells.indices {
+                let gridIn = filteredCells[i].isIncluded
+                let d = filteredCells[i].diameterUm
+                let passMin = diameterGateMinUm.map { d >= $0 - 1e-9 } ?? true
+                let passMax = diameterGateMaxUm.map { d <= $0 + 1e-9 } ?? true
+                filteredCells[i].isIncluded = gridIn && passMin && passMax
+            }
+            let gatedOnly = filteredCells.filter(\.isIncluded)
+            var gated = current
+            gated.cells = gatedOnly
+            gated.recount()
+            current.cells = filteredCells
+            current.summary = gated.summary
+        }
         if current.verdicts.filter(\.withholdsVolumes) != doubts { usesVolumesAnyway = false }
     }
 }

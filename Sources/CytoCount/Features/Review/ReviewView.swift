@@ -3,6 +3,7 @@ import SwiftUI
 
 private enum ReviewTool: String, CaseIterable, Identifiable {
     case toggle
+    case inspect
     case addLive
     case addDead
     case lasso
@@ -11,6 +12,7 @@ private enum ReviewTool: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .toggle: return "Toggle"
+        case .inspect: return "Why?"
         case .addLive: return "+ Live"
         case .addDead: return "+ Dead"
         case .lasso: return "Erase"
@@ -19,6 +21,7 @@ private enum ReviewTool: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .toggle: return "hand.tap"
+        case .inspect: return "questionmark.circle"
         case .addLive: return "plus.circle.fill"
         case .addDead: return "minus.circle.fill"
         case .lasso: return "scissors"
@@ -27,7 +30,7 @@ private enum ReviewTool: String, CaseIterable, Identifiable {
 
     /// Without a viability there is no live or dead to choose, only what to count.
     static func tools(for analysis: AnalysisResult) -> [ReviewTool] {
-        analysis.showsViability ? allCases : [.addLive, .lasso]
+        analysis.showsViability ? allCases : [.inspect, .addLive, .lasso]
     }
 }
 
@@ -43,8 +46,10 @@ struct ReviewView: View {
     @State private var panOffset: CGSize = .zero
     @State private var lastPan: CGSize = .zero
     @State private var lassoPoints: [CGPoint] = []
+    @State private var dragStartTime: Date?
     @State private var showResultsSheet = false
     @State private var showsCalibration = false
+    @State private var inspectedCell: DetectedCell?
 
     /// Nil when the chosen tool does not apply to this result. Taps then do nothing until another one is chosen.
     private var activeTool: ReviewTool? {
@@ -179,6 +184,7 @@ struct ReviewView: View {
                         .simultaneousGesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { val in
+                                    if dragStartTime == nil { dragStartTime = val.time }
                                     let localPt = unproject(val.location, containerSize: geo.size)
                                     if activeTool == .lasso {
                                         lassoPoints.append(localPt)
@@ -187,6 +193,8 @@ struct ReviewView: View {
                                     }
                                 }
                                 .onEnded { val in
+                                    let elapsed = dragStartTime.map { val.time.timeIntervalSince($0) } ?? 0
+                                    dragStartTime = nil
                                     let dist = hypot(val.translation.width, val.translation.height)
                                     if activeTool == .lasso {
                                         handleLassoEnd(fit: fit, imageSize: image.size, analysis: analysis)
@@ -196,7 +204,13 @@ struct ReviewView: View {
                                         // Taps on the black bars around the image are ignored.
                                         if let imgPt = ImageBridge.imagePoint(fromView: localPt, fit: fit, imageSize: image.size) {
                                             let pxPerPoint = image.size.width / max(fit.width, 1) / zoomScale
-                                            handleTap(at: imgPt, hitRadiusPx: Self.hitRadiusPoints * pxPerPoint, analysis: analysis)
+                                            if elapsed >= 0.45,
+                                               let hit = ImageBridge.nearestCell(to: imgPt, in: analysis.cells, minRadiusPx: Self.hitRadiusPoints * pxPerPoint) {
+                                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                                inspectedCell = hit
+                                            } else {
+                                                handleTap(at: imgPt, hitRadiusPx: Self.hitRadiusPoints * pxPerPoint, analysis: analysis)
+                                            }
                                         }
                                     } else {
                                         lastPan = panOffset
@@ -316,6 +330,24 @@ struct ReviewView: View {
                 ResultsView()
             }
         }
+        .sheet(item: $inspectedCell) { cell in
+            if let analysis = appState.analysis {
+                CellInspectorSheet(
+                    cell: cell,
+                    showsViability: analysis.showsViability,
+                    scaleEstimated: analysis.calibration.scaleEstimated,
+                    onFlip: {
+                        appState.toggleCell(cell.id)
+                        inspectedCell = nil
+                    },
+                    onDelete: {
+                        appState.removeCells(ids: [cell.id])
+                        inspectedCell = nil
+                    }
+                )
+                .presentationDetents([.medium])
+            }
+        }
     }
 
     private func unproject(_ viewPoint: CGPoint, containerSize: CGSize) -> CGPoint {
@@ -335,6 +367,11 @@ struct ReviewView: View {
             if let hit = ImageBridge.nearestCell(to: imgPt, in: analysis.cells, minRadiusPx: hitRadiusPx) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 appState.toggleCell(hit.id)
+            }
+        case .inspect:
+            if let hit = ImageBridge.nearestCell(to: imgPt, in: analysis.cells, minRadiusPx: hitRadiusPx) {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                inspectedCell = hit
             }
         case .addLive:
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -365,6 +402,84 @@ struct ReviewView: View {
         if !ids.isEmpty {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             appState.removeCells(ids: ids)
+        }
+    }
+}
+
+private struct CellInspectorSheet: View {
+    @ObservedObject private var theme = ThemeManager.shared
+    let cell: DetectedCell
+    let showsViability: Bool
+    let scaleEstimated: Bool
+    let onFlip: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        let p = theme.palette
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("Cell #\(cell.id)")
+                        .font(.headline.monospaced())
+                    Spacer()
+                    Text(!cell.isIncluded ? "Excluded" : !showsViability ? "Counted" : cell.isLive ? "Live" : "Dead (Trypan Blue)")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background((!showsViability ? p.accent : cell.isLive ? p.live : p.dead).opacity(0.18))
+                        .foregroundColor(!showsViability ? p.accent : cell.isLive ? p.live : p.dead)
+                        .clipShape(Capsule())
+                }
+
+                VStack(spacing: 8) {
+                    inspectorRow("Diameter", String(format: "%.1f µm%@", cell.diameterUm, scaleEstimated ? " (est)" : ""))
+                    inspectorRow("Core contrast", String(format: "%+.3f", cell.coreContrast))
+                    inspectorRow("CIE Lab b* (blueness)", String(format: "%.2f", cell.labB))
+                    inspectorRow("Circularity / Solidity", String(format: "%.2f / %.2f", cell.circularity, cell.solidity))
+                    inspectorRow("Confidence", String(format: "%.0f%%", cell.confidence * 100))
+                    inspectorRow("Origin", cell.isManual ? "Manual edit" : cell.wasClumpSplit ? "Clump split" : "Single detection")
+                }
+                .padding(12)
+                .background(p.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(p.border, lineWidth: 1))
+
+                HStack(spacing: 12) {
+                    if showsViability {
+                        Button(action: onFlip) {
+                            Label(cell.isLive ? "Flip to Dead" : "Flip to Live", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(p.accent)
+                                .foregroundColor(p.accentContrast)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                    Button(role: .destructive, action: onDelete) {
+                        Label("Delete", systemImage: "trash")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(p.dead.opacity(0.18))
+                            .foregroundColor(p.dead)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+                Spacer()
+            }
+            .padding()
+            .background(p.background.ignoresSafeArea())
+            .navigationTitle("Why was this called?")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private func inspectorRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).font(.caption).foregroundColor(theme.palette.textSecondary)
+            Spacer()
+            Text(value).font(.system(.caption, design: .monospaced).weight(.semibold))
         }
     }
 }

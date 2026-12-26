@@ -81,12 +81,12 @@ for await (const line of rl) {
     cells,
     total_count: cells.length,
     included_total: summary.included_total ?? cells.length,
-    viability_percent: summary.viability_percent ?? 0.0,
+    viability_percent: summary.viability_percent ?? null,
     viability_available: summary.viability_available !== false,
     qc_status: quality.qc_status || "pass",
     focus_score: quality.focus_score ?? 0.0,
     range_status: summary.range_status || summary.density_status || "optimal",
-    warnings: [...(quality.warnings || []), ...(summary.warnings || [])],
+    warnings: [...new Set([...(quality.warnings || []), ...(summary.warnings || [])])],
     elapsed_ms: Math.round(dt * 10) / 10,
   }) + "\n");
 }
@@ -215,7 +215,7 @@ def _run_swift_engine(
             ],
             "total_count": len(cells),
             "included_total": summary.get("included_total", len(cells)),
-            "viability_percent": summary.get("viability_percent", 0.0),
+            "viability_percent": summary.get("viability_percent"),
             "viability_available": summary.get("viability_available", True),
             "qc_status": quality.get("qc_status", "pass"),
             "focus_score": quality.get("focus_score", 0.0),

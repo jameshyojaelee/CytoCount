@@ -5,7 +5,9 @@
  */
 
 /** Version written into results and exports. Same number as in pyproject.toml. */
-export const ENGINE_VERSION = "2.8.0";
+import { filterBokehCells } from "./bokeh-refiner.js";
+
+export const ENGINE_VERSION = "2.9.0";
 
 // The constants below, down to CELL_PROFILES, are those of contract/spec.json, which all engines share.
 
@@ -158,6 +160,7 @@ export function defaultParams(overrides = {}) {
     expected_diameter_um: 14.0,
     stain_semantics: "trypan_live_dead", // or "stained_is_target", as for nuclei: all are counted, without viability
     viability_applicable: true,
+    enable_bokeh_filter: false, // optional on-device lightweight ML bokeh refiner
     use_coarse_log: true, // large cells are searched for at half the resolution
     ...overrides,
   };
@@ -3361,7 +3364,7 @@ function validateCandidate(cand, { luma, darkCombined, blueNoise, bgMed, prep, g
     // eyepiece, where a line is seen on one side only and its dimming is less certain.
     const rim = prep.fovCircle;
     const nearRim = rim ? rim.r - Math.hypot(cx - rim.cx, cy - rim.cy) < Math.max(16, Math.min(80, 3 * maxR)) : prep.vignetteDetected;
-    if (onLine && rW < 3.0 && coreContrast < (nearRim ? 0.24 : 0.16)) return null;
+    if (onLine && rW < 3.0 && coreContrast < (nearRim || (rim && rW < 2.0) ? 0.24 : 0.16)) return null;
     const secThresh = coreLuma - Math.max(0.065 * sensScale, noiseSigma * 2.3);
     const wideThresh = Math.min(secThresh, bgMed - Math.max(0.04, noiseSigma * 1.8));
     let darkSec = 0, wideDarkSec = 0;
@@ -4334,11 +4337,17 @@ export function finalizeDetection(s1, s2, userParams = {}, returnDebug = false) 
   const prep = { ...s1.prep }, grid = { ...s1.grid, calibration: structuredClone(s1.grid.calibration) };
 
   const t2 = performance.now();
-  const { cells, doubts, isTooSmall, blobShare } = detectCells(s1, s2, used);
+  const { cells: detectedCells, doubts, isTooSmall, blobShare } = detectCells(s1, s2, used);
+  let cells = detectedCells;
   const debugLayers = {};
   if (returnDebug) for (const name of DEBUG_LAYER_NAMES) { const layer = buildDebugLayer(s1, s2, name); if (layer) debugLayers[name] = layer; }
   const tDet = performance.now() - t2;
   if (crop) restoreFrame(crop, prep, { cells, calibration: grid.calibration }, width, height);
+  if (params.enable_bokeh_filter && cells.length) {
+    const filtered = filterBokehCells(cells);
+    cells = filtered.cells;
+    cells.forEach((c, idx) => { c.id = idx + 1; });
+  }
   const cal = grid.calibration;
   // A few blue cells on a neutral background barely move the percentile, but they do prove color.
   cal.is_grayscale = prep.isGrayscale && cells.every((c) => c.is_live);

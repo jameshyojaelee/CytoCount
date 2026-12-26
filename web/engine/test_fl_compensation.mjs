@@ -887,4 +887,33 @@ test("A guessed image scale is always announced", () => {
   assert.ok(scoreField(f, { px_per_micron: null }).r.warnings.includes(message));
 });
 
+test("AO/PI dual-fluorescence mode excludes 100% of anucleate RBCs and handles PI FRET quenching", () => {
+  const { data } = runFluorescenceTask("aopi_demo", { params: {} });
+  const r = data.result;
+  const aopi = r.summary.fluorescence.aopi;
+  assert.ok(aopi && aopi.enabled, "expected aopi summary block");
+  assert.equal(r.summary.fluorescence.assay_mode, "aopi");
+  assert.equal(aopi.live_nucleated, r.demo_meta.gt_live_nucleated);
+  assert.equal(aopi.dead_nucleated, r.demo_meta.gt_dead_nucleated);
+  assert.equal(aopi.total_nucleated, r.demo_meta.gt_nucleated);
+  assert.equal(aopi.rbc_or_unlabeled_ignored, r.demo_meta.gt_rbc);
+  assert.ok(aopi.pi_only_quenched_dead >= 10, "expected PI-only FRET-quenched dead nucleated cells");
+  assert.ok(aopi.double_positive_dead >= 10, "expected AO+PI+ dead nucleated cells");
+  approxEqual(aopi.viability_percent, r.demo_meta.gt_viability_percent, 0.05, "AO/PI viability");
+  assert.equal(r.summary.included_total, aopi.total_nucleated);
+  assert.equal(r.summary.viability_percent, aopi.viability_percent);
+  assert.ok(r.summary.viability_ci95_low < aopi.viability_percent && r.summary.viability_ci95_high > aopi.viability_percent);
+  assert.ok(r.summary.concentration_per_ml > 0 && r.summary.concentration_ci95_low < r.summary.concentration_per_ml);
+
+  // Raising PI threshold above all signals turns dead cells into live (for AO+ ones) dynamically
+  const origPiThr = r.summary.fluorescence.thresholds.PI;
+  r.summary.fluorescence.thresholds.PI = 1e6;
+  refreshFluorescence(r.summary, r.cells);
+  assert.equal(r.summary.fluorescence.aopi.dead_nucleated, 0);
+  assert.equal(r.summary.viability_percent, 100);
+  r.summary.fluorescence.thresholds.PI = origPiThr;
+  refreshFluorescence(r.summary, r.cells);
+  assert.equal(r.summary.fluorescence.aopi.dead_nucleated, r.demo_meta.gt_dead_nucleated);
+});
+
 console.log(`\nAll ${passed} JS tests passed.`);

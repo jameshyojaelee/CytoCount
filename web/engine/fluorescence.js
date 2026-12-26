@@ -14,6 +14,18 @@ export const FL_CHANNELS = [
   { key: "CFP", label: "CFP / DAPI", color: [50, 173, 230] },
 ];
 
+export const AOPI_CHANNELS = [
+  { key: "AO", label: "AO (Nucleated Green)", color: [48, 209, 88] },
+  { key: "PI", label: "PI (Dead Red)", color: [255, 69, 58] },
+];
+
+export const ALL_FL_CHANNELS = [...FL_CHANNELS, ...AOPI_CHANNELS];
+
+export function channelColorRGB(key) {
+  const found = ALL_FL_CHANNELS.find((c) => c.key === key);
+  return found ? found.color : [180, 180, 180];
+}
+
 /**
  * Countess 3 full frame. The instrument's own CSVs report count / concentration = 0.3823 µL per frame
  * (identical in the three runs checked); at 0.1 mm depth that is 3.823 mm², i.e. 1.148 px/µm.
@@ -90,9 +102,88 @@ export function defaultFluorescenceParams(overrides = {}) {
     threshold_k: 4,        // auto threshold in units of camera noise, as in fluorescence.py
     px_per_micron: null,   // working-resolution scale; null = unknown
     thresholds: {},        // manual overrides, e.g. { GFP: 12.5 }
+    assay_mode: "standard", // "standard" or "aopi" (Acridine Orange / Propidium Iodide nucleated viability)
     detection_max_dim: 1200,
     ...overrides,
   });
+}
+
+/** Resolve AO (green) and PI (red) channel keys when AO/PI mode is active, or null otherwise. */
+export function resolveAOPIChannels(channelKeys, assayMode = "standard") {
+  const keys = Array.isArray(channelKeys) ? channelKeys : [];
+  if (keys.includes("AO") && keys.includes("PI")) return { aoKey: "AO", piKey: "PI" };
+  if (assayMode === "aopi") {
+    const aoKey = keys.find((k) => k === "AO" || k === "GFP") || null;
+    const piKey = keys.find((k) => k === "PI" || k === "RFP") || null;
+    if (aoKey && piKey) return { aoKey, piKey };
+  }
+  return null;
+}
+
+/**
+ * AO/PI dual-fluorescence nucleated viability:
+ * - Dead nucleated = PI+ (whether AO+ or AO-, accounting for PI FRET quenching of AO)
+ * - Live nucleated = AO+ && !PI+
+ * - Anucleate RBCs / platelets / debris = AO- && PI- (excluded from nucleated counts and viability)
+ */
+export function computeAOPIViability(cells, thresholds, perMlPerCell = 0, { aoKey = "AO", piKey = "PI", scaleKnown = true } = {}) {
+  const included = cells.filter((c) => c.is_included !== false);
+  let liveNucleated = 0;
+  let deadNucleated = 0;
+  let anucleateIgnored = 0;
+  let doublePositiveDead = 0;
+  let piOnlyQuenchedDead = 0;
+
+  const tAO = thresholds[aoKey];
+  const tPI = thresholds[piKey];
+  for (const c of cells) {
+    const aoPos = (c.fl?.[aoKey] ?? -Infinity) >= tAO;
+    const piPos = (c.fl?.[piKey] ?? -Infinity) >= tPI;
+    if (piPos) {
+      c.aopi_class = "dead";
+      c.is_live = false;
+      if (c.is_included !== false) {
+        deadNucleated++;
+        if (aoPos) doublePositiveDead++;
+        else piOnlyQuenchedDead++;
+      }
+    } else if (aoPos) {
+      c.aopi_class = "live";
+      c.is_live = true;
+      if (c.is_included !== false) liveNucleated++;
+    } else {
+      c.aopi_class = "anucleate";
+      c.is_live = false;
+      if (c.is_included !== false) anucleateIgnored++;
+    }
+  }
+
+  const totalNucleated = liveNucleated + deadNucleated;
+  const viability = totalNucleated > 0 ? round((100 * liveNucleated) / totalNucleated, 2) : null;
+  const viabCi = wilsonPercentCi95(liveNucleated, totalNucleated);
+  const [ciLowN, ciHighN] = poissonGarwood95(totalNucleated);
+  const factor = scaleKnown && perMlPerCell > 0 ? perMlPerCell : 0;
+
+  return {
+    enabled: true,
+    ao_channel: aoKey,
+    pi_channel: piKey,
+    live_nucleated: liveNucleated,
+    dead_nucleated: deadNucleated,
+    total_nucleated: totalNucleated,
+    double_positive_dead: doublePositiveDead,
+    pi_only_quenched_dead: piOnlyQuenchedDead,
+    rbc_or_unlabeled_ignored: anucleateIgnored,
+    bf_objects_total: included.length,
+    viability_percent: viability,
+    viability_ci95_low: viabCi.low,
+    viability_ci95_high: viabCi.high,
+    nucleated_concentration_per_ml: round(totalNucleated * factor, 1),
+    nucleated_concentration_ci95_low: round(ciLowN * factor, 1),
+    nucleated_concentration_ci95_high: round(ciHighN * factor, 1),
+    live_nucleated_concentration_per_ml: round(liveNucleated * factor, 1),
+    dead_nucleated_concentration_per_ml: round(deadNucleated * factor, 1),
+  };
 }
 
 // ---------- Small helpers ----------
@@ -791,9 +882,11 @@ export function runFluorescenceJob({ bf, channels, width, height, params }) {
   if (diag.unexplained_pct !== null || base.summary.unexplained_pct === undefined) base.summary.unexplained_pct = diag.unexplained_pct;
   base.summary.warning_codes = [...diag.warning_codes];
 
+  const aopiPair = resolveAOPIChannels(channels.map((c) => c.key), p.assay_mode);
   base.summary.fluorescence = {
     has_brightfield: !!bf,
     scale_known: scaleKnown,
+    assay_mode: aopiPair ? "aopi" : "standard",
     channels: channels.map((c) => c.key),
     thresholds: fl.thresholds,
     info: fl.info,
@@ -802,6 +895,7 @@ export function runFluorescenceJob({ bf, channels, width, height, params }) {
     by_channel: fl.channels,
     coexpression: fl.coexpression,
     negative: fl.negative,
+    aopi: null,
     range_status: diag.range_status,
     range_reason: diag.range_reason,
     unexplained_pct: diag.unexplained_pct,
@@ -849,6 +943,12 @@ function countLabeled(summary, n) {
 export function refreshFluorescence(summary, cells, { histograms = false } = {}) {
   const f = summary.fluorescence;
   const labeledOnly = f.has_brightfield === false;
+  const area = Number(summary.counted_area_mm2) || 0;
+  const depth = Number(summary.chamber_depth_mm) || 0;
+  const dilution = Number(summary.dilution_factor) || 1;
+  const sq = Math.max(1, Number(summary.squares_counted) || 1);
+  const perMlPerCell = area > 0 && depth > 0 ? (1000 * dilution) / (area * depth) : 0;
+
   if (labeledOnly) countLabeled(summary, gateCells(cells, f.thresholds, 0, { labeledOnly }).total);
   const g = gateCells(cells, f.thresholds, f.scale_known ? summary.concentration_per_ml : 0, { labeledOnly });
   if (!f.scale_known) {
@@ -861,6 +961,39 @@ export function refreshFluorescence(summary, cells, { histograms = false } = {})
   f.by_channel = g.channels;
   f.coexpression = g.coexpression;
   f.negative = g.negative;
+
+  const aopiPair = resolveAOPIChannels(f.channels, f.assay_mode);
+  if (aopiPair) {
+    f.assay_mode = "aopi";
+    const aopi = computeAOPIViability(cells, f.thresholds, perMlPerCell, {
+      aoKey: aopiPair.aoKey,
+      piKey: aopiPair.piKey,
+      scaleKnown: f.scale_known !== false,
+    });
+    f.aopi = aopi;
+    // Feed exact nucleated concentration and viability into the unified summary & calculators
+    Object.assign(summary, {
+      live_count: aopi.live_nucleated,
+      dead_count: aopi.dead_nucleated,
+      total_count: aopi.total_nucleated,
+      included_live: aopi.live_nucleated,
+      included_dead: aopi.dead_nucleated,
+      included_total: aopi.total_nucleated,
+      viability_percent: aopi.viability_percent,
+      viability_ci95_low: aopi.viability_ci95_low,
+      viability_ci95_high: aopi.viability_ci95_high,
+      viability_available: aopi.total_nucleated > 0,
+      viability_applicable: true,
+      concentration_per_ml: aopi.nucleated_concentration_per_ml,
+      concentration_ci95_low: aopi.nucleated_concentration_ci95_low,
+      concentration_ci95_high: aopi.nucleated_concentration_ci95_high,
+      mean_per_large_square: f.scale_known ? round(aopi.total_nucleated / sq, 2) : 0,
+      poisson_cv_percent: aopi.total_nucleated > 0 ? round(100 / Math.sqrt(aopi.total_nucleated), 2) : 0,
+    });
+  } else {
+    f.aopi = null;
+  }
+
   if (histograms) for (const key of f.channels) f.info[key].histogram = intensityHistogram(cells, key, f.info[key].auto_threshold);
   return summary;
 }
@@ -938,9 +1071,127 @@ export function generateSyntheticFluorescenceDemo({ width = 1200, height = 900, 
   };
 }
 
+/**
+ * Synthetic PBMC + RBC AO/PI dual-fluorescence slide:
+ * 120 nucleated PBMCs (80% viable: 96 AO+ PI- live, 12 AO+ PI+ dead, 12 AO- PI+ FRET-quenched dead)
+ * plus 60 unstained anucleate RBCs (AO- PI-) visible in brightfield that AO/PI must ignore.
+ */
+export function generateSyntheticAOPIDemo({
+  width = 1200,
+  height = 900,
+  nucleatedCount = 120,
+  rbcCount = 60,
+  viabilityFraction = 0.8,
+  seed = 19,
+} = {}) {
+  let state = seed >>> 0;
+  const rand = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const normal = () => Math.sqrt(-2 * Math.log(Math.max(1e-12, 1 - rand()))) * Math.cos(2 * Math.PI * rand());
+  const ppm = 0.85;
+  const w = width, h = height;
+  const totalTarget = nucleatedCount + rbcCount;
+  const cells = [];
+
+  for (let tries = 0; cells.length < totalTarget && tries < totalTarget * 250; tries++) {
+    const isNucleated = cells.length < nucleatedCount;
+    // PBMCs: 70% ~8.5 um lymphocytes + 30% ~13.5 um monocytes; RBCs: ~7.0 um anucleate discs
+    const isMonocyte = isNucleated && rand() < 0.3;
+    const diamUm = isNucleated
+      ? (isMonocyte ? Math.max(11, Math.min(16, 13.5 + 1.0 * normal())) : Math.max(7.2, Math.min(10.5, 8.8 + 0.7 * normal())))
+      : Math.max(6.2, Math.min(8.2, 7.2 + 0.4 * normal()));
+    const r = 0.5 * diamUm * ppm;
+    const x = 18 + rand() * (w - 36), y = 18 + rand() * (h - 36);
+    if (cells.every((c) => Math.hypot(c.x - x, c.y - y) > (c.radius_px + r) * 1.28)) {
+      cells.push({ x, y, radius_px: r, diameter_um: diamUm, isNucleated });
+    }
+  }
+
+  const nucleated = cells.filter((c) => c.isNucleated);
+  const nLive = Math.round(nucleated.length * viabilityFraction);
+  const nDead = nucleated.length - nLive;
+  const nQuenchedDead = Math.floor(nDead / 2);
+
+  nucleated.forEach((c, i) => {
+    if (i < nLive) {
+      c.aopi_gt = "live";
+      c.aoAmp = Math.min(195, 92 * Math.exp(0.28 * normal()));
+      c.piAmp = 0.6 + 0.5 * rand();
+    } else if (i < nLive + nQuenchedDead) {
+      // PI FRET quenches AO in membrane-compromised dead cells
+      c.aopi_gt = "dead";
+      c.aoAmp = 1.0 + 0.6 * rand();
+      c.piAmp = Math.min(200, 105 * Math.exp(0.28 * normal()));
+    } else {
+      c.aopi_gt = "dead";
+      c.aoAmp = Math.min(165, 58 * Math.exp(0.25 * normal()));
+      c.piAmp = Math.min(200, 96 * Math.exp(0.28 * normal()));
+    }
+  });
+  for (const c of cells) {
+    if (!c.isNucleated) {
+      c.aopi_gt = "anucleate";
+      c.aoAmp = 0.7 + 0.5 * rand();
+      c.piAmp = 0.5 + 0.4 * rand();
+    }
+  }
+
+  const planes = { bf: new Float32Array(w * h), AO: new Float32Array(w * h), PI: new Float32Array(w * h) };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const u = x / w - 0.5, v = y / h - 0.5, i = y * w + x;
+      planes.bf[i] = 136 + 8 * u - 14 * (u * u + v * v);
+      planes.AO[i] = 18 + 4 * u - 8 * (u * u + v * v);
+      planes.PI[i] = 14 - 3 * u - 6 * (u * u + v * v);
+    }
+  }
+  for (const c of cells) {
+    const reach = Math.ceil(c.radius_px * 2.5);
+    const y0 = Math.max(0, Math.floor(c.y - reach)), y1 = Math.min(h - 1, Math.ceil(c.y + reach));
+    const x0 = Math.max(0, Math.floor(c.x - reach)), x1 = Math.min(w - 1, Math.ceil(c.x + reach));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const d = Math.hypot(x - c.x, y - c.y) / c.radius_px, i = y * w + x;
+        planes.bf[i] += 58 * Math.exp(-((d / 0.52) ** 2)) - 84 * Math.exp(-(((d - 0.92) / 0.2) ** 2));
+        const body = 1 / (1 + Math.exp((d - 0.9) * 9)) + 0.04 * Math.exp(-((d / 1.5) ** 2));
+        planes.AO[i] += c.aoAmp * body;
+        planes.PI[i] += c.piAmp * body;
+      }
+    }
+  }
+  const finish = (plane, noise) => {
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0, p = 0; i < plane.length; i++, p += 4) {
+      rgba[p] = rgba[p + 1] = rgba[p + 2] = plane[i] + noise * normal();
+      rgba[p + 3] = 255;
+    }
+    return rgba;
+  };
+  return {
+    width: w,
+    height: h,
+    px_per_micron: ppm,
+    bf: finish(planes.bf, 1.8),
+    channels: { AO: finish(planes.AO, 1.5), PI: finish(planes.PI, 1.4) },
+    ground_truth: cells,
+    meta: {
+      gt_nucleated: nucleated.length,
+      gt_live_nucleated: nLive,
+      gt_dead_nucleated: nDead,
+      gt_rbc: cells.length - nucleated.length,
+      gt_viability_percent: round((100 * nLive) / Math.max(1, nucleated.length), 2),
+    },
+  };
+}
+
 // ---------- Tasks shared by worker.js and the main-thread fallback ----------
 
-export const FLUORESCENCE_TASKS = new Set(["decode_tiff", "fluorescence", "fluorescence_demo"]);
+export const FLUORESCENCE_TASKS = new Set(["decode_tiff", "fluorescence", "fluorescence_demo", "aopi_demo"]);
 
 /** Run one task. Returns { data, transfer } where transfer lists the buffers that may be moved. */
 export function runFluorescenceTask(type, payload) {
@@ -967,6 +1218,29 @@ export function runFluorescenceTask(type, payload) {
     const data = runFluorescenceJob({
       bf: { rgba: d.bf }, channels, width: d.width, height: d.height,
       params: { ...payload.params, px_per_micron: d.px_per_micron, grid_mode: "free_fov", thresholds: {} },
+    });
+    data.result.demo_meta = d.meta;
+    data.images = { bf: d.bf, channels, width: d.width, height: d.height, pxPerUm: d.px_per_micron };
+    return { data, transfer: [d.bf.buffer, ...channels.map((c) => c.data.buffer), ...Object.values(data.signals).map((x) => x.buffer)] };
+  }
+  if (type === "aopi_demo") {
+    const d = generateSyntheticAOPIDemo();
+    const channels = Object.entries(d.channels).map(([key, rgba]) => ({ key, data: planeFromRGBA(rgba), white: 255 }));
+    const data = runFluorescenceJob({
+      bf: { rgba: d.bf },
+      channels,
+      width: d.width,
+      height: d.height,
+      params: {
+        ...payload.params,
+        assay_mode: "aopi",
+        cell_profile: "pbmc_mixed",
+        min_cell_diameter_um: 5.0,
+        max_cell_diameter_um: 22.0,
+        px_per_micron: d.px_per_micron,
+        grid_mode: "free_fov",
+        thresholds: {},
+      },
     });
     data.result.demo_meta = d.meta;
     data.images = { bf: d.bf, channels, width: d.width, height: d.height, pxPerUm: d.px_per_micron };

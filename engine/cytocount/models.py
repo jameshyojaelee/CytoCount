@@ -239,6 +239,7 @@ class DetectionParams:
     expected_diameter_um: float = 14.0
     stain_semantics: str = "trypan_live_dead"  # "trypan_live_dead" | "stained_is_target"
     viability_applicable: bool = True
+    enable_bokeh_filter: bool = False  # Optional on-device ML refiner (bokeh-mlp-v1)
 
     def __post_init__(self) -> None:
         self._validate()

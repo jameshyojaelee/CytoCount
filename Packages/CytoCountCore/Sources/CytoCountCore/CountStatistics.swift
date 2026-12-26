@@ -4,7 +4,7 @@ import Foundation
 public enum CytoCountEngine {
     public static let name = "swift"
     /// Same number as in `project.yml`, `pyproject.toml` and the Python package.
-    public static let version = "2.8.0"
+    public static let version = "2.9.0"
 }
 
 /// Exact 95% intervals for counts and shares, unrounded. The formulas are those of `contract/math/math_vectors.json`.

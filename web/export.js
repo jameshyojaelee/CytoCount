@@ -7,7 +7,7 @@ import { isCompensated } from "./db.js";
 
 /** Written into exports, so a number can be traced to the engine that made it. Same version as in pyproject.toml. */
 export const ENGINE_NAME = "js";
-export const ENGINE_VERSION = "2.8.0";
+export const ENGINE_VERSION = "2.9.0";
 
 const NUMERIC = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 
@@ -644,7 +644,7 @@ export const replicateNotes = (reps) =>
 
 // ---------- Fluorescence ----------
 
-const CHANNEL_COLORS = { GFP: "#30d158", RFP: "#ff453a", CFP: "#32ade6" };
+const CHANNEL_COLORS = { GFP: "#30d158", RFP: "#ff453a", CFP: "#32ade6", AO: "#30d158", PI: "#ff453a" };
 const comboLabel = (f, c) => (f.channels.length === 2 ? "Double+" : c.label);
 
 /**
@@ -663,7 +663,7 @@ export function drawFluorescenceRings(ctx, analysis, { lineWidth = 2, showNegati
     const n = Math.max(1, pos.length);
     for (let i = 0; i < n; i++) {
       const from = -Math.PI / 2 + (i * 2 * Math.PI) / n;
-      ctx.strokeStyle = pos.length ? CHANNEL_COLORS[pos[i]] : "rgba(152, 152, 157, 0.75)";
+      ctx.strokeStyle = pos.length ? (CHANNEL_COLORS[pos[i]] || "#a3a3a3") : "rgba(152, 152, 157, 0.75)";
       ctx.beginPath();
       ctx.arc(c.x, c.y, r, from, from + (2 * Math.PI) / n);
       ctx.stroke();

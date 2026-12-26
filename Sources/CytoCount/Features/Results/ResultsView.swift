@@ -16,12 +16,31 @@ struct ResultsView: View {
     @State private var isExporting = false
     @State private var actionError: String?
 
-    // Seeding calculator inputs
+    // Calculator tab + inputs (Plating | Resuspension | 10x Chromium)
+    private enum CalcTab: String, CaseIterable, Identifiable {
+        case plating = "Plating"
+        case resuspension = "Resuspend"
+        case chromium = "10x"
+        var id: String { rawValue }
+    }
+
+    @State private var calcTab: CalcTab = .plating
     @State private var targetCellsPerWell: Double = 200_000
     @State private var numWells: Int = 6
     @State private var volumePerWellML: Double = 2.0
     @State private var overagePercent: Double = 10.0
     @State private var viableOnly: Bool = true
+
+    // Resuspension inputs
+    @State private var currentVolumeML: Double = 2.0
+    @State private var targetConcPerML: Double = 1_000_000
+    @State private var vialVolumeML: Double = 1.0
+    @State private var pelletDeadVolUL: Double = 30.0
+
+    // 10x Chromium inputs
+    @State private var chromiumPreset: LabMath.ChromiumPreset = .v3_1
+    @State private var targetRecovery: Int = 10_000
+    @State private var stockVolumeUL: Double = 1000.0
 
     @State private var exportedFile: ExportedFile?
     @State private var showsCalibration = false
@@ -158,6 +177,10 @@ struct ResultsView: View {
                         }
                     }
 
+                    replicatePoolCard(analysis)
+
+                    diameterGateCard(analysis)
+
                     // Quality Control Card
                     LabCard {
                         VStack(alignment: .leading, spacing: 8) {
@@ -253,24 +276,219 @@ struct ResultsView: View {
         }
     }
 
-    /// Pipetting volumes. When the concentration is in doubt they stay hidden until the user asks for them.
-    private func seedingCard(_ analysis: AnalysisResult) -> some View {
+    /// Active multi-square replicate pool feeding directly into Plating, Resuspension & 10x Chromium calculators.
+    private func replicatePoolCard(_ analysis: AnalysisResult) -> some View {
         let p = theme.palette
-        let s = analysis.summary
-        let showsViability = analysis.showsViability
-        let plan = CountingEngine.seedingPlan(
-            concentrationPerML: s.concentrationPerML,
-            targetCellsPerWell: targetCellsPerWell,
-            numWells: numWells,
-            volumePerWellML: volumePerWellML,
-            overagePercent: overagePercent,
-            useLiveOnly: viableOnly && showsViability,
-            viabilityPercent: s.viabilityPercent
-        )
         return LabCard {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Seeding & Passaging Calculator")
-                    .font(.subheadline.weight(.semibold))
+                HStack {
+                    Text("Replicate Pool (\(appState.replicatePool.count))")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button {
+                        appState.addCurrentToPool()
+                    } label: {
+                        Label("Add Photo", systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if !appState.replicatePool.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(appState.replicatePool) { entry in
+                                HStack(spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(entry.label).font(.caption2.weight(.semibold))
+                                        Text("\(entry.summary.includedTotal) cells · \(ScientificFormatter.concentration(entry.summary.concentrationPerML))")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(p.textSecondary)
+                                    }
+                                    Button {
+                                        appState.removePoolEntry(id: entry.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundColor(p.textSecondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(p.elevated)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+
+                    if let pool = appState.pooledSummary {
+                        VStack(spacing: 6) {
+                            QCMetricRow(label: "Pooled Mean", value: "\(ScientificFormatter.concentration(pool.meanConcentrationPerML))/mL")
+                            if let cv = pool.cvPercent {
+                                QCMetricRow(label: "Between-Photo CV", value: String(format: "%.1f%%", cv))
+                            }
+                            if let viab = pool.viabilityPercent {
+                                QCMetricRow(label: "Pooled Viability", value: String(format: "%.1f%%", viab))
+                            }
+                        }
+                        HStack {
+                            Toggle("Feed pooled mean to recipes", isOn: $appState.usePoolForCalculators)
+                                .font(.caption)
+                            Button("Clear", role: .destructive) { appState.clearPool() }
+                                .font(.caption.weight(.semibold))
+                        }
+                    } else {
+                        HStack {
+                            Text("Add at least 1 more photo to pool squares.")
+                                .font(.caption)
+                                .foregroundColor(p.textSecondary)
+                            Spacer()
+                            Button("Clear", role: .destructive) { appState.clearPool() }
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                } else {
+                    Text("Pool 2 to 4 chamber squares for tighter volume-weighted CI and between-square CV.")
+                        .font(.caption)
+                        .foregroundColor(p.textSecondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Interactive post-count diameter gate histogram (zero CV recount).
+    private func diameterGateCard(_ analysis: AnalysisResult) -> some View {
+        let p = theme.palette
+        let diams = analysis.cells.map(\.diameterUm).filter { $0.isFinite && $0 > 0 }
+        let loBound = max(2.0, floor((diams.min() ?? 4.0) - 1.0))
+        let hiBound = max(loBound + 4.0, min(60.0, ceil((diams.max() ?? 34.0) + 1.0)))
+        let effMin = appState.diameterGateMinUm ?? loBound
+        let effMax = appState.diameterGateMaxUm ?? hiBound
+        let nBins = 16
+        let step = (hiBound - loBound) / Double(nBins)
+        var bins = [Int](repeating: 0, count: nBins)
+        for d in diams {
+            let idx = min(nBins - 1, max(0, Int((d - loBound) / max(step, 1e-6))))
+            bins[idx] += 1
+        }
+        let maxBin = max(1, bins.max() ?? 1)
+        let isActive = appState.diameterGateMinUm != nil || appState.diameterGateMaxUm != nil
+
+        return LabCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Diameter Gate (µm)")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(isActive ? String(format: "%.0f to %.0f µm", effMin, effMax) : "All sizes")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(isActive ? p.accent : p.textSecondary)
+                }
+
+                // Compact histogram bars
+                HStack(alignment: .bottom, spacing: 2) {
+                    ForEach(0 ..< nBins, id: \.self) { i in
+                        let center = loBound + (Double(i) + 0.5) * step
+                        let inGate = center >= effMin - 1e-9 && center <= effMax + 1e-9
+                        let h = max(2.0, 44.0 * Double(bins[i]) / Double(maxBin))
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(inGate ? p.accent : p.border)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: bins[i] > 0 ? h : 2)
+                    }
+                }
+                .frame(height: 46, alignment: .bottom)
+
+                HStack {
+                    Text(String(format: "Min %.0f µm", effMin)).font(.caption2.monospaced()).frame(width: 72, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { effMin },
+                            set: { val in
+                                let clamped = min(val, effMax - 1.0)
+                                appState.applyDiameterGate(minUm: clamped <= loBound + 0.1 ? nil : clamped.rounded(), maxUm: appState.diameterGateMaxUm)
+                            }
+                        ),
+                        in: loBound ... max(loBound + 1.0, hiBound - 1.0),
+                        step: 1.0
+                    )
+                }
+
+                HStack {
+                    Text(String(format: "Max %.0f µm", effMax)).font(.caption2.monospaced()).frame(width: 72, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { effMax },
+                            set: { val in
+                                let clamped = max(val, effMin + 1.0)
+                                appState.applyDiameterGate(minUm: appState.diameterGateMinUm, maxUm: clamped >= hiBound - 0.1 ? nil : clamped.rounded())
+                            }
+                        ),
+                        in: min(hiBound - 1.0, loBound + 1.0) ... hiBound,
+                        step: 1.0
+                    )
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        gatePresetButton("All", minUm: nil, maxUm: nil)
+                        gatePresetButton(">= 5 µm", minUm: 5, maxUm: nil)
+                        gatePresetButton("Lymph 5-11", minUm: 5, maxUm: 11)
+                        gatePresetButton("Mono 11-22", minUm: 11, maxUm: 22)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func gatePresetButton(_ title: String, minUm: Double?, maxUm: Double?) -> some View {
+        let p = theme.palette
+        let active = appState.diameterGateMinUm == minUm && appState.diameterGateMaxUm == maxUm
+        return Button(title) {
+            appState.applyDiameterGate(minUm: minUm, maxUm: maxUm)
+        }
+        .font(.caption2.weight(.semibold))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(active ? p.accent.opacity(0.2) : p.elevated)
+        .foregroundColor(active ? p.accent : p.textPrimary)
+        .clipShape(Capsule())
+    }
+
+    /// Pipetting volumes (Plating, Resuspension & 10x Chromium). Hidden when concentration is in doubt until overridden.
+    private func seedingCard(_ analysis: AnalysisResult) -> some View {
+        let p = theme.palette
+        let showsViability = analysis.showsViability
+        let activeConc = appState.activeConcentrationPerML
+        let activeViab = appState.activeViabilityPercent
+        let usingPool = appState.usePoolForCalculators && appState.pooledSummary != nil
+
+        return LabCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Bench Recipes")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if usingPool {
+                        Text("Using Pooled Mean")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(p.accent.opacity(0.18))
+                            .foregroundColor(p.accent)
+                            .clipShape(Capsule())
+                    }
+                }
+
+                Picker("Recipe", selection: $calcTab) {
+                    ForEach(CalcTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
 
                 if analysis.withholdsVolumes, !appState.usesVolumesAnyway {
                     Text("Volumes are hidden because the concentration is in doubt.")
@@ -286,61 +504,224 @@ struct ResultsView: View {
                             .foregroundColor(p.warn)
                     }
 
-                    HStack(spacing: 8) {
-                        ForEach([(6, 2.0, 200_000.0), (12, 1.0, 100_000.0), (24, 0.5, 50_000.0), (96, 0.1, 10_000.0)], id: \.0) { preset in
-                            Button("\(preset.0)-well") {
-                                numWells = preset.0
-                                volumePerWellML = preset.1
-                                targetCellsPerWell = preset.2
-                            }
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(numWells == preset.0 ? p.accent.opacity(0.2) : p.elevated)
-                            .foregroundColor(numWells == preset.0 ? p.accent : p.textPrimary)
-                            .clipShape(RoundedRectangle(cornerRadius: 7))
-                        }
-                    }
-
                     if showsViability {
                         Toggle("Count viable cells only", isOn: $viableOnly)
                             .font(.caption)
                     } else {
-                        Text(analysis.countsNuclei ? "The plan uses all nuclei." : "Viability: N/A. The plan uses all cells, live and dead.")
+                        Text(analysis.countsNuclei ? "All plans use total nuclei (no Trypan Blue viability scaling)." : "Viability: N/A. Plans use all cells, live and dead.")
                             .font(.caption)
                             .foregroundColor(analysis.countsNuclei ? p.textSecondary : p.warn)
                     }
 
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Cell Suspension").font(.caption2).foregroundColor(p.textSecondary)
-                            Text(String(format: "%.3f mL", plan.cellSuspensionML))
-                                .font(.system(.headline, design: .monospaced).weight(.bold))
-                                .foregroundColor(p.accent)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(p.accent.opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Fresh Media").font(.caption2).foregroundColor(p.textSecondary)
-                            Text(String(format: "%.3f mL", plan.freshMediaML))
-                                .font(.system(.headline, design: .monospaced).weight(.bold))
-                                .foregroundColor(p.textPrimary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(p.elevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    switch calcTab {
+                    case .plating:
+                        platingCalculatorBody(
+                            concentrationPerML: activeConc,
+                            viabilityPercent: activeViab,
+                            useLiveOnly: viableOnly && showsViability && !analysis.countsNuclei
+                        )
+                    case .resuspension:
+                        resuspensionCalculatorBody(
+                            concentrationPerML: activeConc,
+                            viabilityPercent: activeViab,
+                            useLiveOnly: viableOnly && showsViability && !analysis.countsNuclei,
+                            isNuclei: analysis.countsNuclei
+                        )
+                    case .chromium:
+                        chromiumCalculatorBody(
+                            concentrationPerML: activeConc,
+                            viabilityPercent: activeViab,
+                            useLiveOnly: viableOnly && showsViability && !analysis.countsNuclei,
+                            isNuclei: analysis.countsNuclei
+                        )
                     }
-
-                    Text(plan.guidance)
-                        .font(.caption)
-                        .foregroundColor(p.textSecondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func platingCalculatorBody(concentrationPerML: Double, viabilityPercent: Double?, useLiveOnly: Bool) -> some View {
+        let p = theme.palette
+        let plan = CountingEngine.seedingPlan(
+            concentrationPerML: concentrationPerML,
+            targetCellsPerWell: targetCellsPerWell,
+            numWells: numWells,
+            volumePerWellML: volumePerWellML,
+            overagePercent: overagePercent,
+            useLiveOnly: useLiveOnly,
+            viabilityPercent: viabilityPercent
+        )
+        HStack(spacing: 8) {
+            ForEach([(6, 2.0, 200_000.0), (12, 1.0, 100_000.0), (24, 0.5, 50_000.0), (96, 0.1, 10_000.0)], id: \.0) { preset in
+                Button("\(preset.0)-well") {
+                    numWells = preset.0
+                    volumePerWellML = preset.1
+                    targetCellsPerWell = preset.2
+                }
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(numWells == preset.0 ? p.accent.opacity(0.2) : p.elevated)
+                .foregroundColor(numWells == preset.0 ? p.accent : p.textPrimary)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+            }
+        }
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Cell Suspension").font(.caption2).foregroundColor(p.textSecondary)
+                Text(String(format: "%.3f mL", plan.cellSuspensionML))
+                    .font(.system(.headline, design: .monospaced).weight(.bold))
+                    .foregroundColor(p.accent)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(p.accent.opacity(0.14))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Fresh Media").font(.caption2).foregroundColor(p.textSecondary)
+                Text(String(format: "%.3f mL", plan.freshMediaML))
+                    .font(.system(.headline, design: .monospaced).weight(.bold))
+                    .foregroundColor(p.textPrimary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(p.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        Text(plan.guidance).font(.caption).foregroundColor(p.textSecondary)
+    }
+
+    @ViewBuilder
+    private func resuspensionCalculatorBody(concentrationPerML: Double, viabilityPercent: Double?, useLiveOnly: Bool, isNuclei: Bool) -> some View {
+        let p = theme.palette
+        let plan = LabMath.computeResuspensionPlan(
+            concentrationPerML: concentrationPerML,
+            currentVolumeML: currentVolumeML,
+            viabilityPercent: viabilityPercent,
+            useLiveOnly: useLiveOnly,
+            targetConcentrationPerML: targetConcPerML,
+            vialVolumeML: vialVolumeML,
+            pelletDeadVolumeUL: pelletDeadVolUL,
+            isNuclei: isNuclei
+        )
+        HStack(spacing: 8) {
+            ForEach([("1M/mL", 1_000_000.0), ("2M/mL", 2_000_000.0), ("5M/mL", 5_000_000.0), ("10M/mL", 10_000_000.0)], id: \.0) { label, val in
+                Button(label) { targetConcPerML = val }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(targetConcPerML == val ? p.accent.opacity(0.2) : p.elevated)
+                    .foregroundColor(targetConcPerML == val ? p.accent : p.textPrimary)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            }
+        }
+        HStack {
+            Text(String(format: "Vol: %.1f mL", currentVolumeML)).font(.caption2.monospaced())
+            Stepper("", value: $currentVolumeML, in: 0.5 ... 50.0, step: 0.5).labelsHidden()
+            Spacer()
+            Text(String(format: "Pellet: %.0f µL", pelletDeadVolUL)).font(.caption2.monospaced())
+            Stepper("", value: $pelletDeadVolUL, in: 0 ... 200, step: 10).labelsHidden()
+        }
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Add Buffer").font(.caption2).foregroundColor(p.textSecondary)
+                Text(String(format: "%.1f µL", plan.bufferToAddUL))
+                    .font(.system(.headline, design: .monospaced).weight(.bold))
+                    .foregroundColor(p.accent)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(p.accent.opacity(0.14))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Cryovials (\(String(format: "%.1f", vialVolumeML)) mL)").font(.caption2).foregroundColor(p.textSecondary)
+                Text("\(plan.fullVials) full")
+                    .font(.system(.headline, design: .monospaced).weight(.bold))
+                    .foregroundColor(p.textPrimary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(p.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        Text(plan.guidance).font(.caption).foregroundColor(p.textSecondary)
+    }
+
+    @ViewBuilder
+    private func chromiumCalculatorBody(concentrationPerML: Double, viabilityPercent: Double?, useLiveOnly: Bool, isNuclei: Bool) -> some View {
+        let p = theme.palette
+        let plan = LabMath.computeChromiumLoading(
+            concentrationPerML: concentrationPerML,
+            viabilityPercent: viabilityPercent,
+            useLiveOnly: useLiveOnly,
+            targetRecovery: targetRecovery,
+            preset: chromiumPreset,
+            stockVolumeUL: stockVolumeUL,
+            pelletDeadVolumeUL: pelletDeadVolUL,
+            isNuclei: isNuclei
+        )
+        Picker("Chemistry", selection: $chromiumPreset) {
+            ForEach(LabMath.ChromiumPreset.allCases) { preset in
+                Text(preset.displayName).tag(preset)
+            }
+        }
+        .pickerStyle(.segmented)
+
+        HStack(spacing: 8) {
+            ForEach([3_000, 5_000, 10_000, 20_000], id: \.self) { rec in
+                Button("\(rec / 1000)k") { targetRecovery = rec }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(targetRecovery == rec ? p.accent.opacity(0.2) : p.elevated)
+                    .foregroundColor(targetRecovery == rec ? p.accent : p.textPrimary)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            }
+            Spacer()
+            Text(String(format: "~%.1f%% mult.", plan.estimatedMultipletPct))
+                .font(.caption2.monospaced())
+                .foregroundColor(p.textSecondary)
+        }
+
+        let cellUL = plan.cellSuspensionUL ?? plan.adjustedCellSuspensionUL
+        let dilUL = plan.diluentUL ?? plan.adjustedDiluentUL
+        if let cellUL, let dilUL {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(plan.needsAdjustment ? "Load (After Adj.)" : (isNuclei ? "Nuclei Susp." : "Cell Susp.")).font(.caption2).foregroundColor(p.textSecondary)
+                    Text(String(format: "%.1f µL", cellUL))
+                        .font(.system(.headline, design: .monospaced).weight(.bold))
+                        .foregroundColor(p.accent)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(p.accent.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(plan.diluentName).font(.caption2).foregroundColor(p.textSecondary)
+                    Text(String(format: "%.1f µL", dilUL))
+                        .font(.system(.headline, design: .monospaced).weight(.bold))
+                        .foregroundColor(p.textPrimary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(p.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        Text(plan.guidance).font(.caption).foregroundColor(p.textSecondary)
+        ForEach(plan.warnings, id: \.self) { w in
+            Text(w)
+                .font(.caption2)
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(p.warn.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
         }
     }
 

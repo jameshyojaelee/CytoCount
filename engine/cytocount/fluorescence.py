@@ -87,16 +87,23 @@ CHANNEL_PRESETS: Dict[str, FluorescenceChannelSpec] = {
     for name, color in (
         ("GFP", "#22c55e"),
         ("FITC", "#22c55e"),
+        ("AO", "#22c55e"),
         ("RFP", "#ef4444"),
         ("mCherry", "#e11d48"),
         ("TexasRed", "#dc2626"),
+        ("PI", "#ef4444"),
         ("CFP", "#06b6d4"),
         ("DAPI", "#3b82f6"),
         ("BFP", "#2563eb"),
     )
 }
 _PRESET_LOOKUP = {k.lower(): v for k, v in CHANNEL_PRESETS.items()}
-_PRESET_LOOKUP.update({"hoechst": CHANNEL_PRESETS["DAPI"], "mch": CHANNEL_PRESETS["mCherry"]})
+_PRESET_LOOKUP.update({
+    "hoechst": CHANNEL_PRESETS["DAPI"],
+    "mch": CHANNEL_PRESETS["mCherry"],
+    "acridineorange": CHANNEL_PRESETS["AO"],
+    "propidiumiodide": CHANNEL_PRESETS["PI"],
+})
 
 
 def channel_preset(name: str) -> FluorescenceChannelSpec:
@@ -215,6 +222,80 @@ class CoexpressionClass:
 
 
 @dataclass
+class AOPIViabilitySummary:
+    """AO/PI dual-fluorescence nucleated viability (ignores anucleate AO- PI- RBCs/platelets)."""
+
+    ao_channel: str
+    pi_channel: str
+    live_nucleated: int
+    dead_nucleated: int
+    total_nucleated: int
+    double_positive_dead: int
+    pi_only_quenched_dead: int
+    rbc_or_unlabeled_ignored: int
+    viability_percent: Optional[float]
+    viability_ci95_low: Optional[float]
+    viability_ci95_high: Optional[float]
+    nucleated_concentration_per_ml: Optional[float]
+    live_nucleated_concentration_per_ml: Optional[float]
+    dead_nucleated_concentration_per_ml: Optional[float]
+
+
+def summarize_aopi_viability(
+    results: Sequence[FluorescenceCellResult],
+    cells_per_ml_per_count: Optional[float] = None,
+    ao_channel: str = "AO",
+    pi_channel: str = "PI",
+) -> AOPIViabilitySummary:
+    """Compute AO/PI nucleated viability from per-cell fluorescence calls.
+
+    Dead nucleated = PI+ (whether AO+ or AO-, handling PI FRET quenching of AO).
+    Live nucleated = AO+ and not PI+.
+    Anucleate RBCs / debris = AO- and PI-, excluded from nucleated count and viability.
+    """
+    included = [r for r in results if r.is_included]
+    live_nuc = 0
+    dead_nuc = 0
+    dbl_dead = 0
+    quenched_dead = 0
+    ignored = 0
+    for r in included:
+        ao_pos = bool(r.channels[ao_channel].is_positive) if ao_channel in r.channels else False
+        pi_pos = bool(r.channels[pi_channel].is_positive) if pi_channel in r.channels else False
+        if pi_pos:
+            dead_nuc += 1
+            if ao_pos:
+                dbl_dead += 1
+            else:
+                quenched_dead += 1
+        elif ao_pos:
+            live_nuc += 1
+        else:
+            ignored += 1
+
+    total_nuc = live_nuc + dead_nuc
+    viab = round(100.0 * live_nuc / total_nuc, 2) if total_nuc > 0 else None
+    v_lo, v_hi = _wilson_ci95(live_nuc, total_nuc)
+    conc = lambda n: round(n * cells_per_ml_per_count, 1) if cells_per_ml_per_count is not None else None
+    return AOPIViabilitySummary(
+        ao_channel=ao_channel,
+        pi_channel=pi_channel,
+        live_nucleated=live_nuc,
+        dead_nucleated=dead_nuc,
+        total_nucleated=total_nuc,
+        double_positive_dead=dbl_dead,
+        pi_only_quenched_dead=quenched_dead,
+        rbc_or_unlabeled_ignored=ignored,
+        viability_percent=viab,
+        viability_ci95_low=v_lo,
+        viability_ci95_high=v_hi,
+        nucleated_concentration_per_ml=conc(total_nuc),
+        live_nucleated_concentration_per_ml=conc(live_nuc),
+        dead_nucleated_concentration_per_ml=conc(dead_nuc),
+    )
+
+
+@dataclass
 class FluorescenceSummary:
     mode: str  # "brightfield_fluorescence" or "fluorescence_only"
     total_count: int
@@ -223,6 +304,7 @@ class FluorescenceSummary:
     channels: Dict[str, ChannelSummary]
     coexpression: List[CoexpressionClass] = field(default_factory=list)  # filled for >= 2 channels
     warnings: List[str] = field(default_factory=list)
+    aopi: Optional[AOPIViabilitySummary] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -591,6 +673,11 @@ def _summarize(
                 )
             )
 
+    aopi_summary: Optional[AOPIViabilitySummary] = None
+    ch_names = set(channel_summaries.keys())
+    if "AO" in ch_names and "PI" in ch_names:
+        aopi_summary = summarize_aopi_viability(results, cells_per_ml_per_count, "AO", "PI")
+
     return FluorescenceSummary(
         mode=mode,
         total_count=total,
@@ -599,6 +686,7 @@ def _summarize(
         channels=channel_summaries,
         coexpression=coexpression,
         warnings=warnings,
+        aopi=aopi_summary,
     )
 
 

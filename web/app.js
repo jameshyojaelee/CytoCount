@@ -16,8 +16,11 @@ import {
   generateSyntheticSlide,
 } from "./engine/cv-core.js";
 import {
+  ALL_FL_CHANNELS,
+  AOPI_CHANNELS,
   FL_CHANNELS,
   FLUORESCENCE_TASKS,
+  channelColorRGB,
   defaultFluorescenceParams,
   interpolationGain,
   makeCell,
@@ -26,6 +29,14 @@ import {
   refreshFluorescence,
   runFluorescenceTask,
 } from "./engine/fluorescence.js";
+import {
+  DIAMETER_GATE_PRESETS,
+  applyDiameterGate,
+  buildDiameterHistogram,
+  diameterBounds,
+  renderDiameterHistogramSVG,
+} from "./ui/diameter-gate.js";
+import { formatAopiCardHTML } from "./ui/aopi-mode.js";
 import { isTIFF } from "./engine/tiff-decoder.js";
 import {
   createAutoSnapMonitor,
@@ -122,7 +133,8 @@ const newFluorescence = () => ({
   channels: {},         // key -> { plane, white, name, stem, width, height, origWidth, origHeight }
   signals: {},          // key -> background-subtracted Float32Array from the last run
   tints: {},            // key -> false-color canvas
-  visible: { BF: true, GFP: true, RFP: true, CFP: true },
+  visible: { BF: true, GFP: true, RFP: true, CFP: true, AO: true, PI: true },
+  assayMode: "standard", // "standard" or "aopi"
   pxPerUm: null,        // at full image size; null = unknown
   scaleSource: "",
 });
@@ -130,6 +142,7 @@ const newFluorescence = () => ({
 const state = {
   mode: "brightfield",
   fl: newFluorescence(),
+  diamGate: { min: null, max: null }, // post-count non-destructive diameter gate in µm
   bfOpacity: 0.45,
   frameScale: null,       // Brightfield mode: known working px/µm of a Countess TIFF
   analysis: null,         // the open photo. What is shown and used as the result is activeResult()
@@ -598,6 +611,35 @@ function bindEvents() {
   $("#maxDiamInput").addEventListener("change", (e) => (state.params.max_cell_diameter_um = parseFloat(e.target.value) || 34));
   $("#splitClumpsToggle").addEventListener("change", (e) => (state.params.split_clumps = e.target.checked));
   $("#gridSuppressToggle").addEventListener("change", (e) => (state.params.enable_grid_suppression = e.target.checked));
+  $("#bokehFilterToggle").addEventListener("change", (e) => (state.params.enable_bokeh_filter = e.target.checked));
+
+  $("#diamGateMin").addEventListener("input", (e) => {
+    if (!state.analysis || state.mode !== "brightfield") return;
+    const loBound = parseFloat(e.target.min);
+    const val = parseFloat(e.target.value);
+    const curMax = state.diamGate.max ?? parseFloat($("#diamGateMax").max);
+    const clamped = Math.min(val, curMax - 1);
+    state.diamGate.min = clamped <= loBound + 0.01 ? null : clamped;
+    recomputeCounts();
+  });
+  $("#diamGateMax").addEventListener("input", (e) => {
+    if (!state.analysis || state.mode !== "brightfield") return;
+    const hiBound = parseFloat(e.target.max);
+    const val = parseFloat(e.target.value);
+    const curMin = state.diamGate.min ?? parseFloat($("#diamGateMin").min);
+    const clamped = Math.max(val, curMin + 1);
+    state.diamGate.max = clamped >= hiBound - 0.01 ? null : clamped;
+    recomputeCounts();
+  });
+  $$("[data-diam-preset]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      if (!state.analysis || state.mode !== "brightfield") return;
+      const preset = DIAMETER_GATE_PRESETS.find((p) => p.id === btn.dataset.diamPreset);
+      if (!preset) return;
+      state.diamGate = { min: preset.min, max: preset.max };
+      recomputeCounts();
+    })
+  );
 
   $("#cellWhyPopover").addEventListener("click", onWhyClick);
   // In the capture phase, so a press that only closes the details never reaches the photo below.
@@ -1282,6 +1324,7 @@ function syncParamsUI() {
   $("#blueLabVal").textContent = state.params.blue_lab_b_threshold.toFixed(1);
   $("#splitClumpsToggle").checked = state.params.split_clumps;
   $("#gridSuppressToggle").checked = state.params.enable_grid_suppression;
+  $("#bokehFilterToggle").checked = Boolean(state.params.enable_bokeh_filter);
 }
 
 /* ---------- Client-Side Image Loading & Worker Analysis ---------- */
@@ -1860,7 +1903,10 @@ function hydrateSession(result, baseCanvas, { adopt = false } = {}) {
     state.imageB64 = baseCanvas.toDataURL("image/jpeg", 0.88);
   }
   if (isSamePhoto) dropStaleLayers();
-  else state.debugCanvases = {};
+  else {
+    state.debugCanvases = {};
+    state.diamGate = { min: null, max: null };
+  }
   if (!adopt) syncOpenSquare({ recounted: true });
   hideWhy();
   state.undoStack = [];
@@ -1992,6 +2038,11 @@ function activeName(r = activeResult()) {
 function resummarize() {
   const fluorescence = state.analysis.summary.fluorescence;
   const params = openPhotoParams();
+  // Reset any prior diameter-gate flags before grid inclusion runs, then apply active diameter gate non-destructively.
+  for (const c of state.analysis.cells) {
+    delete c._base_included;
+    c.gated_out = false;
+  }
   state.analysis.summary = summarizeCounts(
     state.analysis.cells,
     state.analysis.calibration,
@@ -1999,6 +2050,21 @@ function resummarize() {
     state.analysis.image_width,
     state.analysis.image_height
   );
+  if (!fluorescence && (state.diamGate.min !== null || state.diamGate.max !== null)) {
+    const gate = applyDiameterGate(state.analysis.cells, state.diamGate.min, state.diamGate.max);
+    const kept = state.analysis.cells.filter((c) => !c.gated_out);
+    const gatedSummary = summarizeCounts(
+      kept,
+      state.analysis.calibration,
+      params,
+      state.analysis.image_width,
+      state.analysis.image_height
+    );
+    gatedSummary.diameter_gate_min_um = state.diamGate.min;
+    gatedSummary.diameter_gate_max_um = state.diamGate.max;
+    gatedSummary.diameter_gated_out = gate.gatedOut;
+    state.analysis.summary = gatedSummary;
+  }
   if (fluorescence) {
     state.analysis.summary.fluorescence = fluorescence;
     fluorescence.spillover = params.spillover;
@@ -2320,7 +2386,41 @@ function renderInspector({ syncFold = false } = {}) {
   if (r) renderHeadline(r);
   else clearHeadline();
   renderPhotoDetails(a);
+  renderDiameterGate(a);
   renderImageCheck(r, a, { syncFold });
+}
+
+function renderDiameterGate(a) {
+  const fold = $("#diamGateFold");
+  if (!fold) return;
+  if (!a || !a.cells?.length) {
+    $("#diamGateSvg").innerHTML = "";
+    $("#diamGateMeta").textContent = "All sizes";
+    return;
+  }
+  const bounds = diameterBounds(a.cells);
+  const hist = buildDiameterHistogram(a.cells, { rangeMin: bounds.rangeMin, rangeMax: bounds.rangeMax });
+  const minSlider = $("#diamGateMin");
+  const maxSlider = $("#diamGateMax");
+  minSlider.min = String(bounds.rangeMin);
+  minSlider.max = String(Math.max(bounds.rangeMin + 1, bounds.rangeMax - 1));
+  maxSlider.min = String(Math.min(bounds.rangeMax - 1, bounds.rangeMin + 1));
+  maxSlider.max = String(bounds.rangeMax);
+  const effMin = state.diamGate.min ?? bounds.rangeMin;
+  const effMax = state.diamGate.max ?? bounds.rangeMax;
+  minSlider.value = String(effMin);
+  maxSlider.value = String(effMax);
+  $("#diamGateMinVal").textContent = `${effMin} µm`;
+  $("#diamGateMaxVal").textContent = `${effMax} µm`;
+
+  const active = state.diamGate.min !== null || state.diamGate.max !== null;
+  const kept = a.summary.included_total;
+  $("#diamGateMeta").textContent = active ? `${effMin}-${effMax} µm · ${kept}/${bounds.count}` : `All (${bounds.count})`;
+  $("#diamGateSvg").innerHTML = renderDiameterHistogramSVG(hist, { minUm: state.diamGate.min, maxUm: state.diamGate.max });
+  $$("[data-diam-preset]").forEach((btn) => {
+    const preset = DIAMETER_GATE_PRESETS.find((p) => p.id === btn.dataset.diamPreset);
+    btn.classList.toggle("active", Boolean(preset && preset.min === state.diamGate.min && preset.max === state.diamGate.max));
+  });
 }
 
 function clearHeadline() {
@@ -5445,7 +5545,7 @@ function classifyFile(file) {
 }
 
 const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
-const isChannel = (slot) => FL_CHANNELS.some((c) => c.key === slot);
+const isChannel = (slot) => ALL_FL_CHANNELS.some((c) => c.key === slot);
 const IMAGE_FILE = /\.(tiff?|png|jpe?g|jfif|webp|bmp|gif|avif|hei[cf])$/i;
 const namesOf = (items) => items.map((i) => i.file.name);
 
@@ -5636,7 +5736,7 @@ const beginFluorescenceJob = () => ++flJob;
 
 async function runFluorescence() {
   const fl = state.fl;
-  const keys = FL_CHANNELS.map((c) => c.key).filter((k) => fl.channels[k]);
+  const keys = ALL_FL_CHANNELS.map((c) => c.key).filter((k) => fl.channels[k]);
   if (!keys.length) {
     clearFluorescenceResult();
     if (fl.bf) toast("Add a fluorescence channel to count");
@@ -5659,7 +5759,13 @@ async function runFluorescence() {
       }),
       width,
       height,
-      params: { ...params, white_levels, thresholds: effectiveThresholds(), px_per_micron: fl.pxPerUm ? (fl.pxPerUm * width) / ref.origWidth : null },
+      params: {
+        ...params,
+        assay_mode: fl.assayMode || "standard",
+        white_levels,
+        thresholds: effectiveThresholds(),
+        px_per_micron: fl.pxPerUm ? (fl.pxPerUm * width) / ref.origWidth : null,
+      },
     });
     if (token !== flJob) return;
     markDirty();
@@ -5715,6 +5821,43 @@ async function loadFluorescenceDemo() {
   }
 }
 
+async function loadAopiDemo() {
+  setMode("fluorescence");
+  const token = beginFluorescenceJob();
+  flQueueId++;
+  showAnalyzing(true);
+  try {
+    const params = countParams(state.recordStash || state);
+    const { result, signals, images } = await runWorkerJob("aopi_demo", { params });
+    if (token !== flJob) return;
+    releaseRecord();
+    const { width, height } = images;
+    const size = { width, height, origWidth: width, origHeight: height, stem: "PBMC_AOPI" };
+    const fl = newFluorescence();
+    fl.assayMode = "aopi";
+    fl.bf = { ...size, canvas: canvasFromRGBA(images.bf, width, height), name: "PBMC_AOPI_BF" };
+    for (const c of images.channels) fl.channels[c.key] = { ...size, plane: c.data, white: c.white, name: `PBMC_${c.key}` };
+    fl.pxPerUm = images.pxPerUm;
+    fl.scaleSource = "Sample";
+    fl.isDemo = true;
+    const { thresholds = {}, threshold_auto = {} } = state.params;
+    fl.gatesBefore = state.fl.gatesBefore || { thresholds, threshold_auto, spillover: state.flSpillover };
+    state.fl = fl;
+    Object.assign(state.params, { thresholds: {}, threshold_auto: {} });
+    Object.assign(state, { photoId: newId(), saved: null, flSpillover: {} });
+    fillSplit(null);
+    $("#aopiModeToggle").checked = true;
+    $("#sampleNameInput").value = "pbmc_aopi_sample";
+    showFluorescence(result, signals);
+    toast(`AO/PI counted in ${Math.round(result.timings_ms.total)} ms`);
+    announceAnalysis("pbmc_aopi_sample", state.analysis);
+  } catch (err) {
+    if (token === flJob) toast(`Error: ${err.message}`);
+  } finally {
+    if (token === flJob) showAnalyzing(false);
+  }
+}
+
 function showFluorescence(result, signals) {
   state.fl.counted = true;
   state.fl.signals = signals;
@@ -5746,7 +5889,7 @@ function clearFluorescenceResult() {
 
 /** False-color layer on black, ready to be added to the others. */
 function tintChannel(key, signal, w, h, info) {
-  const [r, g, b] = FL_CHANNELS.find((c) => c.key === key).color;
+  const [r, g, b] = channelColorRGB(key);
   const lo = info.background_median + 2 * info.background_sigma;
   const lut = new Uint8ClampedArray(256 * 3);
   for (let i = 0; i < 256; i++) {
@@ -5820,20 +5963,25 @@ function renderFluorescenceInspector() {
   const s = a.summary;
   const f = s.fluorescence;
   renderDilutionBadge(s.dilution_factor, s.chamber_depth_mm ?? chamberDepth(s.chamber_type, a.params.custom_depth_mm) ?? 0.1);
-  $("#concCaption").textContent = "Cells/mL";
+  const aopi = f.aopi;
+  $("#concCaption").textContent = aopi?.enabled ? "Nucleated/mL" : "Cells/mL";
   ["#concValue", "#scaleChip"].forEach((id) => $(id).classList.remove("is-estimated"));
   $("#concValue").textContent = f.scale_known ? formatSci(s.concentration_per_ml) : "--";
-  $("#concCI").textContent = f.scale_known && f.total
+  $("#concCI").textContent = f.scale_known && (aopi?.enabled ? aopi.total_nucleated : f.total)
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
     : "95% CI --";
-  $("#flTotalCaption").textContent = f.has_brightfield ? "Cells" : "Labeled cells";
-  $("#flTotal").textContent = f.total;
+  $("#flTotalCaption").textContent = aopi?.enabled ? "Nucleated" : f.has_brightfield ? "Cells" : "Labeled cells";
+  $("#flTotal").textContent = aopi?.enabled ? aopi.total_nucleated : f.total;
 
   $("#scaleChip").textContent = f.scale_known ? `${a.calibration.px_per_micron.toFixed(2)} px/µm` : "No scale";
   $("#timingChip").textContent = a.timings_ms?.total ? `${Math.round(a.timings_ms.total)} ms` : "Saved";
   const gt = $("#demoGtChip");
   gt.classList.toggle("hidden", !a.demo_meta);
-  if (a.demo_meta) gt.textContent = `Ref ${a.demo_meta.gt_count} (${a.demo_meta.gfp_percent.toFixed(0)}% G, ${a.demo_meta.rfp_percent.toFixed(0)}% R)`;
+  if (a.demo_meta) {
+    gt.textContent = a.demo_meta.gt_nucleated !== undefined
+      ? `Ref ${a.demo_meta.gt_nucleated} nuc (${a.demo_meta.gt_viability_percent.toFixed(0)}% viab, ${a.demo_meta.gt_rbc} RBCs)`
+      : `Ref ${a.demo_meta.gt_count} (${a.demo_meta.gfp_percent.toFixed(0)}% G, ${a.demo_meta.rfp_percent.toFixed(0)}% R)`;
+  }
 
   $("#dilutionInput").value = s.dilution_factor;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === s.dilution_factor));
@@ -5872,6 +6020,17 @@ function updateGateReadout() {
   $("#flCombos").innerHTML = rows
     .map(([label, v]) => `<div class="kv-row"><span>${label}</span><span class="mono">${pctText(v.percent)} (${v.positive})</span></div>`)
     .join("");
+  const aopiHost = $("#aopiSummaryHost");
+  if (aopiHost) {
+    const aopi = f.aopi;
+    aopiHost.classList.toggle("hidden", !aopi?.enabled);
+    aopiHost.innerHTML = aopi?.enabled ? formatAopiCardHTML(aopi, formatSci) : "";
+    if (aopi?.enabled) {
+      const s = state.analysis.summary;
+      $("#concValue").textContent = f.scale_known ? formatSci(s.concentration_per_ml) : "--";
+      $("#flTotal").textContent = aopi.total_nucleated;
+    }
+  }
 }
 
 function renderThresholds() {
@@ -5883,9 +6042,10 @@ function renderThresholds() {
     const item = document.createElement("div");
     item.className = "threshold-item";
     item.dataset.key = key;
+    const chLabel = (ALL_FL_CHANNELS.find((c) => c.key === key) || { label: key }).label;
     item.innerHTML = `
       <div class="threshold-head">
-        <span class="ch-dot ${key}"></span><span>${FL_CHANNELS.find((c) => c.key === key).label}</span>
+        <span class="ch-dot ${key}"></span><span>${chLabel}</span>
         <span class="muted threshold-source"></span><span class="mono"></span><button class="link-btn" title="Use the automatic threshold">Auto</button>
       </div>
       <canvas class="histogram" role="img" aria-label="${key} intensity per cell"></canvas>
@@ -5931,6 +6091,7 @@ function setThreshold(key, value) {
   renderFlWarnings();
   markDirty();
   updateGateReadout();
+  updateSeeding();
   drawThreshold(key);
   scheduleDraw();
 }
@@ -5984,10 +6145,12 @@ function drawThreshold(key) {
 let pickedSlot = null;
 
 function renderChannelList() {
-  const { bf, channels, visible, savedView } = state.fl;
+  const { bf, channels, visible, savedView, assayMode } = state.fl;
   const list = $("#channelList");
   list.innerHTML = "";
-  const rows = [{ key: "BF", label: "Brightfield", image: bf }, ...FL_CHANNELS.map((c) => ({ key: c.key, label: c.label, image: channels[c.key] }))];
+  const isAopi = assayMode === "aopi" || Boolean(channels.AO || channels.PI);
+  const chanDefs = isAopi ? AOPI_CHANNELS : FL_CHANNELS;
+  const rows = [{ key: "BF", label: "Brightfield", image: bf }, ...chanDefs.map((c) => ({ key: c.key, label: c.label, image: channels[c.key] }))];
   for (const { key, label, image } of rows) {
     const row = document.createElement("div");
     row.className = "channel-row";
@@ -6375,6 +6538,18 @@ function resetSpillover() {
 function bindFluorescenceEvents() {
   $$("[data-mode-set]").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.modeSet)));
   $("#loadFluorDemoBtn").addEventListener("click", loadFluorescenceDemo);
+  $("#loadAopiDemoBtn").addEventListener("click", loadAopiDemo);
+  $("#aopiModeToggle").addEventListener("change", (e) => {
+    state.fl.assayMode = e.target.checked ? "aopi" : "standard";
+    renderChannelList();
+    if (state.analysis?.summary?.fluorescence) {
+      state.analysis.summary.fluorescence.assay_mode = state.fl.assayMode;
+      refreshFluorescence(state.analysis.summary, state.analysis.cells);
+      renderFluorescenceInspector();
+      updateSeeding();
+      draw();
+    }
+  });
   $("#setFlControlBtn").addEventListener("click", setFlControlFromCurrent);
   $("#clearFlControlBtn").addEventListener("click", clearFlControl);
   $("#resetSpilloverBtn").addEventListener("click", resetSpillover);

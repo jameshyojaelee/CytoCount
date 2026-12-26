@@ -193,6 +193,12 @@ class CellDetector:
             return_debug_layers=return_debug_layers,
             img=img,
         )
+        if p.enable_bokeh_filter and cells:
+            from .refiner import filter_bokeh_cells
+
+            cells, _ = filter_bokeh_cells(cells)
+            for idx, cell in enumerate(cells):
+                cell.id = idx + 1
         timings["cell_detection"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
         # 5) Hemocytometer counting & QC
@@ -517,17 +523,18 @@ class CellDetector:
             if cell is not None:
                 validated_live.append(cell)
                 live_work_circles.append((cx, cy, r_w))
-                # Mark the live cell's Becke ring (up to 1.25*r) in exclusion mask for non-blue dark channel
-                rr = int(np.ceil(r_w * 1.25))
+                # Mark the live cell's Becke ring in exclusion mask for non-blue dark channel (aligned with JS cv-core.js)
+                excl_r = max(r_w * 1.9, min_r * 1.6) if cell.is_live else r_w * 1.25
+                rr = int(np.ceil(excl_r))
                 x0, x1 = max(0, int(round(cx)) - rr), min(w, int(round(cx)) + rr + 1)
                 y0, y1 = max(0, int(round(cy)) - rr), min(h, int(round(cy)) + rr + 1)
                 yy_e, xx_e = np.mgrid[y0:y1, x0:x1]
                 exclusion = live_halo_exclusion if cell.is_live else stained_body_exclusion
-                exclusion[y0:y1, x0:x1] |= ((xx_e - cx) ** 2 + (yy_e - cy) ** 2) <= (r_w * 1.25) ** 2
+                exclusion[y0:y1, x0:x1] |= ((xx_e - cx) ** 2 + (yy_e - cy) ** 2) <= excl_r ** 2
 
         # (B) Dark / Trypan Blue peaks + Watershed clump splitting
         # Exclude non-blue pixels belonging to validated live cells' dark Becke rings!
-        is_blue_pixel = (blue_excess >= STAIN_DEFAULTS.blue_excess_threshold * 0.8) | (lab_b <= STAIN_DEFAULTS.blue_lab_b_threshold * 0.85)
+        is_blue_pixel = blue_excess >= STAIN_DEFAULTS.blue_excess_threshold * 0.8
         dark_fg_clean = dark_fg & ((~live_halo_exclusion) | is_blue_pixel) & ~stained_body_exclusion
         edt = ndimage.distance_transform_edt(dark_fg_clean).astype(np.float32)
 

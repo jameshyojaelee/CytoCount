@@ -124,6 +124,7 @@
             <div class="empty-actions">
               <label class="btn btn-primary btn-lg" for="fileInput" tabindex="0" role="button" data-open-files>Open images</label>
               <button class="btn btn-secondary btn-lg" id="loadFluorDemoBtn">Try GFP + RFP</button>
+              <button class="btn btn-ghost btn-lg" id="loadAopiDemoBtn">Try AO/PI PBMCs</button>
             </div>
           </div>
           <div class="empty-card bf-only">
@@ -292,6 +293,7 @@
             </div>
 
             <div class="counts-strip fl-strip fl-only" id="flStrip"></div>
+            <div class="fl-only hidden" id="aopiSummaryHost"></div>
             <div class="kv-list fl-only" id="flCombos"></div>
             <div class="counts-strip bf-only">
               <div class="stat-item">
@@ -314,7 +316,10 @@
           </div>
 
           <div class="section-block fl-only">
-            <div class="section-title">Images</div>
+            <div class="section-head">
+              <span class="section-title">Images</span>
+              <label class="switch-label" title="Treat green as Acridine Orange (nucleated) and red as Propidium Iodide (dead)"><span class="muted">AO/PI</span><input id="aopiModeToggle" class="switch" type="checkbox" role="switch" aria-label="AO/PI nucleated viability mode" /></label>
+            </div>
             <div class="channel-list" id="channelList"></div>
             <div class="slider-field" id="bfOpacityField">
               <div class="slider-head"><span>Brightfield opacity</span><span class="mono" id="bfOpacityVal">45%</span></div>
@@ -399,6 +404,29 @@
             </div>
             <p class="hint-text">Count top and left edges. Exclude bottom and right.</p>
           </div>
+
+          <details class="fold-block bf-only" id="diamGateFold">
+            <summary>
+              <span>Diameter gate</span>
+              <span class="fold-meta mono" id="diamGateMeta">All sizes</span>
+            </summary>
+            <div class="diam-hist-host" id="diamGateSvg"></div>
+            <div class="slider-field">
+              <div class="slider-head"><label class="field-label" for="diamGateMin">Min Ø (µm)</label><span class="mono" id="diamGateMinVal">--</span></div>
+              <input id="diamGateMin" type="range" min="2" max="40" step="1" value="2" aria-label="Minimum cell diameter gate in microns" />
+            </div>
+            <div class="slider-field">
+              <div class="slider-head"><label class="field-label" for="diamGateMax">Max Ø (µm)</label><span class="mono" id="diamGateMaxVal">--</span></div>
+              <input id="diamGateMax" type="range" min="4" max="60" step="1" value="60" aria-label="Maximum cell diameter gate in microns" />
+            </div>
+            <div class="chip-row" id="diamGatePresets">
+              <button class="chip-btn chip-sm active" type="button" data-diam-preset="all">All</button>
+              <button class="chip-btn chip-sm" type="button" data-diam-preset="cut_debris">&ge; 5 µm</button>
+              <button class="chip-btn chip-sm" type="button" data-diam-preset="lymphocytes">Lymph 5-11</button>
+              <button class="chip-btn chip-sm" type="button" data-diam-preset="monocytes">Mono 11-22</button>
+            </div>
+            <p class="hint-text">Instant post-count size gate (zero recount). Dimmed cells on the photo are excluded from concentration and recipes.</p>
+          </details>
 
           <details class="fold-block">
             <summary>
@@ -574,6 +602,7 @@
 
             <label class="toggle-row"><input id="splitClumpsToggle" type="checkbox" checked /><span>Split touching cells</span></label>
             <label class="toggle-row bf-only"><input id="gridSuppressToggle" type="checkbox" checked /><span>Suppress grid lines</span></label>
+            <label class="toggle-row bf-only" title="Optional 3 KB on-device MLP trained on Kuijpers 2023 to reject out-of-plane bokeh on unruled slides"><input id="bokehFilterToggle" type="checkbox" /><span>ML bokeh filter (on-device)</span></label>
 
             <button id="reanalyzeBtn" class="btn btn-primary btn-full" disabled>Recount</button>
           </div>

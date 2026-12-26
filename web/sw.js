@@ -1,5 +1,5 @@
 // Bump on every release: installed files are served from this cache until the name changes.
-const CACHE_NAME = "cytocount-v2.8.0";
+const CACHE_NAME = "cytocount-v2.9.0";
 const CACHE_PREFIX = "cytocount-";
 const ASSETS = [
   "./",
@@ -11,6 +11,7 @@ const ASSETS = [
   "./manifest.json",
   "./icon.svg",
   "./engine/cv-core.js",
+  "./engine/bokeh-refiner.js",
   "./engine/worker.js",
   "./engine/tiff-decoder.js",
   "./engine/fluorescence.js",
@@ -18,6 +19,8 @@ const ASSETS = [
   "./engine/fl-compensation.js",
   "./engine/lab-math.js",
   "./engine/bench-assist.js",
+  "./ui/diameter-gate.js",
+  "./ui/aopi-mode.js",
 ];
 const ASSET_URLS = new Set(ASSETS.map((path) => new URL(path, self.location.href).href));
 
