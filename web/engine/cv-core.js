@@ -7,7 +7,7 @@
 /** Version written into results and exports. Same number as in pyproject.toml. */
 import { filterBokehCells } from "./bokeh-refiner.js";
 
-export const ENGINE_VERSION = "2.9.0";
+export const ENGINE_VERSION = "2.9.1";
 
 // The constants below, down to CELL_PROFILES, are those of contract/spec.json, which all engines share.
 

@@ -7,7 +7,7 @@ import { isCompensated } from "./db.js";
 
 /** Written into exports, so a number can be traced to the engine that made it. Same version as in pyproject.toml. */
 export const ENGINE_NAME = "js";
-export const ENGINE_VERSION = "2.9.0";
+export const ENGINE_VERSION = "2.9.1";
 
 const NUMERIC = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 
