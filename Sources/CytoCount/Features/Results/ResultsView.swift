@@ -550,8 +550,8 @@ struct ResultsView: View {
             numWells: numWells,
             volumePerWellML: volumePerWellML,
             overagePercent: overagePercent,
-            useLiveOnly: useLiveOnly,
-            viabilityPercent: viabilityPercent
+            useLiveOnly: useLiveOnly && viabilityPercent != nil,
+            viabilityPercent: viabilityPercent ?? 100.0
         )
         HStack(spacing: 8) {
             ForEach([(6, 2.0, 200_000.0), (12, 1.0, 100_000.0), (24, 0.5, 50_000.0), (96, 0.1, 10_000.0)], id: \.0) { preset in
