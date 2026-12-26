@@ -24,6 +24,7 @@ struct ResultsView: View {
     @State private var viableOnly: Bool = true
 
     @State private var exportedFile: ExportedFile?
+    @State private var showsCalibration = false
 
     var body: some View {
         let p = theme.palette
@@ -33,8 +34,8 @@ struct ResultsView: View {
                 let q = analysis.quality
 
                 VStack(spacing: 14) {
-                    if let alert = analysis.alertText {
-                        QCAlertBanner(message: alert)
+                    if let alert = analysis.alert {
+                        QCAlertBanner(alert: alert) { showsCalibration = true }
                     }
 
                     // Hero Concentration + Viability Ring
@@ -49,7 +50,7 @@ struct ResultsView: View {
                                     .font(.system(size: 22, weight: .bold, design: .monospaced))
                                     .foregroundColor(p.textPrimary)
                                     .minimumScaleFactor(0.7)
-                                Text("cells / mL")
+                                Text(analysis.countsNuclei ? "nuclei / mL" : "cells / mL")
                                     .font(.caption.weight(.semibold))
                                     .foregroundColor(p.accent)
                                 Text(
@@ -64,17 +65,36 @@ struct ResultsView: View {
                         }
 
                         LabCard(padding: 12) {
-                            ViabilityRingGauge(percent: s.viabilityAvailable ? s.viabilityPercent : nil, size: 96)
+                            if analysis.countsNuclei {
+                                VStack(alignment: .trailing, spacing: 6) {
+                                    Text("\(s.includedTotal)")
+                                        .font(.system(size: 24, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(p.textPrimary)
+                                    Text("Total nuclei")
+                                        .font(.caption)
+                                        .foregroundColor(p.textSecondary)
+                                }
+                                .frame(minWidth: 96, alignment: .trailing)
+                            } else {
+                                VStack(alignment: .trailing, spacing: 6) {
+                                    ViabilityRingGauge(percent: analysis.shownViabilityPercent, size: 96)
+                                    if let interval = analysis.viabilityIntervalText {
+                                        Text(interval)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(p.textSecondary)
+                                    }
+                                }
+                            }
                         }
                     }
 
                     // Live / Dead / Mean / Poisson CV Strip
                     HStack(spacing: 8) {
-                        if s.viabilityAvailable {
+                        if analysis.showsViability {
                             StatChip(title: "Live", value: "\(s.includedLive)", tint: p.live)
                             StatChip(title: "Dead", value: "\(s.includedDead)", tint: p.dead)
                         } else {
-                            StatChip(title: "Cells", value: "\(s.includedTotal)", tint: p.textPrimary)
+                            StatChip(title: analysis.countsNuclei ? "Nuclei" : "Cells", value: "\(s.includedTotal)", tint: p.textPrimary)
                         }
                         StatChip(title: "Mean/Sq", value: String(format: "%.1f", s.meanPerLargeSquare), tint: p.accent)
                         StatChip(title: "CV", value: analysis.cvText, tint: p.textSecondary)
@@ -119,9 +139,11 @@ struct ResultsView: View {
                                             VStack(spacing: 2) {
                                                 Text("\(sq.total)")
                                                     .font(.system(.headline, design: .monospaced).weight(.bold))
-                                                Text("\(sq.live)L · \(sq.dead)D")
-                                                    .font(.system(size: 10, design: .monospaced))
-                                                    .foregroundColor(p.textSecondary)
+                                                if analysis.showsViability {
+                                                    Text("\(sq.live)L · \(sq.dead)D")
+                                                        .font(.system(size: 10, design: .monospaced))
+                                                        .foregroundColor(p.textSecondary)
+                                                }
                                             }
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 10)
@@ -145,7 +167,7 @@ struct ResultsView: View {
                                 Spacer()
                                 QCStatusBadge(status: q.status.rawValue)
                             }
-                            QCMetricRow(label: "Focus Sharpness", value: String(format: "%.0f LapVar", q.focusScore))
+                            QCMetricRow(label: "Cell Focus (0 to 100)", value: analysis.focusText)
                             QCMetricRow(label: "Glare / Clipping", value: String(format: "%.1f%%", q.glareRatio * 100))
                             QCMetricRow(label: "Illumination Uniformity", value: String(format: "%.0f%%", q.illuminationUniformity * 100))
                             QCMetricRow(label: "Calibration", value: String(format: "%.3f px/µm (%@)", analysis.calibration.pxPerMicron, analysis.scaleSourceText))
@@ -161,75 +183,7 @@ struct ResultsView: View {
                         }
                     }
 
-                    // Seeding & Passaging Calculator
-                    let plan = CountingEngine.seedingPlan(
-                        concentrationPerML: s.concentrationPerML,
-                        targetCellsPerWell: targetCellsPerWell,
-                        numWells: numWells,
-                        volumePerWellML: volumePerWellML,
-                        overagePercent: overagePercent,
-                        useLiveOnly: viableOnly && s.viabilityAvailable,
-                        viabilityPercent: s.viabilityPercent
-                    )
-                    LabCard {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Seeding & Passaging Calculator")
-                                .font(.subheadline.weight(.semibold))
-
-                            HStack(spacing: 8) {
-                                ForEach([(6, 2.0, 200_000.0), (12, 1.0, 100_000.0), (24, 0.5, 50_000.0), (96, 0.1, 10_000.0)], id: \.0) { preset in
-                                    Button("\(preset.0)-well") {
-                                        numWells = preset.0
-                                        volumePerWellML = preset.1
-                                        targetCellsPerWell = preset.2
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 6)
-                                    .background(numWells == preset.0 ? p.accent.opacity(0.2) : p.elevated)
-                                    .foregroundColor(numWells == preset.0 ? p.accent : p.textPrimary)
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                                }
-                            }
-
-                            if s.viabilityAvailable {
-                                Toggle("Count viable cells only", isOn: $viableOnly)
-                                    .font(.caption)
-                            } else {
-                                Text("Viability: N/A. The plan uses all cells, live and dead.")
-                                    .font(.caption)
-                                    .foregroundColor(p.warn)
-                            }
-
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Cell Suspension").font(.caption2).foregroundColor(p.textSecondary)
-                                    Text(String(format: "%.3f mL", plan.cellSuspensionML))
-                                        .font(.system(.headline, design: .monospaced).weight(.bold))
-                                        .foregroundColor(p.accent)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(10)
-                                .background(p.accent.opacity(0.14))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Fresh Media").font(.caption2).foregroundColor(p.textSecondary)
-                                    Text(String(format: "%.3f mL", plan.freshMediaML))
-                                        .font(.system(.headline, design: .monospaced).weight(.bold))
-                                        .foregroundColor(p.textPrimary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(10)
-                                .background(p.elevated)
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                            }
-
-                            Text(plan.guidance)
-                                .font(.caption)
-                                .foregroundColor(p.textSecondary)
-                        }
-                    }
+                    seedingCard(analysis)
 
                     // Save to Notebook & Watermark-Free Exports
                     LabCard {
@@ -269,8 +223,11 @@ struct ResultsView: View {
                 .padding()
                 // Edits after saving are not in the notebook yet.
                 .onChange(of: s) { _ in savedToast = false }
+            } else if appState.isAnalyzing {
+                ProgressView("Analyzing…").padding(.top, 80)
             }
         }
+        .navigationDestination(isPresented: $showsCalibration) { CalibrateView() }
         .sheet(item: $exportedFile) { file in
             ShareSheet(url: file.url)
         }
@@ -293,6 +250,97 @@ struct ResultsView: View {
         .onAppear {
             if project.isEmpty { project = settings.defaultProject }
             if operatorName.isEmpty { operatorName = settings.defaultOperator }
+        }
+    }
+
+    /// Pipetting volumes. When the concentration is in doubt they stay hidden until the user asks for them.
+    private func seedingCard(_ analysis: AnalysisResult) -> some View {
+        let p = theme.palette
+        let s = analysis.summary
+        let showsViability = analysis.showsViability
+        let plan = CountingEngine.seedingPlan(
+            concentrationPerML: s.concentrationPerML,
+            targetCellsPerWell: targetCellsPerWell,
+            numWells: numWells,
+            volumePerWellML: volumePerWellML,
+            overagePercent: overagePercent,
+            useLiveOnly: viableOnly && showsViability,
+            viabilityPercent: s.viabilityPercent
+        )
+        return LabCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Seeding & Passaging Calculator")
+                    .font(.subheadline.weight(.semibold))
+
+                if analysis.withholdsVolumes, !appState.usesVolumesAnyway {
+                    Text("Volumes are hidden because the concentration is in doubt.")
+                        .font(.caption)
+                        .foregroundColor(p.textSecondary)
+                    Button("Use anyway") { appState.usesVolumesAnyway = true }
+                        .font(.subheadline.weight(.semibold))
+                        .buttonStyle(.bordered)
+                } else {
+                    if analysis.withholdsVolumes {
+                        Label("The concentration is in doubt. Check these volumes yourself.", systemImage: "exclamationmark.triangle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(p.warn)
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach([(6, 2.0, 200_000.0), (12, 1.0, 100_000.0), (24, 0.5, 50_000.0), (96, 0.1, 10_000.0)], id: \.0) { preset in
+                            Button("\(preset.0)-well") {
+                                numWells = preset.0
+                                volumePerWellML = preset.1
+                                targetCellsPerWell = preset.2
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(numWells == preset.0 ? p.accent.opacity(0.2) : p.elevated)
+                            .foregroundColor(numWells == preset.0 ? p.accent : p.textPrimary)
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+
+                    if showsViability {
+                        Toggle("Count viable cells only", isOn: $viableOnly)
+                            .font(.caption)
+                    } else {
+                        Text(analysis.countsNuclei ? "The plan uses all nuclei." : "Viability: N/A. The plan uses all cells, live and dead.")
+                            .font(.caption)
+                            .foregroundColor(analysis.countsNuclei ? p.textSecondary : p.warn)
+                    }
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Cell Suspension").font(.caption2).foregroundColor(p.textSecondary)
+                            Text(String(format: "%.3f mL", plan.cellSuspensionML))
+                                .font(.system(.headline, design: .monospaced).weight(.bold))
+                                .foregroundColor(p.accent)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(p.accent.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Fresh Media").font(.caption2).foregroundColor(p.textSecondary)
+                            Text(String(format: "%.3f mL", plan.freshMediaML))
+                                .font(.system(.headline, design: .monospaced).weight(.bold))
+                                .foregroundColor(p.textPrimary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(p.elevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    Text(plan.guidance)
+                        .font(.caption)
+                        .foregroundColor(p.textSecondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -362,7 +410,7 @@ struct ResultsView: View {
                 case .cellsCSV:
                     let csv = ExportFormatter.detectionsCSV(
                         cells: analysis.cells,
-                        viabilityAvailable: analysis.viabilityAvailable
+                        viabilityAvailable: analysis.showsViability
                     )
                     return try ExportFiles.writeCSV(csv, sampleName: sampleName, suffix: "_detections.csv")
                 }

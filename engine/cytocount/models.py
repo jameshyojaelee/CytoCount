@@ -20,13 +20,47 @@ SCALE_AMBIGUOUS_WARNING = "Ruling spacing is ambiguous"  # followed by the detai
 RULING_ARTIFACT_WARNING = "Many counted objects lie on the ruling lines"
 LARGE_AREA_WARNING = "Ignored dark areas far larger than a cell"
 SMALL_CELL_WARNING = (
-    "Cells are very small at this magnification (<7 px); live/dead viability may underestimate live cells "
+    "Cells are very small at this magnification (<6.5 px); live/dead viability may underestimate live cells "
     "- use 10x for viability."
 )
 INVERTED_CELL_WARNING = (
     "Many cells are dark with a bright halo, as in phase contrast or out of focus; "
     "refocus microscope until live cells have bright centers."
 )
+
+
+class _WarningCodeMap(Dict[str, str]):
+    """Canonical warning code registry supporting membership, dict lookup, and attribute access."""
+
+    def __getattr__(self, name: str) -> str:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+WARNING_CODES: _WarningCodeMap = _WarningCodeMap({
+    "SCALE_ESTIMATED": "SCALE_ESTIMATED",
+    "SCALE_AMBIGUOUS": "SCALE_AMBIGUOUS",
+    "FOCUS_FAIL": "FOCUS_FAIL",
+    "FOCUS_SOFT": "FOCUS_SOFT",
+    "CROWDING_SATURATED": "CROWDING_SATURATED",
+    "CROWDING_CAUTION": "CROWDING_CAUTION",
+    "PACKING_HIGH": "PACKING_HIGH",
+    "CLIPPED_GRID": "CLIPPED_GRID",
+    "PARTIAL_GRID": "PARTIAL_GRID",
+    "UNEVEN_SQUARES": "UNEVEN_SQUARES",
+    "LOW_COUNT": "LOW_COUNT",
+    "RULING_ARTIFACTS": "RULING_ARTIFACTS",
+    "LARGE_AREA_IGNORED": "LARGE_AREA_IGNORED",
+    "SMALL_CELL_RES": "SMALL_CELL_RES",
+    "INVERTED_PHASE": "INVERTED_PHASE",
+    "VIABILITY_UNAVAILABLE": "VIABILITY_UNAVAILABLE",
+    "GLARE_HIGH": "GLARE_HIGH",
+    "UNEVEN_LIGHTING": "UNEVEN_LIGHTING",
+})
+
+VALID_STAIN_SEMANTICS = ("trypan_live_dead", "stained_is_target")
 
 
 def rotate_offset(dx: float, dy: float, degrees: float) -> Tuple[float, float]:
@@ -200,8 +234,16 @@ class DetectionParams:
     min_focus_score: float = 25.0
     max_glare_ratio: float = 0.12
 
+    # Sample-type semantics
+    cell_profile: str = "cell_line"
+    expected_diameter_um: float = 14.0
+    stain_semantics: str = "trypan_live_dead"  # "trypan_live_dead" | "stained_is_target"
+    viability_applicable: bool = True
+
     def __post_init__(self) -> None:
         self._validate()
+        if self.stain_semantics == "stained_is_target":
+            self.viability_applicable = False
         spec = self.chamber_type.spec
         if spec.default_px_per_micron is not None:
             # No ruling on the slide: count the whole field and never look for grid lines
@@ -246,6 +288,14 @@ class DetectionParams:
                 raise ValueError(f"custom_depth_mm must be between 1e-4 and 100, got {self.custom_depth_mm!r}")
         if number("max_processing_dim") < 64:
             raise ValueError(f"max_processing_dim must be at least 64, got {self.max_processing_dim!r}")
+        if number("expected_diameter_um") <= 0:
+            raise ValueError(f"expected_diameter_um must be greater than 0, got {self.expected_diameter_um!r}")
+        if not isinstance(self.cell_profile, str) or not self.cell_profile.strip():
+            raise ValueError(f"cell_profile must be a non-empty string, got {self.cell_profile!r}")
+        if self.stain_semantics not in VALID_STAIN_SEMANTICS:
+            raise ValueError(
+                f"stain_semantics must be one of {VALID_STAIN_SEMANTICS}, got {self.stain_semantics!r}"
+            )
 
     @property
     def effective_depth_mm(self) -> float:
@@ -426,6 +476,15 @@ class CountSummary:
     counted_area_mm2: float = 1.0     # area behind concentration_per_ml
     is_partial_grid: bool = False
     clipped_squares: int = 0
+    warning_codes: List[str] = field(default_factory=list)
+    range_status: str = "optimal"     # "none", "low_severe", "low_caution", "optimal", "crowded", "saturated"
+    range_reason: str = ""
+    packing_fraction: float = 0.0
+    unexplained_pct: Optional[float] = None
+    occupied_pct: Optional[float] = None
+    viability_ci95_low: Optional[float] = None
+    viability_ci95_high: Optional[float] = None
+    dispersion_p_value: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

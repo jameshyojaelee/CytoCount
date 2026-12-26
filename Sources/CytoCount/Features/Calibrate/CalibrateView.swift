@@ -73,6 +73,15 @@ struct CalibrateView: View {
                         .pickerStyle(.segmented)
 
                         HStack {
+                            Text("Cell Type")
+                                .font(.subheadline)
+                                .foregroundColor(p.textSecondary)
+                            Spacer()
+                            CellTypePicker()
+                                .pickerStyle(.menu)
+                        }
+
+                        HStack {
                             Text("Chamber")
                                 .font(.subheadline)
                                 .foregroundColor(p.textSecondary)

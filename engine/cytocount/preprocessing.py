@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image, ImageOps
 from scipy import ndimage
+
+
+# Focus score shared by the JS, Python and Swift engines (contract/spec.json: soft below 25, fail below 10). A port of
+# cellFocusScore in web/engine/cv-core.js: the gains and the noise share belong to its kernels, so change them there first.
+FOCUS_SIGMA = 1.2                # smoothing (working px) that takes out sensor noise before sharpness is measured ...
+FOCUS_PX_PER_UM = 0.75           # ... up to this many px per um; above it the smoothing grows with the cells
+FOCUS_NOISE_LEFT = 0.043         # share of the noise variance left in the Laplacian after it (20 without it)
+CELL_FOCUS_GAIN = 0.85           # bring the sharpness of cells ...
+RULING_FOCUS_GAIN = 2.5          # ... and of rulings to one scale
+KERNEL_REACH = 2.3               # radius of the smoothing kernels, in sigmas
+MIN_FOCUS_SPOTS = 8              # fewest cells whose sharpness says more than that of the whole view
+BLURRED_CELL_CONTRAST = 11.0     # times the usual unevenness of the glass; mottled C-Chip blanks reach the density below at 10
+BLURRED_CELLS_PER_MM2 = 30.0     # blank glass with dust and rests of the rulings stays below this ...
+BLURRED_CELLS_PER_MM2_PLAIN = 5.0  # ... or below this where no rulings are in view
+
+_CROSS_LAPLACIAN_NOISE = float(np.sqrt(20.0))  # standard deviation of 4-neighbor Laplacian of unit white noise
 
 
 @dataclass
@@ -188,7 +204,7 @@ class ImagePreprocessor:
         illumination, flat_rgb, flat_luma, uniformity = ImagePreprocessor._flat_field(rgb, luma, fov_mask)
 
         # 3) Quality metrics inside valid FOV
-        focus_score = ImagePreprocessor._focus_score(flat_luma, fov_mask)
+        focus_score = ImagePreprocessor._sharpness(flat_luma, fov_mask)
         glare_ratio = ImagePreprocessor._glare_ratio(luma, fov_mask)
 
         return PreprocessedImage(
@@ -378,30 +394,121 @@ class ImagePreprocessor:
         return illum.astype(np.float32), flat_rgb.astype(np.float32), flat_luma, uniformity
 
     @staticmethod
-    def _focus_score(flat_luma: np.ndarray, fov_mask: np.ndarray, rulings: Optional[np.ndarray] = None) -> float:
-        """Noise-immune variance of Laplacian inside FOV (scaled so standard ~25+ thresholds apply).
+    def noise_level(src: np.ndarray, mask: np.ndarray) -> float:
+        """Standard deviation of the pixel noise inside ``mask``, from the typical size of its finest structure.
 
-        Smoothing (sigma=1.2) attenuates pixel-level sensor noise, and subtracting the robust MAD-squared
-        noise floor prevents noisy blurred photos from scoring high. Pixels on ``rulings`` are left out
-        when provided: their high contrast would pass a photo whose cells are out of focus.
+        Cells and shading are smooth from one pixel to the next, so unlike the spread of all values this does not
+        grow with the number of cells in view.
         """
-        h, w = flat_luma.shape
-        if min(h, w) < 4:
+        size = np.abs(ImagePreprocessor._laplacian(src))[::2, ::2][mask[1:-1, 1:-1][::2, ::2]]
+        return float(1.4826 * np.median(size) / _CROSS_LAPLACIAN_NOISE) if size.size else 0.0
+
+    @staticmethod
+    def focus_score(
+        prep: PreprocessedImage,
+        grid_mask: np.ndarray,
+        inpainted_luma: np.ndarray,
+        px_per_um: float,
+        cells_xy: Sequence[Tuple[float, float]],
+    ) -> float:
+        """Sharpness of what matters in the photo, on the scale all engines share: below 25 is soft, below 10 fails.
+
+        Rulings stay sharp when the cells above them are not, so with enough cells in view, sharp or blurred, it is
+        that of a typical one of them, whatever their number. Otherwise it is that of the rulings. Noise looks like
+        fine detail, so it is smoothed away and what is left is subtracted. ``px_per_um`` and ``cells_xy`` (centers
+        of the counted cells) are in working pixels.
+        """
+        flat, fov = prep.flat_luma, prep.fov_mask
+        h, w = flat.shape
+        if min(h, w) < 5:
             return 0.0
-        smoothed = ndimage.gaussian_filter(flat_luma, sigma=1.2)
-        lap = ndimage.laplace(smoothed * 200.0)
-        # Exclude 4px border of FOV mask
-        inner = ndimage.binary_erosion(fov_mask, iterations=4)
-        if rulings is not None and rulings.any():
-            inner &= ~ndimage.binary_dilation(rulings, iterations=2)
-        vals = lap[inner] if np.any(inner) else lap.ravel()
-        if vals.size == 0:
+        has_lines = bool(grid_mask.any())
+        lines = ndimage.binary_dilation(grid_mask, iterations=2) if has_lines else grid_mask
+        open_mask = fov & ~lines
+        spots = np.asarray(cells_xy, dtype=np.float64).reshape(-1, 2)
+        if len(spots) < MIN_FOCUS_SPOTS:
+            spots = ImagePreprocessor._find_blurred_cells(inpainted_luma, fov, grid_mask, px_per_um)
+        if not len(spots) and not has_lines:
+            return prep.focus_score
+
+        # The more pixels a cell has, the softer each step from one to the next, which must not count as blur
+        zoom = max(1.0, min(px_per_um / FOCUS_PX_PER_UM, min(h, w) / 40.0))
+        noise = 200.0 * ImagePreprocessor.noise_level(flat, open_mask)
+        floor = FOCUS_NOISE_LEFT * noise * noise / zoom ** 2
+        smooth = ImagePreprocessor._smooth(flat, FOCUS_SIGMA * zoom)
+        if not len(spots):
+            energy = ImagePreprocessor._sharpness(smooth, fov & lines, margin=1)
+            return round(max(0.0, RULING_FOCUS_GAIN * (energy * zoom ** 4 - floor)), 2)
+
+        lap = np.zeros((h, w), dtype=np.float64)
+        lap[1:-1, 1:-1] = 200.0 * ImagePreprocessor._laplacian(smooth)
+        reach = max(4.0, min(12.0 * px_per_um, min(h, w) / 8.0))
+        energies: List[float] = []
+        for cx, cy in spots:
+            y0, y1 = max(1, int(np.ceil(cy - reach))), min(h - 2, int(np.floor(cy + reach)))
+            x0, x1 = max(1, int(np.ceil(cx - reach))), min(w - 2, int(np.floor(cx + reach)))
+            if y0 > y1 or x0 > x1:
+                continue
+            rows, cols = np.ogrid[y0:y1 + 1, x0:x1 + 1]
+            near = (cols - cx) ** 2 + (rows - cy) ** 2 <= reach * reach
+            values = lap[y0:y1 + 1, x0:x1 + 1][near & open_mask[y0:y1 + 1, x0:x1 + 1]]
+            if values.size >= 12:
+                energies.append(float(np.var(values)))
+        typical = float(np.median(energies)) if energies else 0.0
+        return round(max(0.0, CELL_FOCUS_GAIN * (typical * zoom ** 4 - floor)), 2)
+
+    @staticmethod
+    def _find_blurred_cells(luma: np.ndarray, fov: np.ndarray, grid_mask: np.ndarray, px_per_um: float) -> np.ndarray:
+        """Spots (x, y) the size of a blurred cell, clearly above the unevenness of the glass; none if too few."""
+        h, w = luma.shape
+        none = np.empty((0, 2))
+        sigma = 7.0 * px_per_um  # a 14 um cell spread to about twice its size
+        if not 1.5 <= sigma <= min(h, w) / 20.0:
+            return none
+        blurred = ImagePreprocessor._smooth(luma, sigma)
+        size = np.zeros((h, w), dtype=np.float32)
+        size[1:-1, 1:-1] = np.abs(sigma * sigma * ImagePreprocessor._laplacian(blurred))
+        # Judged off the rulings: this engine leaves them smoother than the glass, and on a dense grid they are half the view
+        usual = size[fov & ~grid_mask]
+        floor = max(0.012, BLURRED_CELL_CONTRAST * float(np.median(usual))) if usual.size else 0.012
+        has_lines = bool(grid_mask.any())
+        edge, apart = int(np.ceil(3.0 * sigma)), int(np.ceil(2.2 * sigma))  # apart: skips the ring around each spot
+        if 2 * edge >= min(h, w):
+            return none
+        open_mask = np.zeros((h, w), dtype=bool)
+        core = np.s_[edge:h - edge, edge:w - edge]
+        open_mask[core] = (
+            fov[core] & fov[:h - 2 * edge, edge:w - edge] & fov[2 * edge:, edge:w - edge]
+            & fov[edge:h - edge, :w - 2 * edge] & fov[edge:h - edge, 2 * edge:]
+        )
+        if has_lines:
+            open_mask &= ~ndimage.binary_dilation(grid_mask, iterations=int(np.ceil(sigma)))
+        is_peak = open_mask & (size >= floor) & (size == ndimage.maximum_filter(size, size=2 * apart + 1))
+        rows, cols = np.nonzero(is_peak)
+        per_mm2 = BLURRED_CELLS_PER_MM2 if has_lines else BLURRED_CELLS_PER_MM2_PLAIN
+        expected = per_mm2 * np.count_nonzero(open_mask) / (px_per_um * px_per_um * 1e6)
+        return np.column_stack([cols, rows]) if rows.size >= max(MIN_FOCUS_SPOTS, expected) else none
+
+    @staticmethod
+    def _laplacian(src: np.ndarray) -> np.ndarray:
+        """4-neighbor Laplacian of all pixels but the outermost ones."""
+        return src[:-2, 1:-1] + src[2:, 1:-1] + src[1:-1, :-2] + src[1:-1, 2:] - 4.0 * src[1:-1, 1:-1]
+
+    @staticmethod
+    def _smooth(src: np.ndarray, sigma: float) -> np.ndarray:
+        """Gaussian blur with the kernel of the other engines: cut off early, edge pixels repeated."""
+        radius = max(1, int(np.ceil(KERNEL_REACH * sigma)))
+        return ndimage.gaussian_filter(src, sigma=sigma, mode="nearest", radius=radius)
+
+    @staticmethod
+    def _sharpness(luma: np.ndarray, mask: np.ndarray, margin: int = 3) -> float:
+        """Variance of the Laplacian inside ``mask``, at least ``margin`` px away from its rim."""
+        h, w = luma.shape
+        if min(h, w) < 5:
             return 0.0
-        var = float(np.var(vals))
-        med = float(np.median(vals))
-        mad_sigma = float(np.median(np.abs(vals - med)) * 1.4826)
-        excess = max(0.0, var - mad_sigma * mad_sigma)
-        return round(28.0 * excess, 2)
+        inner = ndimage.binary_erosion(mask, iterations=margin)[2:-2, 2:-2]
+        values = 200.0 * ImagePreprocessor._laplacian(luma)[1:-1, 1:-1][inner].astype(np.float64)
+        return round(float(np.var(values)), 2) if values.size > 1 else 0.0
 
     @staticmethod
     def _glare_ratio(luma: np.ndarray, fov_mask: np.ndarray) -> float:

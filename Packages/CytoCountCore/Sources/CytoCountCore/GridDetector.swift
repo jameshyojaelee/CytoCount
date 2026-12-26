@@ -415,7 +415,8 @@ public enum GridDetector {
             subSquareStepX: (lattice?.stepX ?? 0) * invScale,
             subSquareStepY: (lattice?.stepY ?? 0) * invScale,
             squareCoverages: squareCoverages,
-            scaleEstimated: !autoDetected && !hasManualScale
+            scaleEstimated: !autoDetected && !hasManualScale,
+            scaleAmbiguous: ambiguousPitch
         )
 
         let looksLikeOtherChamber = chamberType == .neubauerImproved && tripleStep == 4 && ruling?.lineX == 250

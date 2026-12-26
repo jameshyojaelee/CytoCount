@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "description": "Scores of the 8 synthetic scenarios that run_benchmark.py --check compares against. Written by run_benchmark.py --write-baseline; do not edit by hand.",
+  "engine_version": "2.8.0",
+  "engine_sha256": "faf531aa514a7c094b467291eb9be93e84ddfe13bb9996960d794d3e22088f47",
+  "scenarios": {
+    "01_blank_control": {
+      "gt_count": 0,
+      "count": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "blank_fp": 0,
+      "viability_cell_acc": 1.0,
+      "slide_viab_err": 0.0,
+      "scale_err_pct": 0.67
+    },
+    "02_standard_10x_optimal": {
+      "gt_count": 60,
+      "count": 59,
+      "precision": 1.0,
+      "recall": 0.9833,
+      "f1": 0.9916,
+      "blank_fp": null,
+      "viability_cell_acc": 1.0,
+      "slide_viab_err": 0.34,
+      "scale_err_pct": 0.67
+    },
+    "03_clumped_doublets": {
+      "gt_count": 70,
+      "count": 69,
+      "precision": 1.0,
+      "recall": 0.9857,
+      "f1": 0.9928,
+      "blank_fp": null,
+      "viability_cell_acc": 1.0,
+      "slide_viab_err": 1.08,
+      "scale_err_pct": 0.55
+    },
+    "04_tilted_uneven_eyepiece": {
+      "gt_count": 52,
+      "count": 51,
+      "precision": 1.0,
+      "recall": 0.9808,
+      "f1": 0.9903,
+      "blank_fp": null,
+      "viability_cell_acc": 1.0,
+      "slide_viab_err": 1.43,
+      "scale_err_pct": 0.35
+    },
+    "05_low_viability_stress": {
+      "gt_count": 59,
+      "count": 60,
+      "precision": 0.9833,
+      "recall": 1.0,
+      "f1": 0.9916,
+      "blank_fp": null,
+      "viability_cell_acc": 1.0,
+      "slide_viab_err": 0.51,
+      "scale_err_pct": 0.67
+    },
+    "06_high_density": {
+      "gt_count": 135,
+      "count": 134,
+      "precision": 1.0,
+      "recall": 0.9926,
+      "f1": 0.9963,
+      "blank_fp": null,
+      "viability_cell_acc": 1.0,
+      "slide_viab_err": 0.15,
+      "scale_err_pct": 0.23
+    },
+    "07_dim_noisy_capture": {
+      "gt_count": 45,
+      "count": 42,
+      "precision": 1.0,
+      "recall": 0.9333,
+      "f1": 0.9655,
+      "blank_fp": null,
+      "viability_cell_acc": 0.9762,
+      "slide_viab_err": 0.63,
+      "scale_err_pct": 0.64
+    },
+    "08_full_3x3_grid_4x": {
+      "gt_count": 110,
+      "count": 106,
+      "precision": 1.0,
+      "recall": 0.9636,
+      "f1": 0.9815,
+      "blank_fp": null,
+      "viability_cell_acc": 1.0,
+      "slide_viab_err": 0.75,
+      "scale_err_pct": 0.0
+    }
+  }
+}

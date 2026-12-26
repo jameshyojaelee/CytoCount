@@ -5,6 +5,10 @@
 
 import { isCompensated } from "./db.js";
 
+/** Written into exports, so a number can be traced to the engine that made it. Same version as in pyproject.toml. */
+export const ENGINE_NAME = "js";
+export const ENGINE_VERSION = "2.8.0";
+
 const NUMERIC = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 
 /** One CSV cell. Text a spreadsheet would run as a formula gets a leading apostrophe. */
@@ -17,9 +21,8 @@ export function csvCell(v) {
 /** Without color, live and dead cells cannot be told apart. */
 export const isGrayscale = (s) => s?.viability_available === false;
 
-/** Viability in percent, or null when there is none: a grayscale image, or no counted cells. */
-export const viabilityOf = (s) =>
-  !s || isGrayscale(s) || s.included_total === 0 || !Number.isFinite(s.viability_percent) ? null : s.viability_percent;
+/** Viability in percent, or null when there is none to show. `quality` may be the stored one or that of `effectiveQuality`. */
+export const viabilityOf = (s, quality) => (noViabilityReason(s, quality) ? null : s.viability_percent);
 
 /** Below this scale a 15 µm cell is under 2 px wide, so nothing can be counted. */
 const MIN_PLAUSIBLE_PX_PER_UM = 0.1;
@@ -28,7 +31,8 @@ const MIN_PLAUSIBLE_PX_PER_UM = 0.1;
 function manualScaleWarnings(cal, s) {
   if (!cal || cal.auto_detected || cal.scale_estimated || cal.known_scale) return [];
   const out = [];
-  if (cal.px_per_micron < MIN_PLAUSIBLE_PX_PER_UM) out.push(`Check the scale: at ${cal.px_per_micron.toFixed(3)} px/µm, cells are too small to count.`);
+  const px = cal.px_per_micron;
+  if (Number.isFinite(px) && px < MIN_PLAUSIBLE_PX_PER_UM) out.push(`Check the scale: at ${px.toFixed(3)} px/µm, cells are too small to count.`);
   const squareMm2 = { single_square_1mm: 1, full_grid_3mm: 1, center_5x5_1mm: 0.04 }[cal.grid_mode];
   if (squareMm2 && !cal.is_partial_grid && s?.counted_area_mm2 < 0.5 * squareMm2 * s.squares_counted) {
     out.push("Check the scale and grid position: less than half of the counted grid is in the photo.");
@@ -36,37 +40,298 @@ function manualScaleWarnings(cal, s) {
   return out;
 }
 
-/** Notes about density and cut-off squares. Any other warning, also one added to the engine later, is a doubt about the photo. */
-const HARMLESS_NOTE = /^(Partial grid|Low density|High density|Uneven counts)|cut off by the image|counted over the visible area/i;
+// ---------- QC codes and verdict ----------
+
+// `warning_codes`, `verdict_priority`, `range_statuses`, `range_thresholds` and `focus_scale` of contract/spec.json.
+export const WARNING_CODES = Object.freeze([
+  "SCALE_ESTIMATED", "SCALE_AMBIGUOUS", "FOCUS_FAIL", "FOCUS_SOFT", "CROWDING_SATURATED", "CROWDING_CAUTION",
+  "PACKING_HIGH", "CLIPPED_GRID", "PARTIAL_GRID", "UNEVEN_SQUARES", "LOW_COUNT", "RULING_ARTIFACTS",
+  "LARGE_AREA_IGNORED", "SMALL_CELL_RES", "INVERTED_PHASE", "VIABILITY_UNAVAILABLE", "GLARE_HIGH", "UNEVEN_LIGHTING",
+]);
+export const VERDICT_PRIORITY = Object.freeze([
+  "SCALE_ESTIMATED", "SCALE_AMBIGUOUS", "FOCUS_FAIL", "CROWDING_SATURATED", "FOCUS_SOFT", "CLIPPED_GRID",
+  "PACKING_HIGH", "CROWDING_CAUTION", "UNEVEN_SQUARES", "LOW_COUNT",
+]);
+export const RANGE_STATUSES = Object.freeze(["none", "low_severe", "low_caution", "optimal", "crowded", "saturated"]);
+const LOW_SEVERE_N = 30, LOW_CAUTION_N = 100;
+const FOCUS_SOFT_BELOW = 25, FOCUS_FAIL_BELOW = 10;
+
+/** Codes about density, the grid, or the stain. They do not lower `qc_status`; any other code is a doubt about the photo. */
+const NOT_A_PHOTO_DOUBT = new Set([
+  "CROWDING_SATURATED", "CROWDING_CAUTION", "PACKING_HIGH", "CLIPPED_GRID", "PARTIAL_GRID", "UNEVEN_SQUARES", "LOW_COUNT",
+  "VIABILITY_UNAVAILABLE",
+]);
+const isPhotoDoubt = (code) => !NOT_A_PHOTO_DOUBT.has(code);
+/** Codes that depend on which squares and cells are counted, so an edit can settle them. */
+const COUNT_CODES = new Set(["CLIPPED_GRID", "PARTIAL_GRID", "UNEVEN_SQUARES", "LOW_COUNT", "CROWDING_CAUTION", "PACKING_HIGH"]);
+
+/** Only for records saved before engines wrote `warning_codes`: how their warnings begin or read. */
+const PROSE_CODES = [
+  [/^(Grid not found|Grid lines not detected|Scale unknown)/i, "SCALE_ESTIMATED"],
+  [/^(Ambiguous|Ruling spacing is ambiguous|Check the scale)/i, "SCALE_AMBIGUOUS"],
+  [/^(Soft focus|Low focus|Out of focus)/i, "FOCUS_SOFT"], // the focus score tells whether it failed
+  [/^(Cells not resolved|Too dense to count|Overcrowded)/i, "CROWDING_SATURATED"],
+  [/^(Crowded|High (cell )?density)/i, "CROWDING_CAUTION"],
+  [/^Partial grid/i, "PARTIAL_GRID"],
+  [/^Clipped grid|cut off by the image|counted over the visible area/i, "CLIPPED_GRID"],
+  [/^Uneven (counts|distribution)/i, "UNEVEN_SQUARES"],
+  [/^Low (cell )?density/i, "LOW_COUNT"],
+  [/lie on (grid|the ruling) lines/i, "RULING_ARTIFACTS"],
+  [/^Ignored .*dark area/i, "LARGE_AREA_IGNORED"],
+  [/^Cells are (only about|very small)/i, "SMALL_CELL_RES"],
+  [/^Many cells are dark with a bright halo/i, "INVERTED_PHASE"],
+  [/^Viability unavailable/i, "VIABILITY_UNAVAILABLE"],
+  [/^High glare/i, "GLARE_HIGH"],
+  [/^Uneven (lighting|illumination)/i, "UNEVEN_LIGHTING"],
+];
+
+/** Warning code of a warning text, or "" when it has none. Pooled warnings may start with the photos, as in "#1, #2: ". */
+function warningCodeOf(text) {
+  const plain = String(text ?? "").replace(/^#\d+(, #\d+)*: /, "");
+  return PROSE_CODES.find(([pattern]) => pattern.test(plain))?.[1] ?? "";
+}
+
+/** Codes of a quality or summary object, plus the warnings that have none. Texts are read only when it has no codes. */
+function codesIn(part) {
+  if (part?.warning_codes?.length) return { codes: part.warning_codes, uncoded: [] };
+  const texts = part?.warnings || [];
+  return { codes: texts.map(warningCodeOf).filter(Boolean), uncoded: texts.filter((w) => !warningCodeOf(w)) };
+}
+
+/** Focus code for a score, or "" when it is sharp or unknown. `minScore` is where soft focus starts. */
+function focusCode(score, minScore = FOCUS_SOFT_BELOW) {
+  if (!Number.isFinite(score) || score >= minScore) return "";
+  return score < (minScore * FOCUS_FAIL_BELOW) / FOCUS_SOFT_BELOW ? "FOCUS_FAIL" : "FOCUS_SOFT";
+}
+
+/** Range status the engine measured, or "" for counts saved before it did. */
+const measuredRange = (s) => (RANGE_STATUSES.includes(s?.range_status) ? s.range_status : "");
+
+const isSaturated = (s, quality) =>
+  measuredRange(s) ? s.range_status === "saturated" : [s, quality].some((x) => codesIn(x).codes.includes("CROWDING_SATURATED"));
+
+function isFocusFailed(s, quality) {
+  const codes = [s, quality].flatMap((x) => codesIn(x).codes);
+  if (codes.includes("FOCUS_FAIL")) return true;
+  // The score depends on the size of a cell, so it proves nothing while the scale is in doubt.
+  return !quality?.warning_codes?.includes("FOCUS_SOFT") && !codes.includes("SCALE_AMBIGUOUS") && !s?.is_pooled &&
+    quality?.qc_status !== "pass" && focusCode(quality?.focus_score) === "FOCUS_FAIL";
+}
+
+/** Why a brightfield count has no viability to show, or "" when it has one. */
+function noViabilityReason(s, quality) {
+  if (!s) return "unknown";
+  if (s.viability_applicable === false) return "nuclei";
+  if (isSaturated(s, quality)) return "saturated";
+  if (isFocusFailed(s, quality)) return "focus";
+  if (s.included_total === 0) return "empty";
+  if (isGrayscale(s)) return [s, quality].some((x) => codesIn(x).codes.includes("SMALL_CELL_RES")) ? "small cells" : "grayscale";
+  return Number.isFinite(s.viability_percent) ? "" : "unknown";
+}
 
 /**
- * QC verdict of a brightfield count, shared by the screen, the voice readout, and the exports. The engine judges
+ * QC of a brightfield count, shared by the screen, the voice readout, and the exports. The engine judges
  * the photo as it was counted. A scale set by hand since then settles the warnings about an unknown one.
+ * `status` is about the photo only, as `qc_status` is in every engine: density and low counts are in `range_status`,
+ * and `resolveVerdict` weighs both. `warning_codes` holds the codes that still apply, in contract order.
  */
 export function effectiveQuality({ quality, calibration: cal, summary: s, params } = {}) {
   const q = quality || {};
-  const scaleEstimated = cal?.scale_estimated === true;
-  let warnings = [...new Set([...(q.warnings || []), ...(s?.warnings || [])])];
-  const asCounted = warnings.length;
-  if (cal?.user_adjusted && !scaleEstimated) {
+  // Engines copy the warnings of the first count into the quality. Only the summary is counted again after an edit.
+  const isStale = (code) => COUNT_CODES.has(code) && Array.isArray(q.warning_codes?.length ? s?.warning_codes : s?.warnings);
+  const first = codesIn(q), latest = codesIn(s);
+  const codes = new Set([...first.codes.filter((code) => !isStale(code)), ...latest.codes]);
+  // An engine that writes codes gives one to every doubt. Only without codes is an unknown text a doubt in itself.
+  const uncoded = [q, s].some((x) => Array.isArray(x?.warning_codes)) ? [] : [...first.uncoded, ...latest.uncoded];
+  const old = (q.warnings || []).filter((w) => !(Array.isArray(s?.warnings) && COUNT_CODES.has(warningCodeOf(w)) && !s.warnings.includes(w)));
+  let warnings = [...new Set([...old, ...(s?.warnings || [])])];
+
+  const isGuessed = cal?.scale_estimated === true || s?.scale_estimated === true;
+  let isSettled = false;
+  if (cal?.user_adjusted && !isGuessed) {
     // Only resizing the grid settles an ambiguous scale, and it sets the flag to false. Moving or turning it does not.
-    warnings = warnings.filter((w) => !/^(Grid not found|Scale unknown)/i.test(w) && !(cal.scale_ambiguous === false && /^Ambiguous/i.test(w)));
+    const settled = cal.scale_ambiguous === false ? ["SCALE_ESTIMATED", "SCALE_AMBIGUOUS"] : ["SCALE_ESTIMATED"];
+    isSettled = settled.filter((code) => codes.delete(code)).length > 0;
+    warnings = warnings.filter((w) => !settled.includes(warningCodeOf(w)));
   }
-  const isSettled = warnings.length < asCounted;
-  const ambiguous = Boolean(cal?.scale_ambiguous) || warnings.some((w) => /^Ambiguous/i.test(w));
+  if (isGuessed) codes.add("SCALE_ESTIMATED");
+  if (cal?.scale_ambiguous) codes.add("SCALE_AMBIGUOUS");
+  const scaleEstimated = codes.has("SCALE_ESTIMATED");
+  const ambiguous = codes.has("SCALE_AMBIGUOUS");
   const manual = manualScaleWarnings(cal, s);
-  const checkScale = ambiguous || manual.length > 0 || warnings.some((w) => /scale unknown|grid not found/i.test(w));
+  if (manual.length) codes.add("SCALE_AMBIGUOUS");
+  const checkScale = scaleEstimated || codes.has("SCALE_AMBIGUOUS");
   warnings.unshift(...manual);
 
-  let status = q.qc_status || "pass";
-  if (scaleEstimated) status = "fail";
-  else if (isSettled && !ambiguous && (q.focus_score ?? 100) >= (params?.min_focus_score ?? 25) * 0.35) {
-    // The scale was the problem, and it is known now. Any other problem with the photo is still there.
-    status = warnings.some((w) => !HARMLESS_NOTE.test(w)) ? "warn" : "pass";
+  // An engine that names the focus problem is believed. Otherwise the score decides, unless the scale it rests on is unclear.
+  const isNamed = [q, s].some((x) => x?.warning_codes?.some((code) => /^FOCUS_/.test(code)));
+  if (!isNamed && !s?.fluorescence && !s?.is_pooled) {
+    const focus = focusCode(q.focus_score, params?.min_focus_score);
+    if (focus) {
+      codes.delete("FOCUS_SOFT");
+      codes.add(ambiguous ? "FOCUS_SOFT" : focus);
+    }
   }
-  if (status === "pass" && checkScale) status = "warn";
-  return { status, warnings, scaleEstimated, checkScale, ambiguous };
+
+  // The summary is counted again after every edit, so its range and total overrule codes from the first count.
+  const range = measuredRange(s), n = s?.included_total;
+  if (range) {
+    codes.delete("CROWDING_SATURATED");
+    codes.delete("CROWDING_CAUTION");
+    if (range === "saturated") codes.add("CROWDING_SATURATED");
+    else if (range === "crowded") codes.add("CROWDING_CAUTION");
+    else codes.delete("PACKING_HIGH");
+  } else if (s?.density_status === "high" && !codes.has("CROWDING_SATURATED")) codes.add("CROWDING_CAUTION");
+  if (range || Number.isFinite(n)) {
+    if (range ? range === "low_severe" : n > 0 && n < LOW_SEVERE_N) codes.add("LOW_COUNT");
+    else codes.delete("LOW_COUNT");
+  }
+
+  const hasDoubt = [...codes].some(isPhotoDoubt);
+  let status = q.qc_status || s?.qc_status || "pass";
+  // The scale was the problem, and it is known now. Any other problem with the photo is still there.
+  if (isSettled && !ambiguous) status = hasDoubt || uncoded.length ? "warn" : "pass";
+  if (scaleEstimated || codes.has("FOCUS_FAIL")) status = "fail";
+  else if (status === "pass" && hasDoubt) status = "warn";
+  const order = (code) => (WARNING_CODES.indexOf(code) + 1 || WARNING_CODES.length + 1);
+  return {
+    status, warnings, scaleEstimated, checkScale, ambiguous,
+    warning_codes: [...codes].sort((a, b) => order(a) - order(b)),
+    isAssessed: Boolean(q.qc_status || s?.qc_status),
+  };
 }
+
+/** Line 1 of every export of a count whose cells were not resolved. */
+export const SATURATED_WARNING =
+  "WARNING: CELLS NOT RESOLVED (too dense, too small, or blurred; count likely reads much lower). Dilute 10x and recount.";
+
+const verdictText = (severity, title, detail, actionLabel = null, actionType = null) => ({ severity, title, detail, actionLabel, actionType });
+
+const VERDICTS = {
+  SCALE_ESTIMATED: verdictText("fail", "Grid not found", "The scale is a guess, and so is the concentration. Use 2-Tap Scale or align the grid.", "2-Tap Scale", "two_tap"),
+  SCALE_AMBIGUOUS: verdictText("warn", "Check scale", "The scale is uncertain, so the concentration may be off many times over.", "Check Scale", "two_tap"),
+  FOCUS_FAIL: verdictText("fail", "Out of focus", "Too blurred to count or to tell live from dead. Refocus and retake the photo.", "Retake", "retake"),
+  CROWDING_SATURATED: verdictText("fail", "Cells not resolved", "Cells not resolved: too dense, too small, or blurred. Count likely reads much lower. Dilute 10x and recount.", "Dilute 10x", "show_mix"),
+  FOCUS_SOFT: verdictText("warn", "Soft focus", "Some cells may be missed or misread. Refocus and retake if they look blurred.", "Retake", "retake"),
+  CLIPPED_GRID: verdictText("caution", "Grid cut off", "Some squares are cut off by the photo or eyepiece edge. Only the visible area was counted.", "Retake", "retake"),
+  PACKING_HIGH: verdictText("caution", "Cells tightly packed", "Touching cells may be counted as one. Dilute and recount.", "Show mix", "show_mix"),
+  CROWDING_CAUTION: verdictText("caution", "Crowded", "Touching cells may be counted as one. Consider diluting.", "Show mix", "show_mix"),
+  UNEVEN_SQUARES: verdictText("caution", "Uneven squares", "Squares differ by more than chance. Resuspend gently, then count more.", "Pool more", "pool_more"),
+  LOW_COUNT: verdictText("caution", "Low count", "", "Pool more", "pool_more"),
+  // Doubts about the photo without a place in `verdict_priority`. They come after it, so that no doubtful photo reads as good.
+  SMALL_CELL_RES: verdictText("warn", "Cells very small", "Many may be missed, and viability can be off either way. Use a higher magnification.", "Retake", "retake"),
+  INVERTED_PHASE: verdictText("warn", "Dark cells, bright halo", "Looks like phase contrast or poor focus. Refocus until live cells have bright centers.", "Retake", "retake"),
+  RULING_ARTIFACTS: verdictText("warn", "Check grid lines", "Many counted objects lie on grid lines. Some may be parts of the lines."),
+  LARGE_AREA_IGNORED: verdictText("warn", "Dark area ignored", "Cells inside a large dark area were not counted. Check the photo."),
+  GLARE_HIGH: verdictText("warn", "High glare", "Bright areas may hide cells. Lower the light and retake.", "Retake", "retake"),
+  UNEVEN_LIGHTING: verdictText("warn", "Uneven lighting", "Corrected, but cells in dark corners may be missed.", "Retake", "retake"),
+  QC_FAIL: verdictText("fail", "Unverified count", "The photo failed quality control. Check focus and grid, or retake it.", "Retake", "retake"),
+  QC_WARN: verdictText("warn", "Check photo", "Quality control raised a doubt. Check the photo before using the count."),
+};
+const NEEDS_OVERRIDE = ["SCALE_ESTIMATED", "SCALE_AMBIGUOUS", "FOCUS_FAIL", "CROWDING_SATURATED"];
+
+const unitOf = (s) => (s?.viability_applicable === false ? "nuclei" : "cells");
+
+/** "+/-57% (95% CI 1.0e5 to 3.6e5 cells/mL)", from the wider side of the interval. "" when unknown or zero. */
+function uncertaintyText(s) {
+  const c = s.concentration_per_ml, low = s.concentration_ci95_low, high = s.concentration_ci95_high;
+  if (!(c > 0)) return "";
+  const hasLimits = Number.isFinite(low) && high > c;
+  const percent = hasLimits ? (100 * Math.max(high - c, c - low)) / c : 1.96 * s.poisson_cv_percent;
+  if (!Number.isFinite(percent)) return "";
+  return `+/-${Math.round(percent)}%${hasLimits ? ` (95% CI ${formatConcPlain(low)} to ${formatConcPlain(high)} ${unitOf(s)}/mL)` : ""}`;
+}
+
+/** What a count of zero still allows, as in "< 36,889 cells/mL (95% upper limit)". "" when the counted volume is unknown. */
+function zeroCountText(s, params) {
+  const high = s.concentration_ci95_high > 0
+    ? s.concentration_ci95_high
+    : (ZERO_COUNT_UPPER_95 * 1000 * s.dilution_factor) / (s.counted_area_mm2 * depthOf(s, params));
+  return high > 0 && Number.isFinite(high) ? `< ${formatConcPlain(high)} ${unitOf(s)}/mL (95% upper limit)` : "";
+}
+
+/**
+ * The one thing to tell the user about a count, picked by `verdict_priority` of the contract. Takes an analysis, a
+ * History record, or the result of `poolReplicateRecords`. Null when there is no count.
+ * `withholdViability` and `requireRecipeOverride` look at every active code, not only at the one shown.
+ * Codes besides those of the contract: OK, NONE_DETECTED, and QC_WARN or QC_FAIL when the engine gave no reason.
+ */
+export function resolveVerdict(analysisOrPool) {
+  const a = analysisOrPool?.analysis || analysisOrPool;
+  if (!a || typeof a !== "object") return null;
+  const s = withApplicability(a.summary || (Number.isFinite(a.included_total) ? a : {}), a.params);
+  const n = s.included_total;
+  const verdict = (code, text, rest) => ({ code, ...text, withholdViability: false, requireRecipeOverride: false, rangeStatus: null, warning_codes: [], ...rest });
+  if (s.fluorescence) {
+    // Focus and density are judged in brightfield; propagate any paired BF crowding verdict instead of hiding it.
+    const f = s.fluorescence;
+    const flCodes = new Set([
+      ...(Array.isArray(s.warning_codes) ? s.warning_codes : []),
+      ...(Array.isArray(f.warning_codes) ? f.warning_codes : []),
+      ...(Array.isArray(a.quality?.warning_codes) ? a.quality.warning_codes : []),
+    ]);
+    const flRange =
+      measuredRange(s) ||
+      measuredRange(f) ||
+      (flCodes.has("CROWDING_SATURATED") ? "saturated" : flCodes.has("CROWDING_CAUTION") ? "crowded" : null);
+    if (flRange === "saturated") flCodes.add("CROWDING_SATURATED");
+    else if (flRange === "crowded") flCodes.add("CROWDING_CAUTION");
+    const orderedFlCodes = WARNING_CODES.filter((c) => flCodes.has(c));
+    if (flCodes.has("CROWDING_SATURATED")) {
+      return verdict("CROWDING_SATURATED", { ...VERDICTS.CROWDING_SATURATED }, {
+        withholdViability: true,
+        requireRecipeOverride: true,
+        rangeStatus: "saturated",
+        warning_codes: orderedFlCodes,
+      });
+    }
+    if (flCodes.has("CROWDING_CAUTION")) {
+      return verdict("CROWDING_CAUTION", { ...VERDICTS.CROWDING_CAUTION }, {
+        requireRecipeOverride: f.scale_known === false,
+        rangeStatus: "crowded",
+        warning_codes: orderedFlCodes,
+      });
+    }
+    return verdict("OK", verdictText("pass", `${f.total ?? 0} cells`, ""), {
+      requireRecipeOverride: f.scale_known === false,
+      rangeStatus: flRange,
+      warning_codes: orderedFlCodes,
+    });
+  }
+
+  const { status, warnings, warning_codes } = effectiveQuality({ quality: a.quality, calibration: a.calibration, summary: s, params: a.params });
+  const active = new Set(warning_codes);
+  const isUnexplained = status === "fail" && !["SCALE_ESTIMATED", "SCALE_AMBIGUOUS", "FOCUS_FAIL"].some((code) => active.has(code));
+  let code = VERDICT_PRIORITY.find((c) => active.has(c));
+  if (isUnexplained && code !== "CROWDING_SATURATED") code = "QC_FAIL";
+  code ??= Object.keys(VERDICTS).find((c) => active.has(c)) ?? (status === "warn" ? "QC_WARN" : n === 0 ? "NONE_DETECTED" : "OK");
+
+  const rest = {
+    withholdViability: active.has("FOCUS_FAIL") || active.has("CROWDING_SATURATED") || (active.has("SMALL_CELL_RES") && isGrayscale(s)),
+    requireRecipeOverride: isUnexplained || NEEDS_OVERRIDE.some((c) => active.has(c)),
+    rangeStatus: measuredRange(s) || (active.has("CROWDING_SATURATED") ? "saturated" : active.has("CROWDING_CAUTION") ? "crowded" : countRange(n)),
+    warning_codes,
+  };
+  const none = n === 0 ? `0 ${unitOf(s)} counted${zeroCountText(s, a.params) && `: ${zeroCountText(s, a.params)}`}.` : "";
+  if (code === "NONE_DETECTED") return verdict(code, verdictText("pass", "None detected", none), rest);
+  if (code === "OK") return verdict(code, verdictText("pass", `Good · ${n ?? 0} ${unitOf(s)}`, ""), rest);
+
+  const text = { ...VERDICTS[code] };
+  // The warning itself says more where the size of the problem varies, or which photo of a pool has it.
+  const isSpecific = code === "SCALE_AMBIGUOUS" || !VERDICT_PRIORITY.includes(code) || (s.is_pooled && code !== "CROWDING_SATURATED");
+  const said = isSpecific && warnings.find((w) => code.startsWith("QC_") || isAbout(w, code));
+  if (code === "LOW_COUNT") {
+    const range = uncertaintyText(s);
+    text.detail = `${n ?? "Few"} ${unitOf(s)}${range && `, ${range}`}. Count more squares or pool more photos.`;
+  } else if (said) text.detail = said;
+  if (none && text.severity !== "fail") text.detail += ` ${none}`;
+  return verdict(code, text, rest);
+}
+
+const isAbout = (warning, code) => warningCodeOf(warning) === (code === "FOCUS_FAIL" ? "FOCUS_SOFT" : code);
+
+/** Range status that follows from the count alone. Null from 100 cells up, where only a measured density can tell. */
+const countRange = (n) => (n === 0 ? "none" : n > 0 && n < LOW_SEVERE_N ? "low_severe" : n > 0 && n < LOW_CAUTION_N ? "low_caution" : null);
 
 export const CHAMBERS = {
   neubauer_improved: { name: "Neubauer", depth: 0.1 },
@@ -90,8 +355,13 @@ const median = (v) => {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
 const sum = (v) => v.reduce((a, b) => a + b, 0);
-const summaryOf = (r) => r?.summary || r?.analysis?.summary || r || {};
 const paramsOf = (r) => r?.params || r?.analysis?.params || {};
+/** The Python and Swift engines keep `viability_applicable` in the params. Here it is read from the summary only. */
+const withApplicability = (s, params) =>
+  s && params?.viability_applicable === false && s.viability_applicable !== false ? { ...s, viability_applicable: false } : s;
+const summaryOf = (r) => withApplicability(r?.summary || r?.analysis?.summary || r || {}, paramsOf(r));
+const calibrationOf = (r) => r?.calibration || r?.analysis?.calibration;
+const qualityOf = (r) => r?.quality || r?.analysis?.quality;
 
 /** Depth the count was made with, in mm. "mixed" for a pool of different depths, null when unknown. */
 function depthOf(s, params) {
@@ -100,26 +370,71 @@ function depthOf(s, params) {
   return s.chamber_type === "mixed" || custom === "mixed" ? "mixed" : chamberDepth(s.chamber_type, custom);
 }
 
-/** Why a record cannot go into a pool, or "" when it can. */
-export function poolBlocker(record) {
+export const SATURATED_POOL_BLOCKER =
+  "Cells not resolved: too dense, too small, or blurred. This count likely reads much lower and would pull the mean down. Dilute 10x and recount.";
+
+/**
+ * Why a record cannot go into a pool, or "" when it can. Only `SATURATED_POOL_BLOCKER` can be overridden, and it is
+ * checked last, so an override never lets a record in that has another problem. Low and crowded counts are fine.
+ */
+export function poolBlocker(record, { allowSaturatedOverride = false } = {}) {
   const s = summaryOf(record);
-  const cal = record?.calibration || record?.analysis?.calibration;
+  const quality = qualityOf(record);
   if (record?.is_pooled || s.is_pooled) return "Already pooled";
   if (s.fluorescence) return "Fluorescence counts can't be pooled";
-  if (cal?.scale_estimated === true || s.scale_estimated === true) {
+  if (effectiveQuality({ quality, calibration: calibrationOf(record), summary: s, params: paramsOf(record) }).scaleEstimated) {
     return "Uncalibrated capture (grid not found). Align scale before pooling.";
   }
   if (!Number.isFinite(s.concentration_per_ml)) return "No concentration";
   if (!Number.isFinite(s.included_total)) return "Record is incomplete";
+  if (!allowSaturatedOverride && isSaturated(s, quality)) return SATURATED_POOL_BLOCKER;
   return "";
 }
 
-// Two-sided 95% Student t for 1..30 degrees of freedom.
-const T95 = [
-  12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
-  2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
-  2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
-];
+// ---------- Statistics of contract/math/math_vectors.json ----------
+
+const Z_95 = 1.959963984540054; // two-sided 95% of the normal distribution
+const ZERO_COUNT_UPPER_95 = 3.688879454113936; // upper limit for the cells behind a count of 0: -ln(0.025)
+
+/** Two-sided 95% quantile of Student's t: the point where the exact coverage reaches 0.95, found by bisection. */
+export function studentT95(df) {
+  // Chance of a value within +/-t, as a finite sum over powers of cos² with tan(theta) = t / sqrt(df).
+  const coverage = (t) => {
+    const theta = Math.atan(t / Math.sqrt(df)), c2 = Math.cos(theta) ** 2, isOdd = df % 2 === 1;
+    let term = isOdd ? Math.cos(theta) : 1, total = df === 1 ? 0 : term;
+    for (let k = isOdd ? 3 : 2; k < df; k += 2) {
+      term *= (c2 * (k - 1)) / k;
+      total += term;
+    }
+    return isOdd ? ((theta + Math.sin(theta) * total) * 2) / Math.PI : Math.sin(theta) * total;
+  };
+  let low = 1.9, high = 13;
+  for (;;) {
+    const mid = (low + high) / 2;
+    if (mid <= low || mid >= high) return mid;
+    if (coverage(mid) < 0.95) low = mid;
+    else high = mid;
+  }
+}
+
+/** Wilson score interval in percent for `live` of `total` cells, or null without cells. */
+export function wilsonInterval95(live, total) {
+  if (!(total > 0) || !(live >= 0 && live <= total)) return null;
+  const p = live / total, z2 = Z_95 * Z_95, scale = 100 / (1 + z2 / total);
+  const center = p + z2 / (2 * total);
+  const half = Z_95 * Math.sqrt((p * (1 - p)) / total + z2 / (4 * total * total));
+  return {
+    low: live === 0 ? 0 : Math.max(0, center - half) * scale,
+    high: live === total ? 100 : Math.min(100, (center + half) * scale),
+  };
+}
+
+/** What a pooled warning says about photos with one of these codes. */
+const PHOTO_NOTES = {
+  FOCUS_FAIL: "out of focus. Retake or remove before using the mean.",
+  CROWDING_SATURATED: "cells not resolved, so the mean likely reads much lower. Dilute 10x and recount.",
+  CROWDING_CAUTION: "crowded, so touching cells may be counted as one. Consider diluting.",
+};
 
 /**
  * Combine replicate photos of one sample. Takes History records, pool entries, or bare summaries.
@@ -127,18 +442,28 @@ const T95 = [
  * If any photo's volume is unknown, all photos weigh the same. Outliers are flagged, never dropped.
  * SD and CV describe the plain spread between photos. The 95% interval follows that spread and is
  * never narrower than counting noise.
- * `summary` has the shape of a single-count summary, so it can be saved and exported like one.
+ *
+ * A record marked `isDuplicate` stays in `replicates`, so that they line up with the input, but counts for nothing.
+ * `summary` and `quality` have the shape of a single count, so a pool can be judged, saved and exported like one.
+ * `exact` holds the results before rounding. `replicates[].record_index` is the place in `records`.
  */
-export function poolReplicateRecords(records) {
-  const usable = (records || []).filter((r) => !poolBlocker(r));
+export function poolReplicateRecords(records, { allowSaturatedOverride = false } = {}) {
+  const usable = [], leftOut = [];
+  (records || []).forEach((r, index) => {
+    const blocker = poolBlocker(r, { allowSaturatedOverride });
+    if (!blocker) usable.push({ r, index });
+    else if (blocker === SATURATED_POOL_BLOCKER) leftOut.push(r.name || `Photo ${index + 1}`);
+  });
   if (!usable.length) return null;
-  const reps = usable.map((r, i) => {
+  const photos = usable.map(({ r, index }, i) => {
     const s = summaryOf(r);
-    return {
+    const judged = effectiveQuality({ quality: qualityOf(r), calibration: calibrationOf(r), summary: s, params: paramsOf(r) });
+    const rep = {
       name: r.name || `#${i + 1}`,
+      record_index: index,
       live: s.included_live || 0, dead: s.included_dead || 0, total: s.included_total,
       concentration_per_ml: s.concentration_per_ml,
-      viability_percent: viabilityOf(s),
+      viability_percent: viabilityOf(s, judged),
       dilution_factor: s.dilution_factor, chamber_type: s.chamber_type, grid_mode: s.grid_mode,
       custom_depth_mm: s.custom_depth_mm ?? paramsOf(r).custom_depth_mm ?? null,
       chamber_depth_mm: depthOf(s, paramsOf(r)),
@@ -146,9 +471,18 @@ export function poolReplicateRecords(records) {
       mean_per_large_square: s.mean_per_large_square,
       counted_area_mm2: s.counted_area_mm2 ?? null,
       is_partial_grid: !!s.is_partial_grid,
+      range_status: measuredRange(s) || (judged.warning_codes.includes("CROWDING_SATURATED") ? "saturated" : null),
       is_outlier: false,
+      is_duplicate: r.isDuplicate === true || r.is_duplicate === true,
     };
+    return { rep, s, judged, focusScore: qualityOf(r)?.focus_score, label: `#${i + 1}` };
   });
+  // The photo a duplicate repeats may have been removed since. One photo always counts.
+  if (photos.every((p) => p.rep.is_duplicate)) photos[0].rep.is_duplicate = false;
+  const used = photos.filter((p) => !p.rep.is_duplicate);
+  const reps = used.map((p) => p.rep);
+  const labels = (test) => used.filter(test).map((p) => p.label);
+
   const n = reps.length;
   const conc = reps.map((r) => r.concentration_per_ml);
   const volumes = reps.map((r) => r.counted_area_mm2 * r.chamber_depth_mm); // 1 mm2 x 1 mm = 1 uL
@@ -171,48 +505,94 @@ export function poolReplicateRecords(records) {
   }
 
   const same = (key) => (reps.every((r) => r[key] === reps[0][key]) ? reps[0][key] : "mixed");
-  const ambiguous = usable.map((r, i) => (r.calibration?.scale_ambiguous || (r.analysis && effectiveQuality(r.analysis).ambiguous) ? `#${i + 1}` : "")).filter(Boolean);
   // Live, dead, and viability use only photos where live and dead can be told apart. The total uses all.
   const stained = reps.filter((r) => r.viability_percent !== null);
   const live = sum(stained.map((r) => r.live)), dead = sum(stained.map((r) => r.dead));
   const total = sum(reps.map((r) => r.total));
-  const viability = live + dead ? (100 * live) / (live + dead) : 0;
-  // Counting error: 1/sqrt(cells) when every cell stands for the same volume, else propagated per photo.
-  const propagated = Math.sqrt(sum(reps.map((r, i) => (r.total > 0 ? (weights[i] * conc[i]) ** 2 / r.total : 0))));
-  const rel = !(total > 0 && mean > 0) ? 0
-    : volumesKnown && same("dilution_factor") !== "mixed" ? 1 / Math.sqrt(total) : propagated / mean;
+  const viability = live + dead ? (100 * live) / (live + dead) : null;
+  const viabilityCI = wilsonInterval95(live, live + dead);
+
+  const counting = Math.sqrt(sum(reps.map((r, i) => (r.total > 0 ? (weights[i] * conc[i]) ** 2 / r.total : 0))));
+  const countingHalf = 1.96 * counting;
   // sqrt(sum of squared weights) is 1/sqrt(n) for equal volumes and grows when one photo dominates.
-  const spread = n > 1 ? (T95[n - 2] ?? 1.96) * sd * Math.sqrt(sum(weights.map((w) => w * w))) : 0;
-  const half = Math.max(1.96 * mean * rel, spread);
+  const spreadHalf = n > 1 ? studentT95(n - 1) * sd * Math.sqrt(sum(weights.map((w) => w * w))) : 0;
+  const half = Math.max(countingHalf, spreadHalf);
+  let ciLow = Math.max(0, mean - half), ciHigh = mean + half;
+  if (total === 0) {
+    // The photos add up to one larger empty volume. Without volumes there is no upper limit to give.
+    const undiluted = volumesKnown ? sum(reps.map((r, i) => volumes[i] / (1000 * r.dilution_factor))) : 0;
+    ciLow = 0;
+    ciHigh = undiluted > 0 && Number.isFinite(undiluted) ? ZERO_COUNT_UPPER_95 / undiluted : null;
+  }
+
+  const codes = new Set(used.flatMap((p) => p.judged.warning_codes));
+  // The worst density of any photo holds for the pool. Without one, the pooled total decides, since pooling cures a low count.
+  // A photo with a density warning but no measured range leaves it open: a range from the total would hide the warning.
+  const worst = ["saturated", "crowded"].find((status) => reps.some((r) => r.range_status === status));
+  const isDense = codes.has("CROWDING_CAUTION") || codes.has("PACKING_HIGH");
+  const range = worst || (isDense ? null : countRange(total) || (reps.every((r) => r.range_status) ? "optimal" : null));
+  const nuclei = used.filter((p) => p.s.viability_applicable === false).length;
+  const counted = `${total} ${nuclei === n ? "nuclei" : "cells"} in ${n} ${n > 1 ? "photos" : "photo"}`;
+  const rangeReason = worst
+    ? used.filter((p) => p.rep.range_status === worst).map((p) => `${p.label}: ${p.s.range_reason || worst}`).join(" ")
+    : { none: `${counted}.`, low_severe: `Low count (${counted}); pool more photos.`, low_caution: `Moderate count (${counted}); 100 bring the counting CV to 10%.` }[range] || "";
+
+  codes.delete("LOW_COUNT");
+  if (range === "low_severe") codes.add("LOW_COUNT");
+  if (stained.length) codes.delete("VIABILITY_UNAVAILABLE");
+  const warningCodes = WARNING_CODES.filter((code) => codes.has(code));
 
   const warnings = [];
+  const ambiguous = labels((p) => p.judged.warning_codes.includes("SCALE_AMBIGUOUS"));
+  if (ambiguous.length) {
+    warnings.push(`${ambiguous.join(", ")}: ambiguous scale, so the concentration may be off many times over. Set the scale of ${ambiguous.length > 1 ? "these photos" : "this photo"} before using the mean.`);
+  }
+  for (const [code, note] of Object.entries(PHOTO_NOTES)) {
+    const found = labels((p) => p.judged.warning_codes.includes(code));
+    if (found.length) warnings.push(`${found.join(", ")}: ${note}`);
+  }
+  if (leftOut.length) warnings.push(`Left out because cells were not resolved: ${leftOut.join(", ")}.`);
+  const repeats = photos.filter((p) => p.rep.is_duplicate).map((p) => p.label);
+  if (repeats.length) warnings.push(`${repeats.join(", ")} ${repeats.length > 1 ? "repeat other photos and are" : "repeats another photo and is"} not counted.`);
   const mixed = [["dilution_factor", "dilutions"], ["chamber_type", "chambers"], ["custom_depth_mm", "depths"], ["grid_mode", "grid modes"]]
     .filter(([key]) => same(key) === "mixed").map(([, label]) => label);
+  if (nuclei && nuclei < n) mixed.push("nuclei and cell counts");
   if (mixed.length) warnings.push(`Mixed ${mixed.join(", ")}.`);
-  const out = reps.map((r, i) => (r.is_outlier ? `#${i + 1}` : "")).filter(Boolean);
+  const out = labels((p) => p.rep.is_outlier);
   if (out.length) warnings.push(`${out.join(", ")} ${out.length > 1 ? "differ" : "differs"} from the rest.`);
   if (n > 1 && !volumesKnown) warnings.push("Counted area is unknown for some photos, so all photos have equal weight.");
-  if (ambiguous.length) {
-    warnings.unshift(`${ambiguous.join(", ")}: ambiguous scale, so the concentration may be off many times over. Set the scale of ${ambiguous.length > 1 ? "these photos" : "this photo"} before using the mean.`);
-  }
   const unstained = reps.filter((r) => r.viability_percent === null && r.total > 0).length; // a blank photo says nothing about viability
-  if (stained.length && unstained) warnings.push(`Viability from ${n - unstained} of ${n} photos.`);
+  const isWithheld = codes.has("FOCUS_FAIL") || codes.has("CROWDING_SATURATED"); // the pool shows no viability then
+  if (stained.length && unstained && !isWithheld) warnings.push(`Viability from ${n - unstained} of ${n} photos.`);
 
-  const r1 = (v) => Math.round(v * 10) / 10, r2 = (v) => Math.round(v * 100) / 100;
+  // The worst photo sets the status. It stays unknown when the rest passed and one was never judged.
+  const status = ["fail", "warn"].find((v) => used.some((p) => p.judged.status === v)) || (used.every((p) => p.judged.isAssessed) ? "pass" : null);
+  const known = (values) => values.filter(Number.isFinite);
+  const packed = used.map((p, i) => ({ value: p.s.packing_fraction, weight: weights[i] })).filter((p) => Number.isFinite(p.value));
+  const unexplained = known(used.map((p) => p.s.unexplained_pct)), focus = known(used.map((p) => p.focusScore));
+  const densities = used.map((p) => p.s.density_status);
+  const density = densities.includes("high") ? "high" : !densities.every(Boolean) ? null : densities.every((v) => v === "low") ? "low" : "optimal";
+
+  const rounded = (digits) => (v) => (v === null ? null : Math.round(v * 10 ** digits) / 10 ** digits);
+  const r1 = rounded(1), r2 = rounded(2);
   const summary = {
     is_pooled: true,
     replicate_count: n,
+    duplicates_excluded: repeats.length,
     weighting: volumesKnown ? "volume" : "equal",
     live_count: live, dead_count: dead, total_count: total,
     included_live: live, included_dead: dead, included_total: total,
+    viability_applicable: nuclei < n,
     viability_available: stained.length > 0,
-    viability_percent: r2(viability),
+    viability_percent: r2(viability ?? 0),
+    viability_ci95_low: r2(viabilityCI?.low ?? null),
+    viability_ci95_high: r2(viabilityCI?.high ?? null),
     concentration_per_ml: r1(mean),
-    between_photo_sd: sd === null ? null : r1(sd),
-    between_photo_cv_percent: cv === null ? null : r2(cv),
-    poisson_cv_percent: r2(100 * rel),
-    concentration_ci95_low: r1(Math.max(0, mean - half)),
-    concentration_ci95_high: r1(mean + half),
+    between_photo_sd: r1(sd),
+    between_photo_cv_percent: r2(cv),
+    poisson_cv_percent: mean > 0 ? r2((100 * counting) / mean) : 0,
+    concentration_ci95_low: r1(ciLow),
+    concentration_ci95_high: r1(ciHigh),
     mean_per_large_square: r2(sum(reps.map((r, i) => (r.mean_per_large_square || 0) * weights[i]))),
     squares_counted: sum(reps.map((r) => r.squares_counted)),
     // Photos counted before areas were recorded leave the total unknown.
@@ -221,9 +601,30 @@ export function poolReplicateRecords(records) {
     dilution_factor: same("dilution_factor"), chamber_type: same("chamber_type"),
     custom_depth_mm: same("custom_depth_mm"), chamber_depth_mm: same("chamber_depth_mm"), grid_mode: same("grid_mode"),
     per_square: [],
+    density_status: density,
+    range_status: range,
+    range_reason: rangeReason,
+    unexplained_pct: unexplained.length ? Math.max(...unexplained) : null,
+    packing_fraction: packed.length ? rounded(6)(sum(packed.map((p) => p.value * p.weight)) / sum(packed.map((p) => p.weight))) : null,
+    qc_status: status,
+    warning_codes: warningCodes,
     warnings,
   };
-  return { summary, replicates: reps, warnings };
+  return {
+    summary,
+    quality: { qc_status: status, warnings: [...warnings], warning_codes: warningCodes, focus_score: focus.length ? Math.min(...focus) : null },
+    replicates: photos.map((p) => p.rep),
+    warnings,
+    duplicates_excluded: repeats.length,
+    exact: {
+      weights,
+      concentration_per_ml: mean, between_photo_sd: sd, between_photo_cv_percent: cv,
+      counting_half_width: countingHalf, spread_half_width: spreadHalf,
+      concentration_ci95_low: ciLow, concentration_ci95_high: ciHigh,
+      viability_live: live, viability_dead: dead, viability_percent: viability,
+      viability_ci95_low: viabilityCI?.low ?? null, viability_ci95_high: viabilityCI?.high ?? null,
+    },
+  };
 }
 
 /** "HEK_01" to "HEK_04" become "HEK_01-04"; anything less regular becomes "<first name>_pooled". */
@@ -238,8 +639,8 @@ export function pooledName(records) {
 
 /** One line per photo, for the notes of a pooled record. */
 export const replicateNotes = (reps) =>
-  `Pooled ${reps.length} photos: ` +
-  reps.map((r) => `${r.name} ${r.total}${r.viability_percent === null ? "" : ` (${r.live}L/${r.dead}D)`}${r.is_outlier ? " outlier" : ""}`).join("; ");
+  `Pooled ${reps.filter((r) => !r.is_duplicate).length} photos: ` +
+  reps.map((r) => `${r.name} ${r.total}${r.viability_percent === null ? "" : ` (${r.live}L/${r.dead}D)`}${r.is_outlier ? " outlier" : ""}${r.is_duplicate ? " duplicate, not counted" : ""}`).join("; ");
 
 // ---------- Fluorescence ----------
 
@@ -316,12 +717,13 @@ const isoDate = (v) => {
 function summaryRow(record, { channels, combos, spillover, exportedAt }) {
   const a = record.analysis || {};
   const readable = Number.isFinite(a.summary?.concentration_per_ml);
-  const s = readable ? a.summary : {};
+  const s = readable ? withApplicability(a.summary, a.params) : {};
   const f = s.fluorescence;
   // Without brightfield there is no image quality to report, only placeholders.
   const q = (f && !f.has_brightfield ? null : a.quality) || {};
-  const viability = f ? null : viabilityOf(s);
-  const hasSplit = viability !== null || (!f && s.included_total === 0); // no cells is also no live and no dead ones
+  const judged = readable && !f ? effectiveQuality({ ...a, summary: s }) : null;
+  const viability = f ? null : viabilityOf(s, judged);
+  const hasSplit = viability !== null || (!f && noViabilityReason(s, judged) === "empty"); // no cells is also no live and no dead ones
   const createdAt = isoDate(record.created_at);
   const hasConc = !f || f.scale_known;
   const conc = (v) => (hasConc && Number.isFinite(v) ? Math.round(v) : "");
@@ -353,7 +755,8 @@ function summaryRow(record, { channels, combos, spillover, exportedAt }) {
     px_per_micron: hasConc ? num(a.calibration?.px_per_micron) : "",
     focus_score: num(q.focus_score),
     glare_ratio: num(q.glare_ratio),
-    qc_status: !readable ? "incomplete_record" : f || !a.quality ? q.qc_status : effectiveQuality(a).status,
+    // About the photo only, as in the other engines. Density and low counts are in range_status.
+    qc_status: !readable ? "incomplete_record" : f ? q.qc_status : judged.isAssessed || judged.status !== "pass" ? judged.status : "",
     pooled_photos: pooled ? s.replicate_count : "",
     between_photo_sd_cells_per_ml: pooled ? conc(s.between_photo_sd) : "",
     between_photo_cv_percent: pooled ? num(s.between_photo_cv_percent) : "",
@@ -381,6 +784,12 @@ function summaryRow(record, { channels, combos, spillover, exportedAt }) {
   }
   if (spillover) row.spillover = spilloverText(a, record.spillover);
   row.notes = record.notes;
+  // Last, so that the older columns keep their places. Blank range columns mean that it was not measured.
+  row.range_status = measuredRange(s);
+  row.range_reason = s.range_reason;
+  row.unexplained_pct = num(s.unexplained_pct);
+  row.engine = readable ? ENGINE_NAME : "";
+  row.engine_version = readable ? s.engine_version || a.engine_version || ENGINE_VERSION : "";
   return row;
 }
 
@@ -415,7 +824,10 @@ export function buildDetectionsCSV(analysis) {
     "is_included", "was_clump_split", "is_manual", "lab_b",
   ];
   const lines = [headers.join(",")];
-  const stained = !isGrayscale(analysis.summary);
+  const s = withApplicability(analysis.summary, analysis.params);
+  const judged = effectiveQuality({ ...analysis, summary: s });
+  const reason = noViabilityReason(s, judged);
+  const stained = !reason || reason === "empty";
   for (const c of analysis.cells || []) {
     lines.push([
       c.id, c.x, c.y, c.radius_px, c.diameter_um, c.area_px,
@@ -540,9 +952,11 @@ export function renderAnnotatedCanvas(baseImage, analysis) {
     return canvas;
   }
 
+  // Green and red mean live and dead, so where those are withheld or do not apply every counted cell is blue.
+  const isNeutral = ["nuclei", "saturated", "focus"].includes(noViabilityReason(withApplicability(analysis.summary, analysis.params), effectiveQuality(analysis)));
   for (const c of analysis.cells || []) {
     const r = Math.max(4.5, c.radius_px);
-    ctx.strokeStyle = !c.is_included ? "#86868b" : (c.is_live ? "#248a3d" : "#d70015");
+    ctx.strokeStyle = !c.is_included ? "#86868b" : isNeutral ? "#0071e3" : c.is_live ? "#248a3d" : "#d70015";
     ctx.lineWidth = lw;
     ctx.beginPath();
     ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
@@ -641,6 +1055,47 @@ class PdfPages {
   }
 }
 
+const SEVERITIES = ["pass", "caution", "warn", "fail"];
+
+/** What the PDF and the share text say about a brightfield count. `label` is the worse of photo QC and verdict. */
+function qcReport(analysis) {
+  const judged = effectiveQuality(analysis);
+  const verdict = resolveVerdict(analysis);
+  const label = SEVERITIES[Math.max(SEVERITIES.indexOf(judged.status), SEVERITIES.indexOf(verdict.severity))];
+  return {
+    judged, verdict,
+    label: label === "pass" && !judged.isAssessed ? "not assessed" : label,
+    isSaturated: verdict.rangeStatus === "saturated",
+    noViability: noViabilityReason(withApplicability(analysis.summary, analysis.params), judged),
+  };
+}
+
+const NO_VIABILITY = { focus: "withheld, out of focus", "small cells": "withheld, cells too small", grayscale: "grayscale image", empty: "no cells counted", unknown: "not recorded" };
+const dilutionText = (v) => (typeof v === "string" ? v : `${v ?? 1}x`);
+/** Fewer than 100 cells, where counting error matters most. */
+const isLowCount = (s) => s.included_total > 0 && s.included_total < LOW_CAUTION_N;
+
+/** 95% interval of the viability, e.g. "62.1% to 96.3%". "" when there is none. */
+function viabilityIntervalText(s) {
+  const limits = Number.isFinite(s.viability_ci95_low) && Number.isFinite(s.viability_ci95_high)
+    ? { low: s.viability_ci95_low, high: s.viability_ci95_high }
+    : wilsonInterval95(s.included_live, s.included_live + s.included_dead);
+  return limits ? `${limits.low.toFixed(1)}% to ${limits.high.toFixed(1)}%` : "";
+}
+
+/** "low_severe: Low count (12 cells ...)", or "" when the density was not measured. */
+const rangeText = (s) => {
+  const range = measuredRange(s);
+  return range && `${range}${s.range_reason ? `: ${s.range_reason}` : ""}`;
+};
+
+/** "3 photos, between-photo CV 5.4%, 1 duplicate not counted" */
+const pooledText = (s) => [
+  `${s.replicate_count} ${s.replicate_count === 1 ? "photo" : "photos"}`,
+  Number.isFinite(s.between_photo_cv_percent) && `between-photo CV ${s.between_photo_cv_percent.toFixed(1)}%`,
+  s.duplicates_excluded > 0 && `${s.duplicates_excluded} ${s.duplicates_excluded === 1 ? "duplicate" : "duplicates"} not counted`,
+].filter(Boolean).join(", ");
+
 const sci = (v) => (Number.isFinite(v) ? v.toExponential(2) : "-");
 const fixed = (v, digits) => (Number.isFinite(v) ? v.toFixed(digits) : "-");
 
@@ -667,18 +1122,29 @@ function putFluorescenceMetrics(doc, analysis, spillover) {
   if (f.scale_known && s.counted_area_mm2 > 0) doc.put(`Counted area: ${s.counted_area_mm2.toFixed(2)} mm2`);
 }
 
-function putBrightfieldMetrics(doc, analysis) {
-  const s = analysis.summary, q = analysis.quality || {};
-  const viability = viabilityOf(s);
+function putBrightfieldMetrics(doc, analysis, report) {
+  const s = withApplicability(analysis.summary, analysis.params), q = analysis.quality || {};
+  const n = s.included_total, unit = unitOf(s);
   const depth = depthOf(s, analysis.params);
   const square = s.is_partial_grid ? "mm2" : s.grid_mode === "center_5x5_1mm" ? "0.2x0.2 mm square" : "1x1 mm square";
-  doc.put(`Concentration: ${sci(s.concentration_per_ml)} cells/mL`, { bold: true, size: 12, gap: 30 });
-  doc.put(`95% Poisson CI: [${sci(s.concentration_ci95_low)} - ${sci(s.concentration_ci95_high)}] cells/mL   (CV: +/-${fixed(s.poisson_cv_percent, 1)}%)`, { size: 10 });
-  doc.put(viability === null
-    ? `Viability: N/A (${s.included_total === 0 ? "no cells counted" : "grayscale image"})   (Total: ${s.included_total})`
-    : `Viability: ${viability.toFixed(1)}%   (Live: ${s.included_live}   |   Dead: ${s.included_dead}   |   Total: ${s.included_total})`, { bold: true, size: 12, gap: 22 });
-  doc.put(`Mean per ${square}: ${fixed(s.mean_per_large_square, 1)}   |   Dilution: ${s.dilution_factor}x   |   Chamber: ${s.chamber_type}${depth ? ` (${depth} mm)` : ""}`, { size: 10 });
-  doc.put(`Calibration: ${fixed(analysis.calibration?.px_per_micron, 4)} px/um   |   Focus: ${fixed(q.focus_score, 0)}   |   Glare: ${fixed(q.glare_ratio * 100, 1)}%   |   Uniformity: ${fixed(q.illumination_uniformity * 100, 0)}%`);
+  doc.put(`Concentration: ${sci(s.concentration_per_ml)} ${unit}/mL`, { bold: true, size: 12, gap: 30 });
+  doc.put(`95% ${s.is_pooled ? "" : "Poisson "}CI: [${sci(s.concentration_ci95_low)} - ${sci(s.concentration_ci95_high)}] ${unit}/mL   (CV: +/-${fixed(s.poisson_cv_percent, 1)}%)`, { size: 10 });
+  if (isLowCount(s) && !report.isSaturated && uncertaintyText(s)) doc.put(`Low count, N = ${n}: ${uncertaintyText(s)}`, { size: 10, bold: true });
+  if (n === 0 && !report.isSaturated && zeroCountText(s, analysis.params)) doc.put(`None detected: ${zeroCountText(s, analysis.params)}`, { size: 10 });
+  if (s.is_pooled) doc.put(`Pooled: ${pooledText(s)}`, { size: 10 });
+  if (report.noViability === "nuclei") doc.put(`Total nuclei: ${n}`, { bold: true, size: 12, gap: 22 });
+  else if (report.isSaturated) doc.put(`Total: ${n} (cells not resolved)`, { bold: true, size: 12, gap: 22 });
+  else {
+    const viability = report.noViability ? null : s.viability_percent;
+    const interval = isLowCount(s) && viabilityIntervalText(s);
+    const split = s.included_live + s.included_dead === n ? `Live: ${s.included_live}   |   Dead: ${s.included_dead}   |   ` : "";
+    doc.put(viability === null
+      ? `Viability: N/A (${NO_VIABILITY[report.noViability]})   (Total: ${n})`
+      : `Viability: ${viability.toFixed(1)}%${interval ? ` (95% CI ${interval})` : ""}   (${split}Total: ${n})`, { bold: true, size: 12, gap: 22 });
+  }
+  doc.put(`Mean per ${square}: ${fixed(s.mean_per_large_square, 1)}   |   Dilution: ${dilutionText(s.dilution_factor)}   |   Chamber: ${s.chamber_type}${depth ? ` (${depth === "mixed" ? "mixed depths" : `${depth} mm`})` : ""}`, { size: 10 });
+  if (!s.is_pooled) doc.put(`Calibration: ${fixed(analysis.calibration?.px_per_micron, 4)} px/um   |   Focus: ${fixed(q.focus_score, 0)}   |   Glare: ${fixed(q.glare_ratio * 100, 1)}%   |   Uniformity: ${fixed(q.illumination_uniformity * 100, 0)}%`);
+  if (rangeText(s)) doc.put(`Range: ${rangeText(s)}`);
   if (s.counted_area_mm2 > 0) {
     doc.put(`Counted area: ${s.counted_area_mm2.toFixed(2)} mm2${s.is_partial_grid ? `   (partial grid, ${s.squares_counted} squares)` : ""}`);
   }
@@ -706,18 +1172,23 @@ export async function buildPDFBlob(baseImage, analysis, { sampleName = "Sample",
   const fluor = s.fluorescence;
   const jpeg = baseImage ? annotatedJpeg(baseImage, analysis) : null;
 
+  const report = fluor ? null : qcReport(analysis);
+
   const doc = new PdfPages();
+  if (report?.isSaturated) doc.put(SATURATED_WARNING, { bold: true, size: 11, gap: 14 });
   const date = isoDate(created_at || analysis.created_at) || new Date().toISOString();
-  doc.put(`CytoCount - ${sampleName}`, { bold: true, size: 18, gap: 18 });
+  doc.put(`CytoCount - ${sampleName}`, { bold: true, size: 18, gap: report?.isSaturated ? 28 : 18 });
   doc.put(`Date: ${date.slice(0, 16).replace("T", " ")} UTC   |   Project: ${project || "-"}   |   Initials: ${operator || "-"}`, { gap: 18 });
   if (fluor) putFluorescenceMetrics(doc, analysis, spillover);
-  else putBrightfieldMetrics(doc, analysis);
+  else putBrightfieldMetrics(doc, analysis, report);
 
   // Without brightfield the stored status is only a placeholder.
-  const verdict = fluor || !q ? null : effectiveQuality(analysis);
-  const status = fluor && !fluor.has_brightfield ? "not assessed (no brightfield)" : verdict?.status || q?.qc_status || "not assessed";
-  const warnings = verdict?.warnings ?? [...new Set([...(q?.warnings || []), ...(fluor?.warnings || []), ...(s.warnings || [])])];
-  doc.put(`QC status: ${status}${warnings.length ? "" : "   |   Warnings: none"}`, { bold: status !== "pass" || warnings.length > 0 });
+  const status = report ? report.label : fluor.has_brightfield ? q?.qc_status || "not assessed" : "not assessed (no brightfield)";
+  const warnings = report?.judged.warnings ?? [...new Set([...(q?.warnings || []), ...(fluor.warnings || []), ...(s.warnings || [])])];
+  const problem = report && report.verdict.severity !== "pass" ? report.verdict : null;
+  doc.put(`QC status: ${status}${problem ? `   |   ${problem.title}` : warnings.length ? "" : "   |   Warnings: none"}`, { bold: status !== "pass" || warnings.length > 0 });
+  // The banner, the low count line, or one of the warnings below may already say it.
+  if (problem && !report.isSaturated && problem.code !== "LOW_COUNT" && !warnings.includes(problem.detail)) doc.put(problem.detail, { gap: 13 });
   warnings.forEach((w) => doc.put(`Warning: ${w}`, { gap: 13 }));
   if (notes) doc.put(`Notes: ${notes}`);
 
@@ -736,7 +1207,7 @@ export async function buildPDFBlob(baseImage, analysis, { sampleName = "Sample",
     doc.ops.push(`q ${w.toFixed(1)} 0 0 ${h.toFixed(1)} ${((612 - w) / 2).toFixed(1)} ${y.toFixed(1)} cm /Im0 Do Q`);
     const caption = fluor
       ? `Rings: ${fluor.channels.map((k) => `${{ GFP: "green", RFP: "red", CFP: "blue" }[k]} = ${k}+`).join(", ")}, split = positive for both, gray = unlabeled.`
-      : viabilityOf(s) === null
+      : report.noViability
       ? "Annotated micrograph: counted cells ringed. Top/left borders included; bottom/right excluded."
       : "Annotated micrograph: green = live, red = dead. Top/left borders included; bottom/right excluded.";
     doc.drawText(caption, PAGE.left, y - 16, 8.5);
@@ -819,9 +1290,8 @@ export function formatConcPlain(v) {
 /** Concise plain-text count summary for native share sheets and email bodies. */
 export function buildShareSummaryText(analysis, { sampleName = "Sample", project = "", operator = "", notes = "" } = {}) {
   if (!analysis || !analysis.summary) return "";
-  const s = analysis.summary;
+  const s = withApplicability(analysis.summary, analysis.params);
   const f = s.fluorescence;
-  const cal = analysis.calibration || {};
   const name = cleanInline(sampleName) || "Sample";
   const lines = [`Sample: ${name}`];
 
@@ -837,34 +1307,49 @@ export function buildShareSummaryText(analysis, { sampleName = "Sample", project
       lines.push(`Unlabeled: ${Number(f.negative.percent || 0).toFixed(1)}% (${f.negative.positive}/${f.total})`);
     }
   } else {
-    const eq = analysis.quality ? effectiveQuality(analysis) : null;
-    const est = eq ? eq.scaleEstimated : cal.scale_estimated === true;
-    const gray = isGrayscale(s);
-    const viab = viabilityOf(s);
-    const total = Number(s.included_total || 0);
-    const countDetail = total === 0
-      ? "(0 cells counted)"
-      : gray
-        ? `(${total} cells counted, grayscale)`
+    const { judged, verdict, label, isSaturated: isUnresolved, noViability } = qcReport(analysis);
+    const est = judged.scaleEstimated;
+    const total = Number(s.included_total || 0), unit = unitOf(s);
+    if (isUnresolved) lines.unshift(SATURATED_WARNING);
+    if (s.is_pooled) lines.push(`Pooled: ${pooledText(s)}`);
+    const countDetail = total > 0 && noViability === "grayscale"
+      ? `(${total} cells counted, grayscale)`
+      : noViability || s.included_live + s.included_dead !== total
+        ? `(${total} ${unit} counted)`
         : `(${total} counted: ${s.included_live} live, ${s.included_dead} dead)`;
-    const concStr = `${formatConcPlain(s.concentration_per_ml)} cells/mL${est ? " (ESTIMATE - grid not found)" : ""}`;
-    lines.push(`Concentration: ${concStr} ${countDetail}`);
-    lines.push(`Viability: ${viab === null ? (gray ? "N/A (grayscale)" : "N/A") : `${viab.toFixed(1)}%`}`);
-    const chamberName = CHAMBERS[s.chamber_type]?.name || s.chamber_type || "Custom";
-    const depth = chamberDepth(s.chamber_type, s.custom_depth_mm);
-    const area = Number.isFinite(s.counted_area_mm2) && s.counted_area_mm2 > 0 ? `${s.counted_area_mm2.toFixed(3)} mm2` : "--";
-    lines.push(`Chamber: ${chamberName}${depth ? ` (${depth} mm)` : ""} | Dilution: ${s.dilution_factor ?? 1}x | Area: ${area}`);
-    const status = (eq?.status || analysis.quality?.qc_status || "pass").toUpperCase();
-    if (est) {
-      lines.push("QC: FAIL (grid not found; align scale before using concentration)");
-    } else if (eq?.warnings?.length) {
-      lines.push(`QC: ${status} (${cleanInline(eq.warnings[0])})`);
-    } else {
-      lines.push(`QC: ${status}`);
+    lines.push(`Concentration: ${formatConcPlain(s.concentration_per_ml)} ${unit}/mL${est ? " (ESTIMATE - grid not found)" : ""} ${countDetail}`);
+    // Counting error says nothing about cells that were never resolved.
+    const spread = !isUnresolved && (isLowCount(s) || s.is_pooled) && uncertaintyText(s);
+    if (spread) lines.push(`Uncertainty: ${spread}`);
+    const limit = total === 0 && !isUnresolved && zeroCountText(s, analysis.params);
+    if (limit) lines.push(`None detected: ${limit}`);
+    if (noViability === "nuclei") lines.push(`Total nuclei: ${total}`);
+    else if (!isUnresolved) {
+      const interval = !noViability && isLowCount(s) && viabilityIntervalText(s);
+      const reason = { grayscale: " (grayscale)", focus: " (withheld, out of focus)", "small cells": " (withheld, cells too small)" }[noViability] ?? "";
+      lines.push(`Viability: ${noViability ? `N/A${reason}` : `${s.viability_percent.toFixed(1)}%${interval ? ` (95% CI ${interval})` : ""}`}`);
     }
-    if (s.density_status === "high" && !lines[lines.length - 1].toLowerCase().includes("high density")) {
-      const unit = s.is_partial_grid || s.grid_mode === "free_fov" ? "mm2" : "sq";
-      lines.push(`Note: High density (${Math.round(s.mean_per_large_square || 0)}/${unit}); consider diluting.`);
+    const chamberName = CHAMBERS[s.chamber_type]?.name || s.chamber_type || "Custom";
+    const depth = depthOf(s, analysis.params);
+    const area = Number.isFinite(s.counted_area_mm2) && s.counted_area_mm2 > 0 ? `${s.counted_area_mm2.toFixed(3)} mm2` : "--";
+    lines.push(`Chamber: ${chamberName}${depth ? ` (${depth === "mixed" ? "mixed depths" : `${depth} mm`})` : ""} | Dilution: ${dilutionText(s.dilution_factor)} | Area: ${area}`);
+    if (rangeText(s) || s.is_pooled) lines.push(`Range: ${cleanInline(rangeText(s)) || "not measured"}`);
+    // The warning that explains the verdict, else the verdict itself. A passing count names its first note.
+    const note = est
+      ? "grid not found; align scale before using concentration"
+      : isUnresolved
+        ? "cells not resolved; dilute 10x and recount"
+        : verdict.severity === "pass"
+          ? judged.warnings[0]
+          : verdict.code === "LOW_COUNT" // the uncertainty has its own line above
+            ? `low count, N = ${total}; count more squares or pool more photos`
+            : judged.warnings.find((w) => isAbout(w, verdict.code)) ?? verdict.detail;
+    lines.push(`QC: ${label === "not assessed" ? label : label.toUpperCase()}${note ? ` (${cleanInline(note)})` : ""}`);
+    if (s.is_pooled) {
+      for (const w of judged.warnings) if (w !== note) lines.push(`Note: ${cleanInline(w)}`);
+    } else if (s.density_status === "high" && !lines[lines.length - 1].toLowerCase().includes("high density")) {
+      const per = s.is_partial_grid || s.grid_mode === "free_fov" ? "mm2" : "sq";
+      lines.push(`Note: High density (${Math.round(s.mean_per_large_square || 0)}/${per}); consider diluting.`);
     }
   }
 
@@ -877,25 +1362,35 @@ export function buildShareSummaryText(analysis, { sampleName = "Sample", project
   return lines.join("\n");
 }
 
+const isUnresolvedRecord = (r) => !r.analysis?.summary?.fluorescence && resolveVerdict(r)?.rangeStatus === "saturated";
+
 /** Compact plain-text summary accompanying a shared History CSV. */
 export function buildHistoryShareText(records) {
   const usable = (records || []).filter((r) => r && typeof r === "object");
   if (!usable.length) return "";
   const lines = [`CytoCount History (${usable.length} ${usable.length === 1 ? "count" : "counts"})`];
+  // Names every affected count, also those that are only in the attached CSV.
+  const unresolved = usable.filter((r) => isUnresolvedRecord(r)).map((r) => cleanInline(r.name || "Untitled"));
+  if (unresolved.length) lines.unshift(SATURATED_WARNING, `Affects: ${unresolved.join(", ")}`);
   const preview = usable.slice(0, 5);
   for (const r of preview) {
     const a = r.analysis || {};
-    const s = a.summary || {};
+    const s = withApplicability(a.summary || {}, a.params);
     const f = s.fluorescence;
     const name = cleanInline(r.name || "Untitled");
     if (f) {
       const conc = f.scale_known ? `${formatConcPlain(s.concentration_per_ml)}/mL` : `${f.total} cells`;
       lines.push(`- ${name}: ${conc}`);
     } else {
-      const est = a.calibration?.scale_estimated === true ? " (est)" : "";
-      const viab = viabilityOf(s);
-      const vStr = viab === null ? "viab N/A" : `${viab.toFixed(1)}% viable`;
-      lines.push(`- ${name}: ${formatConcPlain(s.concentration_per_ml)}/mL${est}, ${vStr}`);
+      const judged = effectiveQuality(a);
+      const viab = viabilityOf(s, judged);
+      const range = resolveVerdict(a)?.rangeStatus;
+      const spread = isLowCount(s) && range !== "saturated" ? uncertaintyText(s).replace(/ \(.*/, "") : "";
+      const conc = `${formatConcPlain(s.concentration_per_ml)}/mL${judged.scaleEstimated ? " (est)" : ""}${spread && ` ${spread}`}`;
+      const detail = range === "saturated" ? "CELLS NOT RESOLVED, likely much higher"
+        : s.viability_applicable === false ? `${s.included_total} nuclei`
+        : viab === null ? "viab N/A" : `${viab.toFixed(1)}% viable`;
+      lines.push(`- ${name}: ${conc}, ${detail}${range === "crowded" ? ", crowded" : ""}`);
     }
   }
   if (usable.length > preview.length) {

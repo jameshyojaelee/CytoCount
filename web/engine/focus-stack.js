@@ -10,6 +10,7 @@
  *  - createAutoSnapMonitor(options)
  *  - pickSharpestFrame(frames)
  *  - fuseFocusStack(frames, width, height, options)
+ *  - fuseFocusStackRGBA(frames, options)
  */
 
 const MAX_SHARPNESS_SIDE = 320;
@@ -1680,4 +1681,52 @@ export function fuseFocusStack(frames, width, height, options = {}) {
     sharpness_gain: sharpnessGain,
     elapsed_ms: nowHighRes() - t0,
   };
+}
+
+/**
+ * Pure zero-DOM worker-ready Z-stack focus fusion entry point.
+ *
+ * Accepts an array of `{ rgba: Uint8ClampedArray|Uint8Array, width: number, height: number }`
+ * frame objects (zero DOM or browser canvas dependencies so `worker.js` can run Z-sweep
+ * fusion off the main thread) and returns `{ rgba: Uint8ClampedArray, width, height, ...metadata }`.
+ *
+ * @param {Array<{ rgba: Uint8ClampedArray|Uint8Array, width: number, height: number }>} frames
+ * @param {object} [options]
+ */
+export function fuseFocusStackRGBA(frames, options = {}) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    throw new Error("fuseFocusStackRGBA requires a non-empty array of { rgba, width, height } frames.");
+  }
+
+  const first = frames[0];
+  if (!first || typeof first !== "object") {
+    throw new Error("fuseFocusStackRGBA expects { rgba, width, height } frame objects.");
+  }
+
+  const width = Number(first.width ?? options.width ?? 0);
+  const height = Number(first.height ?? options.height ?? 0);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 3 || height < 3) {
+    throw new Error(`fuseFocusStackRGBA requires integer dimensions >= 3x3, got ${width}x${height}.`);
+  }
+
+  const expectedLen = width * height * 4;
+  for (let i = 0; i < frames.length; i++) {
+    const item = frames[i];
+    if (!item || typeof item !== "object") {
+      throw new Error(`fuseFocusStackRGBA frame ${i} must be an object with { rgba, width, height }.`);
+    }
+    const fw = Number(item.width ?? width);
+    const fh = Number(item.height ?? height);
+    if (fw !== width || fh !== height) {
+      throw new Error(
+        `fuseFocusStackRGBA frame ${i} dimensions (${fw}x${fh}) do not match frame 0 (${width}x${height}).`
+      );
+    }
+    const buf = item.rgba;
+    if (!(buf instanceof Uint8ClampedArray || buf instanceof Uint8Array) || buf.length < expectedLen) {
+      throw new Error(`fuseFocusStackRGBA frame ${i} has invalid RGBA buffer for ${width}x${height}.`);
+    }
+  }
+
+  return fuseFocusStack(frames, width, height, options);
 }

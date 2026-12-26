@@ -15,6 +15,10 @@ public final class AppState: ObservableObject {
     /// Warnings about the photo itself (focus, glare, viability...). Manual edits cannot change these.
     @Published private var photoWarnings: [String] = []
 
+    /// Set by "Use anyway": shows pipetting volumes although the concentration is in doubt. Ends with the photo, and when an
+    /// edit changes what is in doubt.
+    @Published public var usesVolumesAnyway = false
+
     @Published private var undoStack: [[DetectedCell]] = []
     @Published private var redoStack: [[DetectedCell]] = []
 
@@ -123,6 +127,7 @@ public final class AppState: ObservableObject {
 
     private func clearAnalysis() {
         analysis = nil
+        usesVolumesAnyway = false
         photoWarnings = []
         undoStack.removeAll()
         redoStack.removeAll()
@@ -138,6 +143,7 @@ public final class AppState: ObservableObject {
         recompute(&recount)
         var seen = Set(recount.summary.warnings)
         photoWarnings = (result.summary.warnings + result.quality.warnings).filter { seen.insert($0).inserted }
+        usesVolumesAnyway = false
         analysis = recount
         undoStack.removeAll()
         redoStack.removeAll()
@@ -164,7 +170,7 @@ public final class AppState: ObservableObject {
     }
 
     public func toggleCell(_ id: Int) {
-        guard var current = analysis,
+        guard var current = analysis, !current.params.countsStainedAsTarget,
               let idx = current.cells.firstIndex(where: { $0.id == id }) else { return }
         pushUndo()
         current.cells[idx].isLive.toggle()
@@ -189,7 +195,7 @@ public final class AppState: ObservableObject {
                 areaPx: .pi * r * r,
                 circularity: 1.0,
                 solidity: 1.0,
-                isLive: isLive,
+                isLive: isLive || current.params.countsStainedAsTarget, // no nucleus is dead
                 confidence: 1.0,
                 isManual: true
             )
@@ -247,15 +253,9 @@ public final class AppState: ObservableObject {
     }
 
     private func recompute(_ current: inout AnalysisResult) {
-        var cells = current.cells
-        let summary = CountingEngine.summarize(
-            cells: &cells,
-            calibration: current.calibration,
-            params: current.params,
-            imageSize: (current.imageWidth, current.imageHeight),
-            viabilityAvailable: current.summary.viabilityAvailable
-        )
-        current.cells = cells
-        current.summary = summary
+        let doubts = current.verdicts.filter(\.withholdsVolumes)
+        // Also takes into account what the photo showed besides the cells, such as crowding.
+        current.recount()
+        if current.verdicts.filter(\.withholdsVolumes) != doubts { usesVolumesAnyway = false }
     }
 }

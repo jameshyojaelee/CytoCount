@@ -18,6 +18,8 @@ from reportlab.platypus import Image as RLImage
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 
+from . import __version__
+
 
 # A cell that opens with one of these is run as a formula by Excel, LibreOffice and Google Sheets
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
@@ -54,7 +56,7 @@ def _csv_text(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
 
 
 SUMMARY_COLUMNS: Sequence[str] = (
-    # The v2.5.1 web summary columns in their original order, then depth and notes
+    # Aligned with web/export.js count columns, followed by depth, notes, range diagnostics, and engine metadata
     "timestamp_utc",
     "sample_name",
     "project",
@@ -65,9 +67,9 @@ SUMMARY_COLUMNS: Sequence[str] = (
     "squares_counted",
     "counted_area_mm2",
     "is_partial_grid",
-    "included_live",
-    "included_dead",
-    "included_total",
+    "live_count",
+    "dead_count",
+    "total_count",
     "viability_percent",
     "mean_per_large_square",
     "concentration_cells_per_ml",
@@ -80,6 +82,11 @@ SUMMARY_COLUMNS: Sequence[str] = (
     "qc_status",
     "chamber_depth_mm",
     "notes",
+    "range_status",
+    "range_reason",
+    "unexplained_pct",
+    "engine",
+    "engine_version",
 )
 
 
@@ -124,6 +131,11 @@ def export_summary_csv(
         q["qc_status"],
         s.get("chamber_depth_mm"),
         notes,
+        s.get("range_status"),
+        s.get("range_reason"),
+        s.get("unexplained_pct"),
+        "python",
+        __version__,
     ]])
 
 

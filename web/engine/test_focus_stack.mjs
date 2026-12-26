@@ -5,12 +5,14 @@
  *   node --check web/engine/focus-stack.js && node web/engine/test_focus_stack.mjs
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
   computeFrameSharpness,
   computeFrameMotion,
   createAutoSnapMonitor,
   pickSharpestFrame,
   fuseFocusStack,
+  fuseFocusStackRGBA,
 } from "./focus-stack.js";
 import { analyzeRGBA, generateSyntheticSlide } from "./cv-core.js";
 
@@ -830,6 +832,56 @@ console.log("\n=== Test 6: Registration, Gain Matching & Single-Frame Fallback =
   assert.equal(majority5.frame_count, 3);
   assert.equal(majority5.warning, null);
   console.log("  partial alignment (2 of 5) emits warning; majority alignment (3 of 5) stays clean");
+}
+
+// ---------- Test 7: Worker-Ready Zero-DOM fuseFocusStackRGBA ----------
+
+console.log("\n=== Test 7: Worker-Ready Zero-DOM fuseFocusStackRGBA ===");
+{
+  const src = fs.readFileSync(new URL("./focus-stack.js", import.meta.url), "utf8");
+  const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  assert.equal(/\bdocument\b/.test(codeOnly), false, "focus-stack.js must not reference document");
+  assert.equal(/\bHTMLCanvasElement\b|\bOffscreenCanvas\b|\bcreateElement\b|\bwindow\b/.test(codeOnly), false, "focus-stack.js must not reference Canvas/DOM APIs");
+  assert.equal(src.includes("\u2014"), false, "focus-stack.js must not contain em dashes");
+
+  const planeA = sharpField;
+  const planeB = mildBlurField;
+  const items = [
+    { rgba: planeA, width: W, height: H },
+    { rgba: planeB, width: W, height: H },
+  ];
+  const viaRGBA = fuseFocusStackRGBA(items, { power: 3 });
+  const viaLegacy = fuseFocusStack([planeA, planeB], W, H, { power: 3 });
+
+  assertValidRGBA(viaRGBA.rgba, W * H * 4, "fuseFocusStackRGBA output");
+  assert.equal(viaRGBA.width, W);
+  assert.equal(viaRGBA.height, H);
+  assert.equal(viaRGBA.frame_count, viaLegacy.frame_count);
+  assert.equal(viaRGBA.reference_index, viaLegacy.reference_index);
+  assert.equal(viaRGBA.fallback_single_frame, viaLegacy.fallback_single_frame);
+  assert.ok(
+    Buffer.from(viaRGBA.rgba.buffer).equals(Buffer.from(viaLegacy.rgba.buffer)),
+    "fuseFocusStackRGBA output pixels must match fuseFocusStack bit-for-bit"
+  );
+
+  // Single-frame worker call returns clean copy + metadata
+  const singleRGBA = fuseFocusStackRGBA([{ rgba: planeA, width: W, height: H }]);
+  assert.equal(singleRGBA.frame_count, 1);
+  assert.equal(singleRGBA.width, W);
+  assert.equal(singleRGBA.height, H);
+  assert.ok(Buffer.from(singleRGBA.rgba.buffer).equals(Buffer.from(planeA.buffer)));
+
+  // Rejects empty list or mismatched dimensions cleanly
+  assert.throws(() => fuseFocusStackRGBA([]), /non-empty/);
+  assert.throws(
+    () =>
+      fuseFocusStackRGBA([
+        { rgba: planeA, width: W, height: H },
+        { rgba: new Uint8ClampedArray(16 * 16 * 4), width: 16, height: 16 },
+      ]),
+    /do not match/
+  );
+  console.log(`  fuseFocusStackRGBA parity verified (${W}x${H}, zero DOM refs, ${viaRGBA.elapsed_ms.toFixed(1)} ms)`);
 }
 
 console.log("\nALL TESTS PASSED!");

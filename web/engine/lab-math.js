@@ -3,12 +3,99 @@
  *
  * Covers:
  * 1. Pellet resuspension & cryopreservation vial planning
- * 2. 10x Genomics Chromium (3' v3.1 & GEM-X v4) single-cell loading
+ * 2. 10x Genomics Chromium (3' v3.1 & GEM-X v4) single-cell / single-nuclei loading
  * 3. Automatic passage doubling time (Td), cumulative population doublings (PD),
  *    and minimal inline SVG growth curves from CytoCount History records.
+ * 4. Low-count bench advisor & chamber working-range calculator.
  */
 
+// Exact two-sided 95% standard normal quantile: Phi^-1(0.975)
+const Z_95 = 1.959963984540054;
+const PACKING_CAUTION = 0.15;
+
 // ---------- Internal numeric & formatting helpers ----------
+
+function logGamma(z) {
+  const coeffs = [
+    676.5203681218851, -1259.1392167224028, 771.32342877765313,
+    -176.61502916214059, 12.507343278686905, -0.13857109526572012,
+    9.9843695780195716e-6, 1.5056327351493116e-7,
+  ];
+  if (z < 0.5) {
+    return Math.log(Math.PI / Math.sin(Math.PI * z)) - logGamma(1 - z);
+  }
+  const t = z - 1;
+  let x = 0.99999999999980993;
+  for (let i = 0; i < coeffs.length; i++) {
+    x += coeffs[i] / (t + i + 1);
+  }
+  const g = t + 7.5;
+  return 0.5 * Math.log(2 * Math.PI) + (t + 0.5) * Math.log(g) - g + Math.log(x);
+}
+
+/** Regularized lower incomplete gamma P(a, x) for a > 0, x >= 0. */
+function gammaP(a, x) {
+  if (x <= 0) return 0;
+  const lnGa = logGamma(a);
+  if (x < a + 1) {
+    let ap = a;
+    let term = 1 / a;
+    let sum = term;
+    for (let n = 1; n <= 200; n++) {
+      ap += 1;
+      term *= x / ap;
+      sum += term;
+      if (Math.abs(term) < Math.abs(sum) * 1e-14) break;
+    }
+    return clamp(sum * Math.exp(-x + a * Math.log(x) - lnGa), 0, 1);
+  }
+  let b = x + 1 - a;
+  let c = 1 / 1e-30;
+  let d = 1 / b;
+  let h = d;
+  for (let i = 1; i <= 200; i++) {
+    const an = -i * (i - a);
+    b += 2;
+    d = an * d + b;
+    if (Math.abs(d) < 1e-30) d = 1e-30;
+    c = b + an / c;
+    if (Math.abs(c) < 1e-30) c = 1e-30;
+    d = 1 / d;
+    const del = d * c;
+    h *= del;
+    if (Math.abs(del - 1) < 1e-14) break;
+  }
+  const q = Math.exp(-x + a * Math.log(x) - lnGa) * h;
+  return clamp(1 - q, 0, 1);
+}
+
+/** Inverse of P(a, x) = p for p in {0.025, 0.975} using Wilson-Hilferty + Newton refinement. */
+function gammaPInv95(a, upper) {
+  const p = upper ? 0.975 : 0.025;
+  if (a === 1) return -Math.log(1 - p);
+  const nu = 2 * a;
+  const z = upper ? Z_95 : -Z_95;
+  const w = 1 - 2 / (9 * nu) + z * Math.sqrt(2 / (9 * nu));
+  let x = Math.max(1e-6, 0.5 * nu * w * w * w);
+  const lnGa = logGamma(a);
+  for (let iter = 0; iter < 12; iter++) {
+    const err = gammaP(a, x) - p;
+    if (Math.abs(err) < 1e-13) break;
+    const pdf = Math.exp((a - 1) * Math.log(x) - x - lnGa);
+    if (!Number.isFinite(pdf) || pdf <= 0) break;
+    const step = err / pdf;
+    const next = x - step;
+    x = next > 0 ? next : x * 0.5;
+    if (Math.abs(step) <= 1e-12 * Math.max(1, x)) break;
+  }
+  return x;
+}
+
+/** Exact two-sided 95% Garwood Poisson confidence interval on an observed integer count N >= 0. */
+function garwoodPoissonCi95(n) {
+  if (!Number.isFinite(n) || n <= 0) return [0, -Math.log(0.025)];
+  return [gammaPInv95(n, false), gammaPInv95(n + 1, true)];
+}
 
 function finiteNumber(value, fallback = 0) {
   const n = Number(value);
@@ -78,6 +165,8 @@ function escapeXml(str) {
  * @param {number} [input.target_concentration_per_ml=1e6] - Target concentration (cells/mL).
  * @param {number} [input.vial_volume_ml=1.0] - Volume per aliquot or cryovial (mL).
  * @param {number} [input.pellet_dead_volume_ul=0] - Residual pellet + supernatant volume (µL).
+ * @param {string} [input.cell_profile="cell_line"] - Sample profile ("cell_line", "nuclei", etc.).
+ * @param {boolean} [input.viability_applicable=true] - When false (or cell_profile === "nuclei"), forces total-count basis.
  */
 export function computeResuspensionPlan({
   concentration_per_ml,
@@ -87,6 +176,8 @@ export function computeResuspensionPlan({
   target_concentration_per_ml = 1e6,
   vial_volume_ml = 1.0,
   pellet_dead_volume_ul = 0,
+  cell_profile = "cell_line",
+  viability_applicable = true,
 } = {}) {
   const rawConc = Math.max(0, finiteNumber(concentration_per_ml, 0));
   const currentVolMl = Math.max(0, finiteNumber(current_volume_ml, 0));
@@ -94,19 +185,23 @@ export function computeResuspensionPlan({
   const targetConc = finiteNumber(target_concentration_per_ml, 1e6);
   const vialVolMl = Math.max(0, finiteNumber(vial_volume_ml, 1.0));
   const deadVolUl = Math.max(0, finiteNumber(pellet_dead_volume_ul, 0));
+  const isNuclei = String(cell_profile || "cell_line").toLowerCase() === "nuclei";
+  const viabilityApplicable = viability_applicable !== false && !isNuclei;
+  const effectiveUseLive = Boolean(use_live_only) && viabilityApplicable;
+  const entityPlural = isNuclei ? "nuclei" : "cells";
 
-  const effectiveConc = rawConc * (use_live_only && viability !== null ? viability / 100 : 1);
+  const effectiveConc = rawConc * (effectiveUseLive && viability !== null ? viability / 100 : 1);
   const totalCells = effectiveConc * currentVolMl;
   const warnings = [];
 
-  if (use_live_only && viability === null) {
+  if (effectiveUseLive && viability === null) {
     warnings.push("Viability unknown; volumes use total cells.");
   }
   if (targetConc <= 0) {
-    warnings.push("Target concentration must be greater than 0 cells/mL.");
+    warnings.push(`Target concentration must be greater than 0 ${entityPlural}/mL.`);
   }
   if (effectiveConc <= 0) {
-    warnings.push("Effective cell concentration is 0 cells/mL.");
+    warnings.push(`Effective ${isNuclei ? "nuclei" : "cell"} concentration is 0 ${entityPlural}/mL.`);
   }
   if (currentVolMl <= 0) {
     warnings.push("Current volume must be greater than 0 mL.");
@@ -154,10 +249,10 @@ export function computeResuspensionPlan({
   }
   if (!feasible) {
     warnings.push(
-      `Pellet dead volume (${round(deadVolUl, 1)} µL) exceeds the target resuspension volume (${round(targetVolUl, 1)} µL); the highest reachable concentration is ${formatConcShort(achievableConc)} cells/mL.`
+      `Pellet dead volume (${round(deadVolUl, 1)} µL) exceeds the target resuspension volume (${round(targetVolUl, 1)} µL); the highest reachable concentration is ${formatConcShort(achievableConc)} ${entityPlural}/mL.`
     );
   }
-  if (use_live_only && viability !== null && viability < 70) {
+  if (effectiveUseLive && viability !== null && viability < 70) {
     warnings.push(
       `Viability is below 70% (${round(viability, 1)}%). Consider dead-cell removal before freezing or downstream prep.`
     );
@@ -170,10 +265,10 @@ export function computeResuspensionPlan({
 
   let guidance;
   if (!feasible) {
-    guidance = `Target not reachable by spin-down: ${round(deadVolUl, 1)} µL already remains with the pellet, giving ${formatConcShort(achievableConc)} cells/mL with no buffer added (target ${formatConcShort(targetConc)}). Remove more supernatant, start with more cells, or lower the target.`;
+    guidance = `Target not reachable by spin-down: ${round(deadVolUl, 1)} µL already remains with the pellet, giving ${formatConcShort(achievableConc)} ${entityPlural}/mL with no buffer added (target ${formatConcShort(targetConc)}). Remove more supernatant, start with more ${entityPlural}, or lower the target.`;
   } else if (canDiluteDirectly) {
     if (directAddMediaMl < 1e-6) {
-      guidance = `Suspension is already at target (${formatConcShort(targetConc)} cells/mL, ${round(resuspendVolMl, 3)} mL total).`;
+      guidance = `Suspension is already at target (${formatConcShort(targetConc)} ${entityPlural}/mL, ${round(resuspendVolMl, 3)} mL total).`;
     } else {
       guidance = `No spin-down required: add ${round(directAddMediaMl, 3)} mL media/buffer directly to reach ${round(resuspendVolMl, 3)} mL (${fullVials} full vials), or spin down and add ${round(bufferToAddUl, 1)} µL fresh buffer.`;
     }
@@ -295,6 +390,11 @@ const formatCount = (n) => Math.round(n).toLocaleString("en-US");
  * @param {number} [input.sample_volume_ml] - Stock volume available (mL).
  * @param {number} [input.current_volume_ml] - Stock volume available (mL). 1.0 mL when no volume is given.
  * @param {number} [input.pellet_dead_volume_ul=0] - Residual volume left on the pellet after a spin (µL).
+ * @param {string} [input.cell_profile="cell_line"] - Sample profile ("cell_line", "nuclei", etc.).
+ * @param {boolean} [input.viability_applicable=true] - When false (or cell_profile === "nuclei"), forces total-count basis.
+ * @param {number|null} [input.concentration_ci95_low=null] - Optional lower 95% CI on concentration (cells/mL).
+ * @param {number|null} [input.concentration_ci95_high=null] - Optional upper 95% CI on concentration (cells/mL).
+ * @param {number|null} [input.included_total=null] - Optional number of counted cells/nuclei for low-N uncertainty propagation.
  */
 export function computeSingleCellLoading({
   concentration_per_ml,
@@ -308,6 +408,11 @@ export function computeSingleCellLoading({
   sample_volume_ml,
   current_volume_ml,
   pellet_dead_volume_ul = 0,
+  cell_profile = "cell_line",
+  viability_applicable = true,
+  concentration_ci95_low = null,
+  concentration_ci95_high = null,
+  included_total = null,
 } = {}) {
   const presetCfg = CHROMIUM_PRESETS[preset] || CHROMIUM_PRESETS["3p_v3.1"];
   const eff =
@@ -322,7 +427,9 @@ export function computeSingleCellLoading({
 
   const rawConc = Math.max(0, finiteNumber(concentration_per_ml, 0));
   const viability = optionalPercent(viability_percent);
-  const liveBasis = Boolean(use_live_only) && viability !== null;
+  const isNuclei = String(cell_profile || "cell_line").toLowerCase() === "nuclei";
+  const viabilityApplicable = viability_applicable !== false && !isNuclei;
+  const liveBasis = viabilityApplicable && Boolean(use_live_only) && viability !== null;
   const targetRecovery = Math.max(0, finiteNumber(target_recovery, 10000));
   const stockVolUl = resolveStockVolumeUl(stock_volume_ul, sample_volume_ml, current_volume_ml);
   const deadVolUl = Math.max(0, finiteNumber(pellet_dead_volume_ul, 0));
@@ -331,37 +438,82 @@ export function computeSingleCellLoading({
   const cellsPerUl = effectiveConcPerMl / 1000;
   const cellsToLoad = eff > 0 ? Math.round(targetRecovery / eff) : 0;
   const availableCells = cellsPerUl * stockVolUl;
-  // Dead cells ride along when the volume is set by viable cells; otherwise every counted cell is in cellsToLoad.
+  // Dead cells ride along when the volume is set by viable cells; otherwise every counted cell/nucleus is in cellsToLoad.
   const totalPerCounted = liveBasis ? (viability > 0 ? 100 / viability : null) : 1;
   const totalCellsToLoad = totalPerCounted === null ? null : Math.round(cellsToLoad * totalPerCounted);
   const multipletPct = (targetRecovery / 1000) * presetCfg.multiplet_pct_per_1k;
   const win = chromiumWindow(presetCfg, targetRecovery);
-  const windowLabel = `${formatCount(win.min)} to ${formatCount(win.max)} cells/µL`;
-  const cellWord = liveBasis ? "viable cells" : "cells";
+  const entityPlural = isNuclei ? "nuclei" : "cells";
+  const suspensionLabel = isNuclei ? "nuclei suspension" : "cell suspension";
+  const unitPerUl = isNuclei ? "nuclei/µL" : "cells/µL";
+  const windowLabel = `${formatCount(win.min)} to ${formatCount(win.max)} ${unitPerUl}`;
+  const cellWord = isNuclei ? "nuclei" : liveBasis ? "viable cells" : "cells";
 
   const warnings = [];
-  if (viability === null) {
-    warnings.push(
-      "Viability unknown (grayscale image); verify >=70% viability before loading 10x Chromium."
-    );
-  } else {
-    if (viability < 70) {
+  if (viabilityApplicable) {
+    if (viability === null) {
       warnings.push(
-        `Critical: viability is ${round(viability, 1)}% (< 70% threshold). Low viability elevates ambient RNA and degrades 10x single-cell library quality; remove dead cells before loading.`
+        "Viability unknown (grayscale image); verify >=70% viability before loading 10x Chromium."
       );
-    }
-    if (viability < 90 && viability > 0) {
-      warnings.push(
-        liveBasis
-          ? `Viability is ${round(viability, 1)}% (< 90%): dead cells raise the total loaded to ${formatCount(totalCellsToLoad)}, so the actual multiplet rate can reach ~${round(multipletPct * totalPerCounted, 1)}% instead of ~${round(multipletPct, 1)}%.`
-          : `Viability is ${round(viability, 1)}% (< 90%): only ~${formatCount((cellsToLoad * viability) / 100)} of ${formatCount(cellsToLoad)} loaded cells are viable. Dead cells still form multiplets, so loading more to compensate increases the actual multiplet rate.`
-      );
+    } else {
+      if (viability < 70) {
+        warnings.push(
+          `Critical: viability is ${round(viability, 1)}% (< 70% threshold). Low viability elevates ambient RNA and degrades 10x single-cell library quality; remove dead cells before loading.`
+        );
+      }
+      if (viability < 90 && viability > 0) {
+        warnings.push(
+          liveBasis
+            ? `Viability is ${round(viability, 1)}% (< 90%): dead cells raise the total loaded to ${formatCount(totalCellsToLoad)}, so the actual multiplet rate can reach ~${round(multipletPct * totalPerCounted, 1)}% instead of ~${round(multipletPct, 1)}%.`
+            : `Viability is ${round(viability, 1)}% (< 90%): only ~${formatCount((cellsToLoad * viability) / 100)} of ${formatCount(cellsToLoad)} loaded cells are viable. Dead cells still form multiplets, so loading more to compensate increases the actual multiplet rate.`
+        );
+      }
     }
   }
   if (targetRecovery > presetCfg.max_recommended_recovery) {
     warnings.push(
       `Target recovery (${formatCount(targetRecovery)}) exceeds standard ${presetCfg.name} guideline (${formatCount(presetCfg.max_recommended_recovery)}).`
     );
+  }
+
+  // Low-N counting uncertainty propagation onto expected recovered cells/nuclei (counting error only).
+  const nIncluded =
+    included_total !== null && included_total !== undefined && included_total !== ""
+      ? finiteNumber(included_total, NaN)
+      : null;
+  const ciLowIn =
+    concentration_ci95_low !== null && concentration_ci95_low !== undefined && concentration_ci95_low !== ""
+      ? finiteNumber(concentration_ci95_low, NaN)
+      : null;
+  const ciHighIn =
+    concentration_ci95_high !== null && concentration_ci95_high !== undefined && concentration_ci95_high !== ""
+      ? finiteNumber(concentration_ci95_high, NaN)
+      : null;
+  const hasExplicitCi =
+    ciLowIn !== null && ciHighIn !== null && Number.isFinite(ciLowIn) && Number.isFinite(ciHighIn) && ciLowIn >= 0 && ciHighIn >= ciLowIn;
+  const isLowN = nIncluded !== null && Number.isFinite(nIncluded) && nIncluded > 0 && nIncluded < 100;
+  const explicitLooksLowN =
+    nIncluded === null && hasExplicitCi && rawConc > 0 && (ciHighIn - ciLowIn) / (2 * rawConc) > 0.196;
+
+  let recoveryCiLow = null;
+  let recoveryCiHigh = null;
+  let recoveryUncertaintyNote = null;
+  if ((isLowN || explicitLooksLowN) && targetRecovery > 0 && rawConc > 0) {
+    let ratioLow;
+    let ratioHigh;
+    if (hasExplicitCi) {
+      ratioLow = ciLowIn / rawConc;
+      ratioHigh = ciHighIn / rawConc;
+    } else {
+      const [loCnt, hiCnt] = garwoodPoissonCi95(nIncluded);
+      ratioLow = loCnt / nIncluded;
+      ratioHigh = hiCnt / nIncluded;
+    }
+    recoveryCiLow = Math.max(0, Math.round(targetRecovery * ratioLow));
+    recoveryCiHigh = Math.max(recoveryCiLow, Math.round(targetRecovery * ratioHigh));
+    const countTag = isLowN ? ` (N = ${Math.round(nIncluded)})` : "";
+    recoveryUncertaintyNote = `Low-N counting uncertainty${countTag}: expected recovery ~${formatCount(recoveryCiLow)} to ${formatCount(recoveryCiHigh)} ${entityPlural} (95% CI, counting error only).`;
+    warnings.push(recoveryUncertaintyNote);
   }
 
   const result = (fields) => {
@@ -392,6 +544,9 @@ export function computeSingleCellLoading({
       recommended_buffer_to_add_ul: null,
       optimal_window_cells_per_ul: [win.min, win.max],
       estimated_multiplet_pct: round(multipletPct, 2),
+      recovery_ci95_low: recoveryCiLow,
+      recovery_ci95_high: recoveryCiHigh,
+      recovery_uncertainty_note: recoveryUncertaintyNote,
       ...rest,
       warnings,
       guidance: text,
@@ -400,10 +555,10 @@ export function computeSingleCellLoading({
   };
 
   const inputProblems = [];
-  if (cellsPerUl <= 0) inputProblems.push("Effective cell concentration is 0 cells/µL.");
+  if (cellsPerUl <= 0) inputProblems.push(`Effective ${isNuclei ? "nuclei" : "cell"} concentration is 0 ${unitPerUl}.`);
   if (eff <= 0) inputProblems.push("Capture efficiency must be greater than 0.");
   if (maxVolUl <= 0) inputProblems.push("Max sample volume must be greater than 0 µL.");
-  if (eff > 0 && cellsToLoad <= 0) inputProblems.push("Target recovery must be greater than 0 cells.");
+  if (eff > 0 && cellsToLoad <= 0) inputProblems.push(`Target recovery must be greater than 0 ${entityPlural}.`);
   if (stockVolUl <= 0) inputProblems.push("Stock volume must be greater than 0 µL.");
   if (inputProblems.length) {
     warnings.push(...inputProblems);
@@ -416,11 +571,11 @@ export function computeSingleCellLoading({
     return { raw, cells: round(raw, 1), diluent: round(Math.max(0, maxVolUl - raw), 1) };
   };
   const diluentInline = presetCfg.diluent === "PBS" ? "PBS" : "nuclease-free water";
-  const waterCaution = presetCfg.diluent === "PBS" ? "" : " DO NOT add water directly to cells.";
+  const waterCaution = presetCfg.diluent === "PBS" ? "" : ` DO NOT add water directly to ${entityPlural}.`;
   const warnLowTransfer = (rawUl) => {
     if (rawUl < LOW_TRANSFER_VOLUME_UL - 1e-9) {
       warnings.push(
-        `Cell suspension transfer (${round(rawUl, 2)} µL) is below ${LOW_TRANSFER_VOLUME_UL.toFixed(1)} µL; pipetting variability may shift the number of cells loaded.`
+        `${isNuclei ? "Nuclei" : "Cell"} suspension transfer (${round(rawUl, 2)} µL) is below ${LOW_TRANSFER_VOLUME_UL.toFixed(1)} µL; pipetting variability may shift the number of ${entityPlural} loaded.`
       );
     }
   };
@@ -430,10 +585,10 @@ export function computeSingleCellLoading({
   if (availableCells < cellsToLoad * (1 - 1e-9)) {
     const maxRecovery = Math.floor(availableCells * eff);
     warnings.push(
-      `Insufficient cells: ${formatCount(availableCells)} ${cellWord} in ${round(stockVolUl, 1)} µL stock, ${formatCount(cellsToLoad)} needed (${round(stock.raw, 1)} µL at the current concentration).`
+      `Insufficient ${entityPlural}: ${formatCount(availableCells)} ${cellWord} in ${round(stockVolUl, 1)} µL stock, ${formatCount(cellsToLoad)} needed (${round(stock.raw, 1)} µL at the current concentration).`
     );
     return result({
-      text: `Insufficient cells: the stock holds ${formatCount(availableCells)} ${cellWord} but ${formatCount(cellsToLoad)} are needed. Lower target recovery to ${formatCount(maxRecovery)} or less, or collect more cells.`,
+      text: `Insufficient ${entityPlural}: the stock holds ${formatCount(availableCells)} ${cellWord} but ${formatCount(cellsToLoad)} are needed. Lower target recovery to ${formatCount(maxRecovery)} or less, or collect more ${entityPlural}.`,
     });
   }
 
@@ -448,11 +603,11 @@ export function computeSingleCellLoading({
   if (exceedsVolume || cellsPerUl < win.min) {
     if (exceedsVolume) {
       warnings.push(
-        `Required cell suspension (${round(stock.raw, 1)} µL) exceeds max sample volume (${round(maxVolUl, 1)} µL).`
+        `Required ${suspensionLabel} (${round(stock.raw, 1)} µL) exceeds max sample volume (${round(maxVolUl, 1)} µL).`
       );
     }
     if (cellsPerUl < win.min) {
-      warnings.push(`Stock concentration (${round(cellsPerUl, 1)} cells/µL) is below the optimal ${windowLabel} window.`);
+      warnings.push(`Stock concentration (${round(cellsPerUl, 1)} ${unitPerUl}) is below the optimal ${windowLabel} window.`);
     }
 
     // The pellet cannot be resuspended in less than its own dead volume.
@@ -460,20 +615,20 @@ export function computeSingleCellLoading({
     const reachableConc = availableCells / resuspendUl;
     if (reachableConc < minLoadableConc || reachableConc <= cellsPerUl) {
       warnings.push(
-        `Pellet dead volume (${round(deadVolUl, 1)} µL) limits the resuspended stock to ${round(reachableConc, 1)} cells/µL.`
+        `Pellet dead volume (${round(deadVolUl, 1)} µL) limits the resuspended stock to ${round(reachableConc, 1)} ${unitPerUl}.`
       );
       return result({
-        text: `Insufficient cells to concentrate: ${formatCount(availableCells)} ${cellWord} in ${round(deadVolUl, 1)} µL pellet dead volume reach only ${formatCount(reachableConc)} cells/µL. Collect more cells, reduce residual supernatant, or lower target recovery.`,
+        text: `Insufficient ${entityPlural} to concentrate: ${formatCount(availableCells)} ${cellWord} in ${round(deadVolUl, 1)} µL pellet dead volume reach only ${formatCount(reachableConc)} ${unitPerUl}. Collect more ${entityPlural}, reduce residual supernatant, or lower target recovery.`,
       });
     }
     if (reachableConc < win.min) {
       warnings.push(
-        `Pellet dead volume (${round(deadVolUl, 1)} µL) limits the resuspended stock to ${round(reachableConc, 1)} cells/µL, below the optimal window.`
+        `Pellet dead volume (${round(deadVolUl, 1)} µL) limits the resuspended stock to ${round(reachableConc, 1)} ${unitPerUl}, below the optimal window.`
       );
     }
     if (availableCells < cellsToLoad * SPIN_LOSS_FACTOR) {
       warnings.push(
-        `Spin loss risk: ${formatCount(availableCells)} ${cellWord} is less than ${SPIN_LOSS_FACTOR}x the ${formatCount(cellsToLoad)} needed; losses during centrifugation may leave too few cells.`
+        `Spin loss risk: ${formatCount(availableCells)} ${cellWord} is less than ${SPIN_LOSS_FACTOR}x the ${formatCount(cellsToLoad)} needed; losses during centrifugation may leave too few ${entityPlural}.`
       );
     }
 
@@ -495,7 +650,7 @@ export function computeSingleCellLoading({
       recommended_concentration_factor: factor,
       recommended_resuspend_volume_ul: round(resuspendUl, 2),
       recommended_buffer_to_add_ul: bufferUl,
-      text: `Concentrate ${factor}x: spin down ${round(stockVolUl / 1000, 3)} mL and ${pelletStep}. After concentrating to ${formatCount(reachableConc)} cells/µL (recount to confirm): add ${adjusted.diluent.toFixed(1)} µL ${diluentInline} to Master Mix, then add ${adjusted.cells.toFixed(1)} µL cells.${waterCaution}`,
+      text: `Concentrate ${factor}x: spin down ${round(stockVolUl / 1000, 3)} mL and ${pelletStep}. After concentrating to ${formatCount(reachableConc)} ${unitPerUl} (recount to confirm): add ${adjusted.diluent.toFixed(1)} µL ${diluentInline} to Master Mix, then add ${adjusted.cells.toFixed(1)} µL ${entityPlural}.${waterCaution}`,
     });
   }
 
@@ -504,11 +659,11 @@ export function computeSingleCellLoading({
   if (belowPipette || cellsPerUl > upperConc) {
     if (belowPipette) {
       warnings.push(
-        `Required cell suspension (${round(stock.raw, 2)} µL) is below the ${minPipetteUl.toFixed(1)} µL minimum accurate pipetting volume.`
+        `Required ${suspensionLabel} (${round(stock.raw, 2)} µL) is below the ${minPipetteUl.toFixed(1)} µL minimum accurate pipetting volume.`
       );
     }
     if (cellsPerUl > upperConc) {
-      warnings.push(`Stock concentration (${round(cellsPerUl, 1)} cells/µL) exceeds the optimal ${windowLabel} window.`);
+      warnings.push(`Stock concentration (${round(cellsPerUl, 1)} ${unitPerUl}) exceeds the optimal ${windowLabel} window.`);
     }
     const adjusted = volumesAt(goalConc);
     warnLowTransfer(adjusted.raw);
@@ -521,7 +676,7 @@ export function computeSingleCellLoading({
       adjusted_cell_suspension_ul: adjusted.cells,
       adjusted_diluent_ul: adjusted.diluent,
       recommended_dilution_factor: factor,
-      text: `Dilute ${factor}x with ${CELL_STOCK_BUFFER} (1 part cells + ${round(factor - 1, 2)} parts buffer). After diluting to ${formatCount(goalConc)} cells/µL (recount to confirm): add ${adjusted.diluent.toFixed(1)} µL ${diluentInline} to Master Mix, then add ${adjusted.cells.toFixed(1)} µL cells.${waterCaution}`,
+      text: `Dilute ${factor}x with ${CELL_STOCK_BUFFER} (1 part ${entityPlural} + ${round(factor - 1, 2)} parts buffer). After diluting to ${formatCount(goalConc)} ${unitPerUl} (recount to confirm): add ${adjusted.diluent.toFixed(1)} µL ${diluentInline} to Master Mix, then add ${adjusted.cells.toFixed(1)} µL ${entityPlural}.${waterCaution}`,
     });
   }
 
@@ -532,8 +687,207 @@ export function computeSingleCellLoading({
     water_ul: stock.diluent,
     feasible: true,
     recommended_action: "ready",
-    text: `Add ${stock.diluent.toFixed(1)} µL ${diluentInline} to Master Mix${waterCaution ? " first" : ""}, then add ${stock.cells.toFixed(1)} µL cell suspension.${waterCaution} Loads ${formatCount(cellsToLoad)} ${cellWord}.`,
+    text: `Add ${stock.diluent.toFixed(1)} µL ${diluentInline} to Master Mix${waterCaution ? " first" : ""}, then add ${stock.cells.toFixed(1)} µL ${suspensionLabel}.${waterCaution} Loads ${formatCount(cellsToLoad)} ${cellWord}.`,
   });
+}
+
+// ---------- 2b. Low-Count Bench Advisor & Chamber Working Range ----------
+
+/**
+ * Cheapest-first bench advice when counted cells are below 100 (Poisson CV > 10%).
+ *
+ * Returns ordered options:
+ * (a) Count more equal squares (counting error only)
+ * (b) Use a lower dilution if dilution_factor > 1.25
+ * (c) Concentrate by centrifugation (reusing computeResuspensionPlan), noting that the
+ *     recount describes the concentrated tube and centrifugation loses some cells.
+ *
+ * @param {object} input
+ * @param {number} input.included_total - Number of cells/nuclei counted so far.
+ * @param {number} [input.squares_counted=1] - Number of squares already counted.
+ * @param {number} [input.counted_area_mm2=1.0] - Counted area in mm^2.
+ * @param {number} [input.chamber_depth_mm=0.1] - Chamber depth in mm.
+ * @param {number} [input.dilution_factor=1.0] - Dilution factor applied before loading.
+ * @param {number} [input.concentration_per_ml] - Measured stock concentration (cells/mL).
+ * @param {number} [input.current_volume_ml=1.0] - Available sample volume in mL.
+ * @param {number} [input.pellet_dead_volume_ul=0] - Residual pellet volume in µL.
+ * @param {string} [input.cell_profile="cell_line"] - Sample profile ("cell_line", "nuclei", etc.).
+ */
+export function computeLowCountAdvice({
+  included_total,
+  squares_counted = 1,
+  counted_area_mm2 = 1.0,
+  chamber_depth_mm = 0.1,
+  dilution_factor = 1.0,
+  concentration_per_ml,
+  current_volume_ml = 1.0,
+  pellet_dead_volume_ul = 0,
+  cell_profile = "cell_line",
+} = {}) {
+  const n = Math.max(0, Math.round(finiteNumber(included_total, 0)));
+  const squaresCounted = Math.max(1, Math.round(finiteNumber(squares_counted, 1)));
+  const areaMm2 = Math.max(0, finiteNumber(counted_area_mm2, 0));
+  const depthMm = Math.max(0, finiteNumber(chamber_depth_mm, 0));
+  const dilution = Math.max(0, finiteNumber(dilution_factor, 1.0));
+  const currentVolMl = Math.max(0, finiteNumber(current_volume_ml, 1.0));
+  const deadVolUl = Math.max(0, finiteNumber(pellet_dead_volume_ul, 0));
+  const isNuclei = String(cell_profile || "cell_line").toLowerCase() === "nuclei";
+  const entityPlural = isNuclei ? "nuclei" : "cells";
+
+  const derivedConc =
+    n > 0 && areaMm2 > 0 && depthMm > 0 && dilution > 0 ? (n * 1000 * dilution) / (areaMm2 * depthMm) : 0;
+  const rawConc = finiteNumber(concentration_per_ml, NaN);
+  const conc = Number.isFinite(rawConc) && rawConc > 0 ? rawConc : derivedConc;
+
+  const currentCvPct = n > 0 ? round(100 / Math.sqrt(n), 2) : null;
+  const needsAdvice = n < 100;
+  const extraEqualSquares = n > 0 ? Math.max(0, Math.ceil(100 / n) - 1) : null;
+  const extraIndividualSquares = n > 0 ? Math.max(0, Math.ceil((100 - n) / (n / squaresCounted))) : null;
+
+  const targetConcFor100 =
+    areaMm2 > 0 && depthMm > 0 && dilution > 0 ? (100 * 1000 * dilution) / (areaMm2 * depthMm) : 0;
+  const concentrationFoldRaw = conc > 0 && targetConcFor100 > 0 ? targetConcFor100 / conc : null;
+  const concentrationFold = concentrationFoldRaw !== null ? round(concentrationFoldRaw, 2) : null;
+
+  const options = [];
+  let lowerDilution = null;
+  let spinDown = null;
+
+  if (needsAdvice) {
+    // (a) Cheapest: count more equal squares (counting error only)
+    if (extraEqualSquares !== null && extraEqualSquares > 0) {
+      const squareNote =
+        squaresCounted > 1
+          ? `Count ${extraEqualSquares} more equal ${squaresCounted}-square set(s) (${extraIndividualSquares} individual squares) to reach >=100 ${entityPlural} (<=10% CV, counting error only).`
+          : `Count ${extraEqualSquares} more equal square(s) to reach >=100 ${entityPlural} (<=10% CV, counting error only).`;
+      options.push({
+        kind: "count_more_squares",
+        extra_equal_squares: extraEqualSquares,
+        extra_individual_squares: extraIndividualSquares,
+        target_cv_percent: 10,
+        basis: "counting error only",
+        summary: squareNote,
+      });
+    } else if (n === 0) {
+      options.push({
+        kind: "count_more_squares",
+        extra_equal_squares: null,
+        extra_individual_squares: null,
+        target_cv_percent: 10,
+        basis: "counting error only",
+        summary: `Zero ${entityPlural} counted; scan additional squares or confirm sample loading (counting error only).`,
+      });
+    }
+
+    // (b) Lower dilution if dilution_factor > 1.25
+    if (dilution > 1.25) {
+      const idealDilution = n > 0 ? dilution * (n / 100) : 1.0;
+      const suggestedDilution = round(clamp(idealDilution, 1.0, dilution), 2);
+      const expectedCount = n > 0 ? Math.round(n * (dilution / suggestedDilution)) : null;
+      lowerDilution = {
+        current_dilution_factor: round(dilution, 2),
+        suggested_dilution_factor: suggestedDilution,
+        expected_count: expectedCount,
+        summary:
+          expectedCount !== null
+            ? `Reduce dilution from ${round(dilution, 2)}x to ${suggestedDilution}x to raise the expected count to ~${expectedCount} ${entityPlural}.`
+            : `Reduce dilution from ${round(dilution, 2)}x to ${suggestedDilution}x and recount.`,
+      };
+      options.push({ kind: "lower_dilution", ...lowerDilution });
+    }
+
+    // (c) Spin-down concentration fold reusing computeResuspensionPlan
+    if (concentrationFoldRaw !== null && concentrationFoldRaw > 1 && targetConcFor100 > 0) {
+      const resuspensionPlan =
+        currentVolMl > 0
+          ? computeResuspensionPlan({
+              concentration_per_ml: conc,
+              current_volume_ml: currentVolMl,
+              viability_percent: null,
+              use_live_only: false,
+              viability_applicable: false,
+              cell_profile,
+              target_concentration_per_ml: targetConcFor100,
+              pellet_dead_volume_ul: deadVolUl,
+            })
+          : null;
+      const caveat = `Note: the new count describes the concentrated tube, and centrifugation loses some ${entityPlural}.`;
+      spinDown = {
+        concentration_fold: concentrationFold,
+        target_concentration_per_ml: round(targetConcFor100, 1),
+        resuspension_plan: resuspensionPlan,
+        note: caveat,
+        summary: resuspensionPlan
+          ? `Concentrate ${concentrationFold}x (${round(resuspendVolText(resuspensionPlan), 1)} µL final volume) to reach ~100 ${entityPlural} per counted area. ${caveat}`
+          : `Concentrate ${concentrationFold}x to reach ~100 ${entityPlural} per counted area. ${caveat}`,
+      };
+      options.push({ kind: "spin_down", ...spinDown });
+    }
+  }
+
+  return {
+    needs_advice: needsAdvice,
+    included_total: n,
+    current_cv_percent: currentCvPct,
+    extra_equal_squares: extraEqualSquares,
+    extra_individual_squares: extraIndividualSquares,
+    lower_dilution: lowerDilution,
+    concentration_fold: concentrationFold,
+    spin_down: spinDown,
+    options,
+  };
+}
+
+function resuspendVolText(plan) {
+  return plan ? plan.resuspend_volume_ul : 0;
+}
+
+/**
+ * Estimates the practical working concentration range of a counting chamber configuration.
+ *
+ * Lower bounds use exact N * 1000 * dilution / (area * depth) for N = 30 (severe low-count floor)
+ * and N = 100 (<=10% Poisson CV target). Upper caution uses 15% geometric area packing:
+ * 0.15 / (pi * (d_mm / 2)^2) * (1000 / depth) * dilution.
+ *
+ * @param {object} input
+ * @param {number} input.chamber_depth_mm - Chamber depth in mm (e.g. 0.1 for Neubauer).
+ * @param {number} input.counted_area_mm2 - Counted area in mm^2 (e.g. 1.0 or 4.0).
+ * @param {number} input.dilution_factor - Sample dilution factor (e.g. 2.0).
+ * @param {number} [input.median_diameter_um=14] - Typical cell/nucleus diameter in µm.
+ */
+export function computeChamberWorkingRange({
+  chamber_depth_mm,
+  counted_area_mm2,
+  dilution_factor,
+  median_diameter_um = 14,
+} = {}) {
+  const depth = finiteNumber(chamber_depth_mm, 0);
+  const area = finiteNumber(counted_area_mm2, 0);
+  const dilution = finiteNumber(dilution_factor, 0);
+  const diamUm = finiteNumber(median_diameter_um, 14);
+
+  if (depth <= 0 || area <= 0 || dilution <= 0 || diamUm <= 0) {
+    return {
+      n30_cells_per_ml: 0,
+      n100_cells_per_ml: 0,
+      upper_caution_cells_per_ml: 0,
+      packing_caution: PACKING_CAUTION,
+      note: "Estimated upper limit",
+    };
+  }
+
+  const perCell = (1000 * dilution) / (area * depth);
+  const dMm = diamUm / 1000;
+  const cellAreaMm2 = Math.PI * (dMm / 2) ** 2;
+  const upperCaution = (PACKING_CAUTION / cellAreaMm2) * (1000 / depth) * dilution;
+
+  return {
+    n30_cells_per_ml: round(30 * perCell, 1),
+    n100_cells_per_ml: round(100 * perCell, 1),
+    upper_caution_cells_per_ml: round(upperCaution, 1),
+    packing_caution: PACKING_CAUTION,
+    note: "Estimated upper limit",
+  };
 }
 
 // ---------- 3. Automatic Passage Doubling Time (Td) & Growth Curves ----------

@@ -2,6 +2,7 @@
 <html lang="en" data-theme="dark" data-mode="brightfield">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -91,6 +92,10 @@
               <span>Email Summary</span>
               <small>Open mail with count &amp; CSV</small>
             </button>
+            <button class="dropdown-item" data-export="copy">
+              <span>Copy Row</span>
+              <small>Paste into a spreadsheet</small>
+            </button>
             <div class="dropdown-divider" role="separator"></div>
             <button class="dropdown-item" data-export="pdf">PDF Report</button>
             <button class="dropdown-item" data-export="summary">Summary CSV</button>
@@ -137,11 +142,21 @@
           <span class="stage-note">TIFF, PNG, JPEG · Processed on this device</span>
         </div>
 
+        <div class="pooled-stage hidden bf-only" id="pooledStage"></div>
+
         <div class="canvas-viewport hidden" id="canvasViewport">
           <canvas id="mainCanvas"></canvas>
 
           <div class="stage-hud-tl">
-            <div class="hud-pill mono" id="scaleChip">-- px/µm</div>
+            <div class="dropdown" id="scaleDropdown">
+              <button class="hud-pill hud-btn mono" id="scaleChip" type="button" aria-haspopup="menu" aria-expanded="false" title="Scale and grid">-- px/µm</button>
+              <div class="dropdown-menu scale-menu">
+                <button class="dropdown-item" id="scaleMenuTapBtn" type="button"><span>2-Tap Scale</span><small>Tap two neighboring grid lines</small></button>
+                <button class="dropdown-item" id="scaleMenuGridBtn" type="button"><span>Align grid</span><small>Drag the counting box</small></button>
+                <button class="dropdown-item" id="scaleMenuAutoBtn" type="button"><span>Auto</span><small>Find the grid again</small></button>
+              </div>
+            </div>
+            <div class="hud-pill hidden bf-only" id="scaleCarryPill"></div>
             <div class="hud-pill mono" id="timingChip">-- ms</div>
             <div class="hud-pill mono hidden" id="demoGtChip">Ref --</div>
           </div>
@@ -192,25 +207,26 @@
 
           <button class="btn btn-primary btn-lg next-photo hidden" id="nextPhotoBtn">Next photo</button>
 
+          <div class="layer-loading hidden" id="layerLoading" role="status"><span class="spinner"></span><span id="layerLoadingText"></span></div>
           <div class="cell-tooltip hidden" id="cellTooltip"></div>
           <div class="cursor-pill mono" id="cursorPill">0, 0 px</div>
 
           <div class="tool-dock" role="toolbar" aria-label="Tools">
             <button class="tool-btn active" data-tool="toggle" title="Click cell to switch live/dead (1)"><span class="bf-only">Toggle</span><span class="fl-only">Pan</span></button>
             <button class="tool-btn" data-tool="add_live" title="Add live cell (2)">
-              <span class="tool-dot live bf-only"></span><span class="bf-only">Add Live</span><span class="fl-only">Add</span>
+              <span class="tool-dot live bf-only"></span><span class="bf-only">Add<span class="dock-wide no-nuclei"> Live</span></span><span class="fl-only">Add</span>
             </button>
-            <button class="tool-btn bf-only" data-tool="add_dead" title="Add dead cell (3)">
+            <button class="tool-btn bf-only dock-wide no-nuclei" data-tool="add_dead" title="Add dead cell (3)">
               <span class="tool-dot dead"></span>Add Dead
             </button>
             <button class="tool-btn" data-tool="lasso" title="Click or draw loop to remove (4)">Erase</button>
-            <button class="tool-btn bf-only" data-tool="calibrate" title="Adjust counting box (5)">Grid</button>
-            <button class="tool-btn bf-only" id="twoTapScaleBtn" data-tool="two_tap_scale" title="Calibrate scale with 2 taps on grid lines (6)">2-Tap Scale</button>
+            <button class="tool-btn bf-only dock-wide" data-tool="calibrate" title="Adjust counting box (5)">Grid</button>
+            <button class="tool-btn bf-only dock-wide" id="twoTapScaleBtn" data-tool="two_tap_scale" title="Calibrate scale with 2 taps on grid lines (6)">2-Tap Scale</button>
             <div class="dock-sep"></div>
             <button class="tool-btn icon-only" id="undoBtn" disabled title="Undo (Cmd+Z)" aria-label="Undo">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
             </button>
-            <button class="tool-btn icon-only" id="redoBtn" disabled title="Redo (Cmd+Shift+Z)" aria-label="Redo">
+            <button class="tool-btn icon-only dock-wide" id="redoBtn" disabled title="Redo (Cmd+Shift+Z)" aria-label="Redo">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>
             </button>
           </div>
@@ -232,30 +248,43 @@
 
         <div class="tab-panel active" id="tab-results" role="tabpanel" aria-label="Count">
           <div class="summary-block">
-            <div class="qc-alert-banner hidden bf-only" id="qcAlertBanner" role="alert">
+            <div class="qc-alert-banner hidden" id="qcAlertBanner" role="alert">
               <div class="qc-alert-body">
-                <strong class="qc-alert-title" id="qcAlertTitle">Unverified count</strong>
-                <span class="qc-alert-text" id="qcAlertText">Grid not found. Tap 2-Tap Scale or drag grid to calibrate.</span>
+                <strong class="qc-alert-title" id="qcAlertTitle">Grid not found</strong>
+                <span class="qc-alert-text" id="qcAlertText"></span>
               </div>
               <button class="btn qc-alert-btn" id="qcAlertCalBtn" type="button">2-Tap Scale</button>
             </div>
             <div class="summary-top">
               <div>
-                <div class="field-caption">Concentration <span class="conc-unit">· cells/mL</span> <span id="dilutionHeroBadge" class="metric-pill" title="Dilution factor and chamber depth in use">2× · 0.1 mm</span></div>
+                <div class="field-caption conc-caption"><span id="concCaption">Cells/mL</span><span id="dilutionHeroBadge" class="metric-pill" title="Dilution factor and chamber depth in use">2× · 0.1 mm</span><button id="cellTypeChip" class="metric-pill metric-btn bf-only" type="button" title="Cell type. Change it in Settings">Cell Line</button></div>
                 <div class="conc-line">
                   <span class="conc-value mono" id="concValue">--</span>
                 </div>
                 <div class="ci-row mono" id="concCI">95% CI --</div>
+                <div class="pooled-pill hidden bf-only" id="pooledPill"></div>
               </div>
               <div class="viab-block fl-only">
                 <div class="field-caption" id="flTotalCaption">Cells</div>
                 <div class="viab-value mono" id="flTotal">--</div>
               </div>
               <div class="viab-block bf-only">
-                <div class="field-caption">Viability</div>
+                <div class="field-caption" id="viabCaption">Viability</div>
                 <div class="viab-value mono" id="viabValue">--%</div>
                 <div class="ci-row hidden" id="viabNote">Grayscale</div>
               </div>
+            </div>
+
+            <div class="verdict-line hidden" id="verdictLine" data-verdict-line role="status">
+              <span class="verdict-dot" aria-hidden="true"></span>
+              <span class="verdict-text"><strong id="verdictTitle"></strong> <span id="verdictDetail"></span></span>
+              <button class="btn btn-secondary verdict-btn hidden" id="verdictBtn" type="button"></button>
+            </div>
+            <div class="verdict-mix hidden" id="verdictMix"></div>
+
+            <div class="pool-strip hidden bf-only" id="poolStrip">
+              <span class="muted" id="poolStripLabel">Squares</span>
+              <div class="pool-chips" id="poolChips"></div>
             </div>
 
             <div class="viab-bar-track bf-only" id="viabBar" aria-hidden="true">
@@ -269,7 +298,7 @@
                 <span class="stat-label"><span class="dot live" id="liveDot"></span><span id="liveLabel">Live</span></span>
                 <span class="stat-num mono" id="liveCount">--</span>
               </div>
-              <div class="stat-item">
+              <div class="stat-item no-nuclei">
                 <span class="stat-label"><span class="dot dead"></span>Dead</span>
                 <span class="stat-num mono" id="deadCount">--</span>
               </div>
@@ -395,8 +424,8 @@
               <span class="fold-badge" id="poolCount">0</span>
               <label class="switch-label"><span class="muted">Pool photos</span><input id="poolToggle" class="switch" type="checkbox" role="switch" /></label>
             </summary>
+            <p class="hint-text hidden" id="poolProgress"></p>
             <div class="hidden" id="poolBody">
-              <div class="pool-chips" id="poolChips"></div>
               <div class="kv-list">
                 <div class="kv-row"><span>Pooled mean</span><span class="mono" id="poolMean">--</span></div>
                 <div class="kv-row"><span>Between-photo CV</span><span class="mono" id="poolCV">--</span></div>
@@ -406,6 +435,7 @@
             </div>
             <div class="action-row">
               <button class="btn btn-secondary" id="addPoolBtn" disabled>Add to pool</button>
+              <button class="btn btn-ghost hidden" id="poolAnywayBtn" title="Cells were not resolved, so this count likely reads much lower">Pool anyway</button>
               <button class="btn btn-primary hidden" id="savePoolBtn">Save pooled</button>
               <button class="btn btn-ghost hidden" id="clearPoolBtn">Clear</button>
             </div>
@@ -413,7 +443,7 @@
 
           <details class="fold-block bf-only" id="qcFold">
             <summary>
-              <span>Image check</span>
+              <span id="qcFoldTitle">Image check</span>
               <span class="fold-meta" id="warningCount"></span>
               <span class="status-text" id="qcBadge">Ready</span>
             </summary>
@@ -425,6 +455,15 @@
               <div class="kv-row"><span>Median Ø</span><span class="mono" id="qcMedianDiam">--</span></div>
             </div>
             <div class="warnings-list" id="warningsList"></div>
+            <ul class="advice-list hidden" id="lowCountList"></ul>
+            <div class="range-block" id="rangeBlock">
+              <div class="range-title">Working range <span class="muted" id="rangeBasis"></span></div>
+              <div class="kv-list">
+                <div class="kv-row"><span>N = 30, lowest usable</span><span class="mono" id="rangeN30">--</span></div>
+                <div class="kv-row"><span>N = 100, 10% CV</span><span class="mono" id="rangeN100">--</span></div>
+                <div class="kv-row"><span>Upper caution (est)</span><span class="mono" id="rangeUpper">--</span></div>
+              </div>
+            </div>
           </details>
 
           <details class="fold-block record-notes">
@@ -447,6 +486,7 @@
           </details>
         </div>
         <div class="save-bar">
+          <button id="recipeJumpBtn" class="btn btn-secondary" type="button" disabled title="Go to the mixing volumes">Recipe</button>
           <button id="copySummaryBtn" class="btn btn-secondary" disabled title="Copy tab-separated summary row">Copy</button>
           <button id="shareSummaryBtn" class="btn btn-secondary" disabled title="Share CSV via text, email or AirDrop">Share</button>
           <button id="saveSampleBtn" class="btn btn-primary" disabled>Save</button>
@@ -454,33 +494,19 @@
 
         <div class="tab-panel" id="tab-params" role="tabpanel" aria-label="Settings">
           <div class="section-block bf-only">
-            <div class="section-title">Presets</div>
-            <div class="preset-grid">
-              <button class="preset-btn active" data-preset="standard_10x">
-                <strong>10× (1 mm)</strong>
-                <span>6–34 µm</span>
-              </button>
-              <button class="preset-btn" data-preset="full_3x3">
-                <strong>4× (3×3 mm)</strong>
-                <span>8–36 µm</span>
-              </button>
-              <button class="preset-btn" data-preset="center_5x5">
-                <strong>20× Center (5×5)</strong>
-                <span>4–24 µm</span>
-              </button>
-              <button class="preset-btn" data-preset="small_cells">
-                <strong>Small cells</strong>
-                <span>4–18 µm</span>
-              </button>
-              <button class="preset-btn" data-preset="large_cells">
-                <strong>Large cells</strong>
-                <span>12–48 µm</span>
-              </button>
-              <button class="preset-btn" data-preset="countess_3">
-                <strong>Countess 3</strong>
-                <span>1.148 px/µm, 1×</span>
-              </button>
+            <div class="section-title" id="fovTitle">Field of view</div>
+            <div class="option-row" id="fovRow" role="group" aria-labelledby="fovTitle">
+              <button class="option-btn active" data-fov="single_square_1mm" type="button" aria-pressed="true">10× (1 mm)</button>
+              <button class="option-btn" data-fov="full_grid_3mm" type="button" aria-pressed="false">4× (3×3 mm)</button>
+              <button class="option-btn" data-fov="center_5x5_1mm" type="button" aria-pressed="false">20× Center (5×5)</button>
+              <button class="option-btn" data-fov="countess_3" type="button" aria-pressed="false">Countess 3</button>
+              <button class="option-btn" data-fov="free_fov" type="button" aria-pressed="false">Free FOV</button>
             </div>
+          </div>
+
+          <div class="section-block bf-only" id="cellTypeSection">
+            <div class="section-title" id="cellTypeTitle">Cell type</div>
+            <div class="option-row" id="cellTypeRow" role="group" aria-labelledby="cellTypeTitle"></div>
           </div>
 
           <div class="section-block">
@@ -501,7 +527,7 @@
             <input id="depthInput" class="text-input mono" type="number" min="0.001" max="5" step="any" placeholder="Default" />
 
             <div class="bf-only">
-              <label class="field-label" for="gridModeSelect">Field of view</label>
+              <label class="field-label" for="gridModeSelect">Counting grid</label>
               <select id="gridModeSelect" class="select-input">
                 <option value="single_square_1mm">Single 1×1 mm square</option>
                 <option value="full_grid_3mm">Full 3×3 mm grid</option>
@@ -562,6 +588,16 @@
             </div>
           </div>
 
+          <p class="recipe-source hidden" id="recipeSource"></p>
+          <div class="recipe-gate hidden" id="recipeGate" role="status">
+            <div class="recipe-gate-body">
+              <strong id="recipeGateTitle"></strong>
+              <span id="recipeGateText"></span>
+            </div>
+            <button class="btn btn-secondary" id="recipeScaleBtn" type="button">2-Tap Scale</button>
+            <button class="btn btn-secondary" id="recipeOverrideBtn" type="button" data-override-recipe>Use anyway</button>
+          </div>
+
           <div class="calc-panel active" id="calc-plating">
             <div class="section-block">
               <div class="section-title">Plate</div>
@@ -612,6 +648,7 @@
               <div class="kv-list" style="margin-top:10px;">
                 <div class="kv-row"><span>Total cells</span><span class="mono" id="recipeTotalCells">--</span></div>
                 <div class="kv-row"><span>Total volume</span><span class="mono" id="recipeTotalVol">-- mL</span></div>
+                <div class="kv-row" title="Suspension that would hold the same cells if the count is at either end of its 95% interval"><span>Suspension, 95% range</span><span class="mono" id="recipeVolRange">--</span></div>
               </div>
               <p class="hint-text" id="recipeGuidance" style="margin-top:8px;">Open a slide to calculate volumes.</p>
             </div>
@@ -711,11 +748,11 @@
               </div>
               <div class="recipe-grid">
                 <div class="recipe-tile primary">
-                  <span>Cell suspension</span>
+                  <span id="chromiumCellLabel">Cell suspension</span>
                   <strong class="mono" id="chromiumCellUl">-- µL</strong>
                 </div>
                 <div class="recipe-tile">
-                  <span>Water</span>
+                  <span id="chromiumDiluentLabel">Water</span>
                   <strong class="mono" id="chromiumWaterUl">-- µL</strong>
                 </div>
               </div>
@@ -723,6 +760,7 @@
                 <div class="kv-row"><span>Stock cells/µL</span><span class="mono" id="chromiumStockConc">--</span></div>
                 <div class="kv-row"><span>Cells loaded</span><span class="mono" id="chromiumCellsToLoad">--</span></div>
                 <div class="kv-row"><span>Est. multiplet</span><span class="mono" id="chromiumMultiplet">--</span></div>
+                <div class="kv-row hidden" id="chromiumRecoveryRow" title="From the counting error alone"><span>Recovery, 95% range</span><span class="mono" id="chromiumRecoveryRange">--</span></div>
               </div>
               <p class="hint-text" id="chromiumGuidance" style="margin-top:8px;">Open a slide to calculate 10x loading volumes.</p>
               <div class="warnings-list" id="chromiumWarnings"></div>
@@ -791,11 +829,21 @@
         </div>
         <div class="camera-status mono hidden" id="cameraStatus" role="status"></div>
       </div>
+      <div class="guided-bar">
+        <button class="btn btn-secondary guided-btn" id="guidedBtn" type="button" aria-pressed="false">Count 4 squares</button>
+        <span class="guided-progress" id="guidedProgress" role="status"></span>
+        <button class="link-btn hidden" id="guidedRestartBtn" type="button" title="Empty the pool and start again">Start over</button>
+      </div>
+      <details class="camera-options" id="cameraOptions">
+        <summary>Options</summary>
+        <div class="camera-toggles">
+          <label class="switch-label"><input id="autoSnapToggle" class="switch" type="checkbox" role="switch" /><span>Auto-snap</span></label>
+          <label class="switch-label"><input id="keepOpenToggle" class="switch" type="checkbox" role="switch" /><span>Keep open</span></label>
+          <label class="switch-label"><input id="cameraPoolToggle" class="switch" type="checkbox" role="switch" /><span>Pool</span></label>
+          <label class="switch-label"><input id="cameraVoiceToggle" class="switch" type="checkbox" role="switch" /><span>Voice</span></label>
+        </div>
+      </details>
       <div class="modal-actions">
-        <label class="switch-label"><input id="autoSnapToggle" class="switch" type="checkbox" role="switch" /><span>Auto-snap</span></label>
-        <label class="switch-label"><input id="keepOpenToggle" class="switch" type="checkbox" role="switch" /><span>Keep open</span></label>
-        <label class="switch-label"><input id="cameraPoolToggle" class="switch" type="checkbox" role="switch" /><span>Pool</span></label>
-        <label class="switch-label"><input id="cameraVoiceToggle" class="switch" type="checkbox" role="switch" /><span>Voice</span></label>
         <span class="next-pill mono hidden" id="cameraNext"></span>
         <div class="modal-buttons">
           <button class="btn btn-secondary" id="cancelCameraBtn">Cancel</button>
@@ -805,6 +853,8 @@
       </div>
     </div>
   </div>
+
+  <div class="why-popover hidden" id="cellWhyPopover" role="dialog" aria-label="Why was this cell counted?" tabindex="-1"></div>
 
   <div class="toast-stack" id="toastStack" role="status" aria-live="polite"></div>
 

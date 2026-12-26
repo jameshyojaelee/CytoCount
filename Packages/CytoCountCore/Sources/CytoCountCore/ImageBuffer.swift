@@ -112,9 +112,12 @@ public struct RGBImageBuffer: Sendable {
 
 /// Fast separable float image filtering & morphology primitives.
 public enum FloatImageOps {
-    public static func gaussianBlur(_ src: [Float], width w: Int, height h: Int, sigma: Float) -> [Float] {
+    /// `reach` is where the kernel ends, in sigmas.
+    public static func gaussianBlur(
+        _ src: [Float], width w: Int, height h: Int, sigma: Float, reach: Float = 2.8
+    ) -> [Float] {
         guard sigma > 0.1, w > 1, h > 1 else { return src }
-        let radius = max(1, Int(ceil(sigma * 2.8)))
+        let radius = max(1, Int(ceil(sigma * reach)))
         var kernel = [Float](repeating: 0, count: radius * 2 + 1)
         let denom = 2.0 * sigma * sigma
         var sum: Float = 0
@@ -220,6 +223,23 @@ public enum FloatImageOps {
 
     public static func erodeMask(_ mask: [Bool], width w: Int, height h: Int, iterations: Int = 1) -> [Bool] {
         guard w >= 3, h >= 3 else { return iterations > 0 ? [Bool](repeating: false, count: mask.count) : mask }
+        if iterations > 4 {
+            // A pixel survives if the nearest one outside of the mask or the photo is more than `iterations` steps away.
+            var steps = mask.map { $0 ? Int32.max / 2 : 0 }
+            for y in 0 ..< h {
+                for x in 0 ..< w where steps[y * w + x] > 0 {
+                    let i = y * w + x
+                    steps[i] = min(x > 0 ? steps[i - 1] : 0, y > 0 ? steps[i - w] : 0) + 1
+                }
+            }
+            for y in stride(from: h - 1, through: 0, by: -1) {
+                for x in stride(from: w - 1, through: 0, by: -1) where steps[y * w + x] > 0 {
+                    let i = y * w + x
+                    steps[i] = min(steps[i], min(x + 1 < w ? steps[i + 1] : 0, y + 1 < h ? steps[i + w] : 0) + 1)
+                }
+            }
+            return steps.map { $0 > Int32(iterations) }
+        }
         var cur = mask
         for _ in 0 ..< max(0, iterations) {
             var next = [Bool](repeating: false, count: w * h)

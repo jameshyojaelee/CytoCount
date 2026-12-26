@@ -195,7 +195,7 @@ public actor StorageService {
                 imagePath: paths?.annotated,
                 countedAreaMm2: s.countedAreaMm2,
                 isPartialGrid: s.isPartialGrid,
-                viabilityAvailable: s.viabilityAvailable,
+                viabilityAvailable: analysis.shownViabilityPercent != nil,
                 ci95Low: s.concentrationCI95Low,
                 ci95High: s.concentrationCI95High,
                 cvPercent: s.poissonCVPercent

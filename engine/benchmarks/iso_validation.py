@@ -13,6 +13,8 @@ Paired mode compares real CytoCount / Countess / manual measurements from a CSV:
 
 The bundled template holds made-up numbers, so it is refused unless --allow-example is given.
 
+With --check, the default mode exits with 1 if any limit in ISO_GATES is missed.
+
 Synthetic slides test the image-analysis step only. They contain no pipetting, staining or
 chamber-loading variance, so nothing here is a claim of ISO conformity or of superiority
 over a commercial instrument. See docs/VALIDATION.md.
@@ -82,6 +84,15 @@ REFERENCES: List[Dict[str, Any]] = [
     {"id": "viability_r2", "value": "R2 >= 0.98", "status": "target",
      "source": "Project brief; not located in Countess 3 documentation"},
 ]
+
+# Limits enforced by --check: (label, value in the study summaries, lowest allowed, highest allowed)
+ISO_GATES = (
+    ("dilution R2", lambda a, b, c: a["ols"]["r2"], 0.99, None),
+    ("dilution slope", lambda a, b, c: a["ols"]["slope"], 0.95, 1.05),
+    ("viability R2", lambda a, b, c: b["ols"]["r2"], 0.99, None),
+    ("viability MAE (pp)", lambda a, b, c: b["mae_pp"], None, 2.0),
+    ("baseline F1", lambda a, b, c: c["baseline"]["f1_mean"], 0.95, None),
+)
 
 BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
 INK, MUTED, GRID = "#191919", "#666666", "#e4e4e4"
@@ -355,7 +366,7 @@ def summarize_b(rows: List[Dict]) -> Dict[str, Any]:
         "mae_pp": float(np.abs(err).mean()), "bias_pp": float(err.mean()),
         "max_abs_error_pp": float(np.abs(err).max()),
         "max_error_slide": {k: rows[worst][k] for k in ("level", "replicate", "true_viability", "measured_viability")},
-        "live_dead_calls": {"correct": ok, "matched_cells": tp, "accuracy": ok / tp},
+        "live_dead_calls": {"correct": ok, "matched_cells": tp, "accuracy": ok / tp if tp else 0.0},
         "levels": [{
             "target_pct": v,
             "mean_true_pct": float(x[[r["level"] == v for r in rows]].mean()),
@@ -750,7 +761,18 @@ def _git_commit() -> Optional[str]:
         return None
 
 
-def run_validation(out_dir: Path, workers: int, n_boot: int, seed_offset: int = 0) -> int:
+def gate_failures(a: Dict, b: Dict, c: Dict) -> List[str]:
+    """One line per limit in ISO_GATES that is missed. A value that is not a number misses it."""
+    failures = []
+    for label, value_of, low, high in ISO_GATES:
+        value = value_of(a, b, c)
+        if not ((low is None or value >= low) and (high is None or value <= high)):
+            limits = " and ".join(t for t in (low is not None and f">= {low:g}", high is not None and f"<= {high:g}") if t)
+            failures.append(f"{label} is {value:.4f}, must be {limits}")
+    return failures
+
+
+def run_validation(out_dir: Path, workers: int, n_boot: int, seed_offset: int = 0, check: bool = False) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     before, started = engine_hash(), time.perf_counter()
     jobs = build_jobs(seed_offset)
@@ -801,6 +823,12 @@ def run_validation(out_dir: Path, workers: int, n_boot: int, seed_offset: int = 
     if changed:
         print("error: engine/cytocount changed during the run; results mix engine versions, rerun", file=sys.stderr)
         return 1
+    if check:
+        failures = gate_failures(a, b, c)
+        if failures:
+            print("\nISO GATE: FAIL\n" + "\n".join(f"  - {line}" for line in failures), file=sys.stderr)
+            return 1
+        print(f"\nISO GATE: PASS ({len(ISO_GATES)} limits met)")
     return 0
 
 
@@ -811,6 +839,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--workers", type=int, default=min(5, max(1, (os.cpu_count() or 2) // 2)))
     parser.add_argument("--bootstrap", type=int, default=2000, help="bootstrap resamples (default 2000)")
     parser.add_argument("--seed-offset", type=int, default=0, help="shift every slide's seed to check seed sensitivity")
+    parser.add_argument("--check", action="store_true", help="exit with 1 if any limit in ISO_GATES is missed")
     parser.add_argument("--deming-delta", action="append", default=[], metavar="[PAIR=]VALUE",
                         help="paired mode: error-variance ratio, first method over second (default 1). Estimate it from "
                              "replicates. Repeat for single pairs, e.g. cytocount_vs_manual=0.25")
@@ -823,9 +852,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error(str(exc))
     if args.workers < 1 or args.bootstrap < 100 or args.seed_offset < 0:
         parser.error("--workers must be >= 1, --bootstrap >= 100 and --seed-offset >= 0")
+    if args.check and args.paired_csv:
+        parser.error("--check applies to the synthetic slides, not to --paired-csv")
     if args.paired_csv:
         return run_paired(args.paired_csv, args.output_dir, args.bootstrap, deltas, args.allow_example)
-    return run_validation(args.output_dir, args.workers, args.bootstrap, args.seed_offset)
+    return run_validation(args.output_dir, args.workers, args.bootstrap, args.seed_offset, args.check)
 
 
 if __name__ == "__main__":

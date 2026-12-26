@@ -105,8 +105,8 @@ struct CaptureView: View {
                                 if camera.isReady {
                                     HUDChip(
                                         icon: "camera.metering.center.weighted",
-                                        text: String(format: "Sharp %.0f", camera.focusScore),
-                                        tint: camera.focusScore >= CameraController.sharpFocusScore ? p.live : p.warn
+                                        text: camera.focusShare.map { String(format: "Focus %.0f%% of best", $0 * 100) } ?? "Turn focus to compare",
+                                        tint: camera.focusShare.map { $0 >= LiveFocusGauge.nearBest ? p.live : p.warn } ?? p.textSecondary
                                     )
                                 }
                                 Spacer()
@@ -145,6 +145,16 @@ struct CaptureView: View {
                         Text("Free FOV").tag(GridMode.freeFOV.rawValue)
                     }
                     .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+
+                    HStack {
+                        Text("Cell Type")
+                            .font(.subheadline)
+                            .foregroundColor(p.textSecondary)
+                        Spacer()
+                        CellTypePicker()
+                            .pickerStyle(.menu)
+                    }
                     .padding(.horizontal, 16)
 
                     HStack(spacing: 36) {

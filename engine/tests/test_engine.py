@@ -678,9 +678,60 @@ def test_partial_grid_survives_json_and_recompute():
     payload = json.loads(json.dumps(CellDetector.analyze_image(image).to_api_dict()))
     assert payload["calibration"]["is_partial_grid"] is True
     body = {k: payload[k] for k in ("image_width", "image_height", "cells", "calibration", "params")}
+    for k in ("unexplained_pct", "occupied_pct", "viability_available"):
+        body[k] = payload["summary"].get(k)
     again = TestClient(server_mod.app).post("/api/recompute", json=body)
     assert again.status_code == 200
     assert again.json()["summary"] == payload["summary"]
+
+
+def recount(cells, **extra):
+    """Summary from /api/recompute for cells in one 1x1 mm square at 1 px per um."""
+    from server import app as server_mod
+    cal = make_calibration(GridMode.SINGLE_SQUARE_1MM)
+    body = json.loads(json.dumps({
+        "image_width": 1000, "image_height": 1000, "cells": [c.to_dict() for c in cells],
+        "calibration": {**cal.__dict__, "grid_mode": cal.grid_mode.value}, "params": {}, **extra,
+    }))
+    reply = TestClient(server_mod.app).post("/api/recompute", json=body)
+    assert reply.status_code == 200, reply.text
+    return reply.json()["summary"]
+
+
+def stained_cells(n, diameter_um=12.0):
+    cells = [make_cell(500.0, 500.0, i % 5 > 0) for i in range(n)]
+    for cell in cells:
+        cell.diameter_um, cell.value, cell.saturation = diameter_um, 0.6, 0.2
+    return cells
+
+
+@pytest.mark.parametrize("extra, range_status", [
+    ({"unexplained_pct": 40.0, "occupied_pct": 60.0, "viability_available": False}, "saturated"),
+    ({"unexplained_pct": 40.0, "occupied_pct": 60.0}, "saturated"),  # a client that does not send the flag
+    ({"viability_available": False}, "optimal"),  # withheld for another reason, such as focus
+])
+def test_recompute_keeps_withheld_viability_off(extra, range_status):
+    summary = recount(stained_cells(150), **extra)
+    assert (summary["range_status"], summary["viability_available"]) == (range_status, False)
+    assert (summary["viability_ci95_low"], summary["viability_ci95_high"]) == (None, None)
+    assert "VIABILITY_UNAVAILABLE" in summary["warning_codes"]
+    assert not any("no color" in w for w in summary["warnings"])  # the cells have color
+
+
+def test_recompute_withholds_viability_when_counted_cells_fill_the_view():
+    # 20 um cells cover 314 um2 each: 790 of them just under 25% of a square millimeter, 800 just over
+    assert recount(stained_cells(790, 20.0), viability_available=True)["viability_available"] is True
+    packed = recount(stained_cells(800, 20.0), viability_available=True)
+    assert (packed["range_status"], packed["viability_available"]) == ("saturated", False)
+
+
+def test_recompute_of_a_grayscale_photo_names_the_missing_color():
+    cells = stained_cells(50)
+    for cell in cells:
+        cell.is_live, cell.saturation = True, 0.0
+    summary = recount(cells, viability_available=False)
+    assert summary["viability_available"] is False
+    assert any("no color" in w for w in summary["warnings"])
 
 
 # ---- Replicate pooling ----
@@ -742,7 +793,7 @@ def test_pool_replicates_outliers_blanks_and_gray_photos():
 
 
 def test_grayscale_image_has_no_viability():
-    sc = generate_hemocytometer_image(width=512, height=512, num_live=20, num_dead=6, clump_pairs=0, seed=3)
+    sc = generate_hemocytometer_image(width=768, height=768, num_live=20, num_dead=6, clump_pairs=0, seed=3)
     params = DetectionParams(grid_mode=sc.grid_mode)
     color = CellDetector.analyze_image(sc.image, params)
     assert color.summary.viability_available and color.summary.dead_count > 0
@@ -760,8 +811,8 @@ def test_grayscale_image_has_no_viability():
         assert again.viability_available is res.summary.viability_available
 
     row = next(csv.DictReader(io.StringIO(export_summary_csv(gray.to_api_dict()))))
-    assert (row["viability_percent"], row["included_live"], row["included_dead"]) == ("", "", "")
-    assert int(row["included_total"]) == gray.summary.included_total
+    assert (row["viability_percent"], row["live_count"], row["dead_count"]) == ("", "", "")
+    assert int(row["total_count"]) == gray.summary.included_total
     assert export_pdf_report(gray.to_api_dict()).startswith(b"%PDF-")
 
 

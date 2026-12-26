@@ -53,9 +53,9 @@ public enum PDFReportExporter {
             let metrics: [(String, String)] = [
                 ("CONCENTRATION", "\(ScientificFormatter.concentration(s.concentrationPerML)) /mL"),
                 ("VIABILITY", analysis.viabilityText),
-                s.viabilityAvailable
+                analysis.showsViability
                     ? ("LIVE / DEAD", "\(s.includedLive) / \(s.includedDead)")
-                    : ("CELLS COUNTED", "\(s.includedTotal)"),
+                    : (analysis.countsNuclei ? "TOTAL NUCLEI" : "CELLS COUNTED", "\(s.includedTotal)"),
                 ("POISSON CV", analysis.cvText),
             ]
             for (i, item) in metrics.enumerated() {
@@ -90,6 +90,11 @@ public enum PDFReportExporter {
                 curY += height + 4
             }
 
+            if let alert = analysis.alert, alert.tone != .note {
+                var attributes = headerAttrs
+                attributes[.foregroundColor] = UIColor(red: 0.75, green: 0.07, blue: 0.09, alpha: 1)
+                drawBlock("\(alert.title). \(alert.message)", attributes)
+            }
             let ciText = String(
                 format: "95%% Poisson CI: [%@ to %@] cells/mL  •  Chamber: %@  •  Depth used: %.3g mm  •  Dilution: %.1f×  •  Counted area: %.3f mm²  •  Scale: %.4f px/µm (%@)",
                 ScientificFormatter.concentration(s.concentrationCI95Low),
@@ -102,12 +107,13 @@ public enum PDFReportExporter {
                 analysis.scaleSourceText
             )
             drawBlock(ciText, subAttrs)
+            if let interval = analysis.viabilityIntervalText { drawBlock("Viability \(interval)", subAttrs) }
             curY += 6
 
             if let image {
-                (s.viabilityAvailable
+                (analysis.showsViability
                     ? "Annotated Micrograph (Emerald = Live, Rose = Dead)"
-                    : "Annotated Micrograph (live/dead not available)")
+                    : "Annotated Micrograph (Teal = Counted, live/dead not shown)")
                     .draw(at: CGPoint(x: 40, y: curY), withAttributes: headerAttrs)
                 curY += 20
                 let annotated = ImageBridge.renderAnnotated(base: image, analysis: analysis)
@@ -118,9 +124,9 @@ public enum PDFReportExporter {
 
             drawBlock("Quality Control & Methodology", headerAttrs, keepWithNext: 40)
             drawBlock(String(
-                format: "QC status: %@  •  Focus Sharpness: %.1f  •  Glare: %.2f%%  •  Uniformity: %.0f%%",
+                format: "QC status: %@  •  Cell focus: %@  •  Glare: %.2f%%  •  Uniformity: %.0f%%",
                 q.status.rawValue.uppercased(),
-                q.focusScore,
+                analysis.focusText,
                 q.glareRatio * 100.0,
                 q.illuminationUniformity * 100.0
             ), subAttrs)

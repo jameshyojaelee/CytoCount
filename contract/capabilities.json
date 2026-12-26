@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "description": "What each engine can do today. Every engine lists every feature, so a gap is a recorded decision and never silent drift. Supported features name the file that implements them; the others give a reason.",
+  "features": {
+    "brightfield": "Trypan Blue brightfield detection and counting",
+    "fluorescence": "Multi-channel fluorescence counting",
+    "nuclei_mode": "Stained nuclei counted as the target, without viability",
+    "focus_stack": "Fusing several focus planes into one image",
+    "chromium_10x": "10x Chromium single-cell loading calculator",
+    "unexplained_foreground": "Crowding metric that does not depend on the count",
+    "stage_cache": "Recounts that reuse earlier pipeline stages",
+    "cli_runner": "Command line entry point that prints the shared result JSON for one image"
+  },
+  "engines": {
+    "js": {
+      "brightfield": {"supported": true, "evidence": "web/engine/cv-core.js"},
+      "fluorescence": {"supported": true, "evidence": "web/engine/fluorescence.js"},
+      "nuclei_mode": {"supported": true, "evidence": "web/engine/cv-core.js"},
+      "focus_stack": {"supported": true, "evidence": "web/engine/focus-stack.js"},
+      "chromium_10x": {"supported": true, "evidence": "web/engine/lab-math.js"},
+      "unexplained_foreground": {"supported": true, "evidence": "web/engine/cv-core.js"},
+      "stage_cache": {"supported": true, "evidence": "web/engine/worker.js"},
+      "cli_runner": {
+        "supported": false,
+        "reason": "Runs in a browser worker. Node harnesses import analyzeRGBA directly."
+      }
+    },
+    "python": {
+      "brightfield": {"supported": true, "evidence": "engine/cytocount/detector.py"},
+      "fluorescence": {"supported": true, "evidence": "engine/cytocount/fluorescence.py"},
+      "nuclei_mode": {"supported": true, "evidence": "engine/cytocount/detector.py"},
+      "focus_stack": {"supported": false, "reason": "Capture feature of the web app only."},
+      "chromium_10x": {"supported": false, "reason": "Bench calculator of the web app only."},
+      "unexplained_foreground": {"supported": true, "evidence": "engine/cytocount/detector.py"},
+      "stage_cache": {"supported": false, "reason": "Batch use analyses each image once."},
+      "cli_runner": {
+        "supported": false,
+        "reason": "Used as a library or through the API server (engine/server/app.py)."
+      }
+    },
+    "swift": {
+      "brightfield": {
+        "supported": true,
+        "evidence": "Packages/CytoCountCore/Sources/CytoCountCore/CellDetector.swift"
+      },
+      "fluorescence": {"supported": false, "reason": "Not ported to Swift."},
+      "nuclei_mode": {
+        "supported": true,
+        "evidence": "Packages/CytoCountCore/Sources/CytoCountCore/CellProfile.swift"
+      },
+      "focus_stack": {"supported": false, "reason": "Capture feature of the web app only."},
+      "chromium_10x": {"supported": false, "reason": "Deferred to v2.9."},
+      "unexplained_foreground": {
+        "supported": true,
+        "evidence": "Packages/CytoCountCore/Sources/CytoCountCore/CellForeground.swift"
+      },
+      "stage_cache": {"supported": false, "reason": "The v2.8 cache is for the web worker only."},
+      "cli_runner": {
+        "supported": true,
+        "evidence": "Packages/CytoCountCore/Sources/CytoCountCLI/main.swift"
+      }
+    }
+  }
+}

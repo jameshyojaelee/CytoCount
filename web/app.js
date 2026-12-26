@@ -4,12 +4,15 @@
  */
 
 import {
+  CELL_PROFILES,
   DEMO_PRESETS,
+  analyzeInStages,
+  buildDebugLayer,
   defaultParams,
+  prepareStage1,
   summarizeCounts,
   imageToGrid,
   computeSeedingPlan,
-  analyzeRGBA,
   generateSyntheticSlide,
 } from "./engine/cv-core.js";
 import {
@@ -26,7 +29,7 @@ import {
 import { isTIFF } from "./engine/tiff-decoder.js";
 import {
   createAutoSnapMonitor,
-  fuseFocusStack,
+  fuseFocusStackRGBA,
 } from "./engine/focus-stack.js";
 import {
   calibrateFromControl,
@@ -35,6 +38,8 @@ import {
   restoreRawIntensities,
 } from "./engine/fl-compensation.js";
 import {
+  computeChamberWorkingRange,
+  computeLowCountAdvice,
   computeResuspensionPlan,
   computeSingleCellLoading,
   computeGrowthAnalytics,
@@ -43,6 +48,7 @@ import {
 // Namespace import: the fingerprint helpers are optional, and a missing named import would stop the app.
 import * as benchAssist from "./engine/bench-assist.js";
 import {
+  computeGuidedProgress,
   formatSpokenSummary,
   createSpeechAnnouncer,
   estimateBackgroundIlluminant,
@@ -63,6 +69,7 @@ import {
 } from "./db.js";
 import {
   CHAMBERS,
+  SATURATED_POOL_BLOCKER,
   buildBulkHistoryCSV,
   buildEmailExport,
   buildHistoryShareText,
@@ -81,12 +88,16 @@ import {
   poolReplicateRecords,
   renderAnnotatedCanvas,
   replicateNotes,
+  resolveVerdict,
   shareOrDownloadFile,
   triggerDownload,
   viabilityOf,
+  wilsonInterval95,
 } from "./export.js";
 
-const WORK_SIDE = 1600; // longest image side used for analysis and display
+const WORK_SIDE = 1600; // longest side of the photo as shown and saved. Cells, grid, and scale are in its pixels
+const EYEPIECE_SIDE = 2400; // longest side of an eyepiece view cut from the original for small cells
+const SMALL_CELL_UM = 9; // cells expected to be this small are counted in that sharper view
 
 const COUNTESS_PX_PER_UM = 1.148; // at full image size
 const COUNTESS_WIDTH = 2592;      // full image width in px
@@ -100,9 +111,10 @@ const SCALE_MIN = 0.02, SCALE_MAX = 50;
 
 /**
  * A scale set by hand belongs to one image size, so its source and the long side (px) of the canvas it was set
- * on are kept with it. Source: "two_tap", "grid_drag", "typed", or null.
+ * on are kept with it. Source: "two_tap", "grid_drag", "typed", "carried", or null. A carried scale was measured on
+ * an earlier square of the pool, whose id is in manualScaleFrom.
  */
-const NO_MANUAL_SCALE = { manual_px_per_micron: null, manualScaleSource: null, manualScaleRefDim: null };
+const NO_MANUAL_SCALE = { manual_px_per_micron: null, manualScaleSource: null, manualScaleRefDim: null, manualScaleFrom: null };
 
 const newFluorescence = () => ({
   // Also set by some sources: isDemo, savedView, countess, gatesBefore (gates to restore after the demo).
@@ -120,12 +132,15 @@ const state = {
   fl: newFluorescence(),
   bfOpacity: 0.45,
   frameScale: null,       // Brightfield mode: known working px/µm of a Countess TIFF
-  analysis: null,
+  analysis: null,         // the open photo. What is shown and used as the result is activeResult()
+  savedPool: null,        // a pooled History record that is open: { id, name, isPooled, summary, ... }. It has no photo
+  recipeOverride: "",     // overrideKey() of the count whose doubtful volumes the user asked to see
   baseCanvas: null,       // Offscreen canvas holding the loaded upright RGB image
   thumbnailB64: null,
   imageB64: null,
-  debugCanvases: {},
-  photoId: null,          // identifies the open photo in the replicate pool
+  debugCanvases: {},      // layer name -> { canvas, box }, filled when a layer is first looked at
+  photoId: null,          // identifies the open photo in the replicate pool and in the worker's cache
+  photoFrom: "file",      // "file", "camera", or "phone": where another photo of the sample would come from
   saved: null,            // { id, created_at } once auto-saved, so later edits replace that record
   dirty: false,           // edited since it was auto-saved
   countess: null,         // settings to restore after leaving the Countess 3 preset
@@ -256,18 +271,39 @@ function dropWorker() {
   }
 }
 
-/** The same jobs on the main thread. Errors reject the promise, as they do with a worker. */
+/** The stages { imageId, s1, s2 } of the last photo counted on the main thread, as worker.js keeps them. */
+let mainStages = null;
+
+/** The same jobs on the main thread, with the same replies. Errors reject the promise, as they do with a worker. */
 async function runOnMainThread(type, payload) {
   await new Promise((resolve) => setTimeout(resolve, 20)); // lets the "Counting…" overlay paint
   if (FLUORESCENCE_TASKS.has(type)) return runFluorescenceTask(type, payload).data;
+  if (type === "fuse_focus_stack") return fuseFocusStackRGBA(payload.frames, payload.options);
+  const { imageId = null, params } = payload;
+  const count = (rgba, width, height, settings) => {
+    if (imageId !== null) mainStages = null; // frees the last photo before the next one needs the memory
+    const { result, s1, s2 } = analyzeInStages(rgba, width, height, settings);
+    if (imageId !== null) mainStages = { imageId, s1, s2 };
+    return result;
+  };
+  if (type === "recount" || type === "get_debug_layer") {
+    if (imageId === null || mainStages?.imageId !== imageId) return { cacheMiss: true };
+    if (type === "get_debug_layer") return { layer: buildDebugLayer(mainStages.s1, mainStages.s2, payload.layer) };
+    const { width, height } = mainStages.s1;
+    const again = analyzeInStages(null, width, height, params, false, mainStages);
+    if (!again) return { cacheMiss: true };
+    mainStages = { imageId, s1: again.s1, s2: again.s2 };
+    return { result: again.result };
+  }
   if (type === "demo") {
     const preset = DEMO_PRESETS.find((d) => d.name === payload.name) || DEMO_PRESETS[0];
     const slide = generateSyntheticSlide(preset);
-    const result = analyzeRGBA(slide.rgba, slide.width, slide.height, { ...payload.params, grid_mode: preset.grid_mode }, true);
+    const result = count(slide.rgba, slide.width, slide.height, { ...params, grid_mode: preset.grid_mode });
     result.demo_meta = slide.meta;
     return { result, imageBuffer: slide.rgba.buffer, width: slide.width, height: slide.height };
   }
-  return { result: analyzeRGBA(new Uint8ClampedArray(payload.buffer), payload.width, payload.height, payload.params, true) };
+  if (type === "analyze") return { result: count(new Uint8ClampedArray(payload.buffer), payload.width, payload.height, params) };
+  throw new Error(`Unknown task: ${type}`);
 }
 
 /**
@@ -300,6 +336,8 @@ function init() {
   initWorker();
   populateDemoMenu();
   initVoice();
+  renderCellTypes();
+  initCellType();
   initChamber();
   initScopeProfiles();
   initFlControl();
@@ -310,7 +348,7 @@ function init() {
   renderScale();
   renderGridAlignControls();
   renderBatch();
-  renderPool();
+  showSession(); // a pool kept from before the page was reloaded is a result without an open photo
   refreshHistoryCount();
   requestPersistentStorage();
   resizeCanvas();
@@ -401,19 +439,9 @@ function populateDemoMenu() {
 function bindEvents() {
   $$("[data-theme-set]").forEach((b) => b.addEventListener("click", () => applyTheme(b.dataset.themeSet)));
 
-  $$(".tab-btn").forEach((btn) =>
-    btn.addEventListener("click", () => {
-      $$(".tab-btn").forEach((b) => {
-        b.classList.toggle("active", b === btn);
-        b.setAttribute("aria-selected", String(b === btn));
-      });
-      $$(".tab-panel").forEach((p) => p.classList.remove("active"));
-      $(`#tab-${btn.dataset.tab}`).classList.add("active");
-      if (btn.dataset.tab === "seeding") updateSeeding();
-    })
-  );
+  $$(".tab-btn").forEach((btn) => btn.addEventListener("click", () => showTab(btn.dataset.tab)));
 
-  ["demoDropdown", "exportDropdown", "layerDropdown"].forEach((id) => {
+  ["demoDropdown", "exportDropdown", "layerDropdown", "scaleDropdown"].forEach((id) => {
     const el = $(`#${id}`);
     el.querySelector("button").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -443,7 +471,7 @@ function bindEvents() {
   }));
   // Phones name every photo "image.jpg", so these get a time stamp instead.
   $("#nativeCameraInput").addEventListener("change", onPicked((files) =>
-    runPhotos(files.map((f) => async () => ({ ...(await readPhoto(f)), name: captureName() })), { from: "phone" })
+    runPhotos(files.map((f) => async (params) => ({ ...(await readPhoto(f, params)), name: captureName() })), { from: "phone" })
   ));
 
   const dropZone = $("#dropZone");
@@ -458,7 +486,35 @@ function bindEvents() {
   $("#loadClumpDemoBtn").addEventListener("click", () => loadDemo("clumped_doublets"));
 
   $$("[data-tool]").forEach((b) => b.addEventListener("click", () => setTool(b.dataset.tool)));
-  $("#qcAlertCalBtn").addEventListener("click", startTwoTapScale);
+  ["#qcAlertCalBtn", "#verdictBtn"].forEach((id) => $(id).addEventListener("click", (e) => runVerdictAction(e.currentTarget.dataset.action)));
+  $("#recipeScaleBtn").addEventListener("click", () => runVerdictAction("two_tap"));
+  $("#recipeOverrideBtn").addEventListener("click", () => {
+    const active = activeResult();
+    if (!active) return;
+    state.recipeOverride = overrideKey(active);
+    updateSeeding();
+  });
+  $("#recipeJumpBtn").addEventListener("click", () => {
+    showTab("seeding");
+    $("#tab-seeding").scrollIntoView({ block: "start" });
+  });
+  $("#cellTypeChip").addEventListener("click", () => {
+    showTab("params");
+    const section = $("#cellTypeSection");
+    section.scrollIntoView({ block: "center" });
+    section.querySelector(".active")?.focus({ preventScroll: true });
+  });
+  const fromScaleMenu = (run) => () => { closeDropdowns(); run(); };
+  $("#scaleMenuTapBtn").addEventListener("click", fromScaleMenu(startTwoTapScale));
+  $("#scaleMenuAutoBtn").addEventListener("click", fromScaleMenu(resetScaleToAuto));
+  $("#scaleMenuGridBtn").addEventListener("click", fromScaleMenu(() => {
+    if (state.analysis?.calibration.grid_mode === "free_fov") {
+      toast("Free FOV counts the whole photo, so there is no grid to align");
+      return;
+    }
+    setTool("calibrate");
+    toast("Drag the grid or its corners. Choose Toggle when it fits.", { ms: 4000 });
+  }));
   $$("[data-span-um]").forEach((b) =>
     b.addEventListener("click", () => {
       state.twoTap.spanUm = parseFloat(b.dataset.spanUm) || 250;
@@ -499,12 +555,17 @@ function bindEvents() {
   $("#layerGrid").addEventListener("change", (e) => { state.layers.grid = e.target.checked; draw(); });
   $("#layerClumps").addEventListener("change", (e) => { state.layers.clumps = e.target.checked; draw(); });
   $("#layerExcluded").addEventListener("change", (e) => { state.layers.excluded = e.target.checked; draw(); });
-  $$("input[name='underlay']").forEach((r) => r.addEventListener("change", (e) => { state.layers.underlay = e.target.value; draw(); }));
+  $$("input[name='underlay']").forEach((r) => r.addEventListener("change", (e) => {
+    state.layers.underlay = e.target.value;
+    draw();
+    loadLayer();
+  }));
 
   $$("[data-dilution]").forEach((b) => b.addEventListener("click", () => setDilution(parseFloat(b.dataset.dilution))));
   $("#dilutionInput").addEventListener("change", (e) => { const v = parseFloat(e.target.value); if (v > 0) setDilution(v); });
 
-  $$("[data-preset]").forEach((b) => b.addEventListener("click", () => applyPreset(b.dataset.preset)));
+  $$("[data-fov]").forEach((b) => b.addEventListener("click", () => chooseFov(b.dataset.fov)));
+  $$("[data-cell-profile]").forEach((b) => b.addEventListener("click", () => chooseCellType(b.dataset.cellProfile)));
   $("#sensSlider").addEventListener("input", (e) => {
     state.params.sensitivity = parseFloat(e.target.value);
     $("#sensVal").textContent = state.params.sensitivity.toFixed(2);
@@ -514,36 +575,37 @@ function bindEvents() {
     $("#blueLabVal").textContent = state.params.blue_lab_b_threshold.toFixed(1);
   });
   $("#chamberSelect").addEventListener("change", (e) => {
+    if (refuseForSavedMean()) return;
     state.params.chamber_type = e.target.value;
     if (state.countess) {
       state.countess = null; // chosen by hand, so there is nothing to put back
-      $("[data-preset='countess_3']").classList.remove("active");
+      renderFov();
     }
     chamberPicked();
   });
   $("#depthInput").addEventListener("change", (e) => {
+    if (refuseForSavedMean()) return;
     const v = parseFloat(e.target.value);
     state.params.custom_depth_mm = v > 0 ? v : null;
     if (!(v > 0)) e.target.value = "";
     chamberPicked();
   });
   $("#gridModeSelect").addEventListener("change", (e) => {
-    state.params.grid_mode = e.target.value;
-    forgetDemoSettings();
-    if (e.target.value === "free_fov") return;
-    // Counted as a grid from now on, not as a Countess frame. A Countess 3 file is never anything else.
-    if (!state.analysis?.calibration?.chamber_lock) state.frameScale = null;
-    if (state.countess) {
-      leaveCountess();
-      rememberChamber();
-      syncParamsUI();
-      recomputeCounts();
-    }
+    if (e.target.value === "free_fov" && state.countess) return; // a Countess frame is a free field already
+    chooseFov(e.target.value);
   });
   $("#minDiamInput").addEventListener("change", (e) => (state.params.min_cell_diameter_um = parseFloat(e.target.value) || 6));
   $("#maxDiamInput").addEventListener("change", (e) => (state.params.max_cell_diameter_um = parseFloat(e.target.value) || 34));
   $("#splitClumpsToggle").addEventListener("change", (e) => (state.params.split_clumps = e.target.checked));
   $("#gridSuppressToggle").addEventListener("change", (e) => (state.params.enable_grid_suppression = e.target.checked));
+
+  $("#cellWhyPopover").addEventListener("click", onWhyClick);
+  // In the capture phase, so a press that only closes the details never reaches the photo below.
+  document.addEventListener("pointerdown", (e) => {
+    if (!whyCell || $("#cellWhyPopover").contains(e.target)) return;
+    hideWhy();
+    if (e.target === canvas) e.stopPropagation();
+  }, true);
 
   $("#reanalyzeBtn").addEventListener("click", () => {
     if (state.mode === "fluorescence") runFluorescence();
@@ -597,6 +659,9 @@ function bindEvents() {
     renderCameraControls();
     if (autoSnapEnabled && !$("#cameraModal").classList.contains("hidden")) startAutoSnap();
   });
+  $("#guidedBtn").addEventListener("click", () => setGuided(!isGuided()));
+  $("#guidedRestartBtn").addEventListener("click", clearPool);
+  ["#fileInput", "#nativeCameraInput"].forEach((id) => $(id).addEventListener("cancel", () => { pool.retakeId = null; }));
   $("#keepOpenToggle").addEventListener("change", (e) => { batch.keepOpen = e.target.checked; storeBatch(); renderBatch(); });
   // The file picker only opens from inside a tap handler, so nothing may be awaited before it.
   $("#nextPhotoBtn").addEventListener("click", (e) => (e.currentTarget.dataset.from === "phone" ? $("#nativeCameraInput").click() : openCamera()));
@@ -604,6 +669,7 @@ function bindEvents() {
   canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointermove", onPointerMove);
+  canvas.addEventListener("contextmenu", onCanvasMenu);
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("pointercancel", onPointerCancel);
 
@@ -641,6 +707,15 @@ function bindEvents() {
 
 const isOpen = (sel) => !$(sel).classList.contains("hidden");
 
+function showTab(name) {
+  $$(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === name);
+    b.setAttribute("aria-selected", String(b.dataset.tab === name));
+  });
+  $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
+  if (name === "seeding") updateSeeding();
+}
+
 /** Does Space belong to this control? A button clicked with the mouse keeps focus, but Space still pans. */
 const spacePresses = (el) =>
   el?.tagName === "SUMMARY" || !!el?.matches?.("button:focus-visible, a:focus-visible, [role='button']:focus-visible");
@@ -649,6 +724,7 @@ const spacePresses = (el) =>
 function handleEscape() {
   if (isOpen("#cameraModal")) dismissCamera();
   else if (isOpen("#historyDrawer")) closeHistory();
+  else if (whyCell) hideWhy();
   else if ($(".dropdown.open")) {
     const menu = $(".dropdown.open");
     closeDropdowns();
@@ -664,6 +740,8 @@ function handleEscape() {
 function setTool(tool) {
   if (state.mode === "fluorescence" && (tool === "add_dead" || tool === "calibrate" || tool === "two_tap_scale")) return;
   if (tool === "two_tap_scale" && refuseScaleChange()) return;
+  if (tool === "add_dead" && isNuclei()) return; // nuclei are neither live nor dead
+  hideWhy();
   state.pendingTap = null;
   if (tool !== state.tool) {
     state.twoTap.p1 = null;
@@ -714,7 +792,7 @@ function renderTwoTapBar() {
 function scaleLock() {
   if (state.mode !== "brightfield") return "";
   if (state.analysis?.calibration?.chamber_lock) return "Scale is set by the Countess 3 image";
-  if (isCountess(state.params)) return "The Countess 3 chamber sets the scale. Choose another preset first.";
+  if (isCountess(state.params)) return "The Countess 3 chamber sets the scale. Choose another field of view first.";
   return "";
 }
 
@@ -730,7 +808,7 @@ const isValidScale = (v) => v >= SCALE_MIN && v <= SCALE_MAX;
 
 /** Use a scale measured in pixels of the open photo. It replaces a Countess frame scale and a dragged grid. */
 function setManualScale(value, source) {
-  Object.assign(state.params, { manual_px_per_micron: value, manualScaleSource: source, manualScaleRefDim: longSide(state.baseCanvas) });
+  Object.assign(state.params, { manual_px_per_micron: value, manualScaleSource: source, manualScaleRefDim: longSide(state.baseCanvas), manualScaleFrom: null });
   state.frameScale = null;
 }
 
@@ -878,8 +956,8 @@ function renderGridAlignControls() {
 
 /** Shown next to the concentration, so an unexpected dilution or chamber depth is seen at once. */
 function renderDilutionBadge(val, depth) {
-  const badge = $("#dilutionHeroBadge");
-  if (badge) badge.textContent = Number.isFinite(val) ? `${val}×${depth > 0 ? ` · ${depth} mm` : ""}` : "--";
+  const parts = [Number.isFinite(val) ? `${val}×` : "Mixed dilutions", depth > 0 && `${depth} mm`, depth === "mixed" && "mixed depths"];
+  $("#dilutionHeroBadge").textContent = parts.filter(Boolean).join(" · ");
 }
 
 /** Chamber in use for the open photo. A Countess 3 image brings its own. */
@@ -894,6 +972,7 @@ function renderChamber() {
 }
 
 function setDilution(val) {
+  if (refuseForSavedMean()) return;
   state.params.dilution_factor = val;
   if (state.countess) delete state.countess.dilution_factor; // chosen by hand, so leaving the preset keeps it
   if (beforeDemo?.countess && ownsDemoSettings()) {
@@ -904,34 +983,103 @@ function setDilution(val) {
   renderChamber();
   $("#dilutionInput").value = val;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === val));
-  recomputeCounts();
+  recomputeSample();
 }
 
-const PRESETS = {
-  standard_10x: { grid_mode: "single_square_1mm", min_cell_diameter_um: 6, max_cell_diameter_um: 34, sensitivity: 0.55 },
-  full_3x3: { grid_mode: "full_grid_3mm", min_cell_diameter_um: 8, max_cell_diameter_um: 36, sensitivity: 0.55 },
-  center_5x5: { grid_mode: "center_5x5_1mm", min_cell_diameter_um: 4, max_cell_diameter_um: 24, sensitivity: 0.55 },
-  small_cells: { grid_mode: "single_square_1mm", min_cell_diameter_um: 4, max_cell_diameter_um: 18, sensitivity: 0.62 },
-  large_cells: { grid_mode: "single_square_1mm", min_cell_diameter_um: 12, max_cell_diameter_um: 48, sensitivity: 0.50 },
-  countess_3: {
-    grid_mode: "free_fov", min_cell_diameter_um: 6, max_cell_diameter_um: 34, sensitivity: 0.55,
-    chamber_type: "countess_3", dilution_factor: 1, custom_depth_mm: null,
-  },
-};
+/* ---------- Field of View & Cell Type ---------- */
 
-function applyPreset(key) {
-  const had = !!state.countess;
-  if (key !== "countess_3") leaveCountess();
-  else if (!had) {
-    state.countess = chamberSettings();
+const COUNTESS_FOV = { grid_mode: "free_fov", chamber_type: "countess_3", dilution_factor: 1, custom_depth_mm: null };
+
+/** Choose what a photo shows: a grid mode, or "countess_3", which also sets the chamber. The cell type stays as it is. */
+function chooseFov(key) {
+  if (refuseForSavedMean()) return;
+  const undo = settingsSnapshot();
+  const had = !!state.countess, before = state.params.grid_mode;
+  if (key === "countess_3") {
+    if (!had) state.countess = chamberSettings();
+    Object.assign(state.params, COUNTESS_FOV);
+  } else {
+    leaveCountess();
+    state.params.grid_mode = key;
+    // Counted as a grid from now on, not as a Countess frame. A Countess 3 file is never anything else.
+    if (key !== "free_fov" && !state.analysis?.calibration?.chamber_lock) state.frameScale = null;
   }
-  Object.assign(state.params, PRESETS[key]);
   forgetDemoSettings();
   rememberChamber();
-  $$("[data-preset]").forEach((b) => b.classList.toggle("active", b.dataset.preset === key));
   syncParamsUI();
-  if (had !== !!state.countess) recomputeCounts(); // chamber and dilution changed
+  if (had !== !!state.countess) recomputeSample(); // chamber and dilution changed
+  if (before !== state.params.grid_mode || had !== !!state.countess) recountForSettings(undo);
 }
+
+function renderFov() {
+  const active = state.countess ? "countess_3" : state.params.grid_mode;
+  $$("[data-fov]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.fov === active);
+    b.setAttribute("aria-pressed", String(b.dataset.fov === active));
+  });
+  $("#gridModeSelect").value = state.params.grid_mode;
+}
+
+const CELL_TYPE_KEY = "cytocount-cell-type";
+const CELL_TYPE_NAMES = { cell_line: "Cell Line", pbmc_mixed: "PBMC", large_primary: "Large / Primary", small_yeast: "Small / Yeast", nuclei: "Nuclei" };
+const cellTypeName = (key) => CELL_TYPE_NAMES[key] || CELL_PROFILES[key]?.label || "Mixed";
+
+/** Engine settings for a cell type. They say nothing about the grid, so the field of view stays as it is. */
+function cellTypeParams(key) {
+  const { label, beta, ...settings } = CELL_PROFILES[key];
+  return { cell_profile: key, ...settings };
+}
+
+/** The cell type part of some settings. Those from before cell types existed were for cell lines. */
+const pickCellType = (params) => Object.fromEntries(Object.entries(cellTypeParams("cell_line")).map(([k, v]) => [k, params?.[k] ?? v]));
+
+function renderCellTypes() {
+  $("#cellTypeRow").innerHTML = Object.entries(CELL_PROFILES).map(([key, p]) => `
+    <button class="option-btn" data-cell-profile="${key}" type="button" aria-pressed="false">
+      ${cellTypeName(key)}${p.beta ? " (Beta)" : ""}<small>${p.min_cell_diameter_um}–${p.max_cell_diameter_um} µm</small>
+    </button>`).join("");
+}
+
+function renderCellTypeChoice() {
+  const key = state.savedPool?.params.cell_profile ?? state.params.cell_profile ?? "cell_line";
+  $$("[data-cell-profile]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.cellProfile === key);
+    b.setAttribute("aria-pressed", String(b.dataset.cellProfile === key));
+  });
+  $("#cellTypeChip").textContent = cellTypeName(key);
+}
+
+function initCellType() {
+  const stored = safeStorage("localStorage").getItem(CELL_TYPE_KEY);
+  if (Object.hasOwn(CELL_PROFILES, stored ?? "")) Object.assign(state.params, cellTypeParams(stored));
+}
+
+/** Kept for the next visit. The type of an open History record is not the user's choice. */
+function rememberCellType() {
+  if (!state.recordStash) storeText("localStorage", CELL_TYPE_KEY, state.params.cell_profile);
+}
+
+function chooseCellType(key) {
+  if (refuseForSavedMean()) return;
+  const undo = settingsSnapshot();
+  Object.assign(state.params, cellTypeParams(key));
+  rememberCellType();
+  syncParamsUI();
+  if (!undo) renderInspector(); // names what the next photo counts
+  recountForSettings(undo);
+}
+
+/** The open photo's count and settings, to go back to. Null without a photo that can be counted again. */
+const settingsSnapshot = () =>
+  (state.mode === "brightfield" && state.baseCanvas && state.analysis ? editSnapshot({ recount: true, settings: true }) : null);
+
+/** Count the open photo again after a new cell type or field of view. Undo brings back the count and its edits. */
+function recountForSettings(undo) {
+  if (undo) analyzeCurrentCanvas({ undo });
+}
+
+/** Is every stained object of this count a target, so that nothing is live or dead? */
+const isNuclei = (r = state.analysis) => (r ? r.summary.viability_applicable === false : state.params.viability_applicable === false);
 
 const chamberSettings = () => {
   const { chamber_type, dilution_factor, custom_depth_mm = null } = state.params;
@@ -943,7 +1091,7 @@ function leaveCountess() {
   if (!state.countess) return;
   Object.assign(state.params, state.countess);
   state.countess = null;
-  $("[data-preset='countess_3']").classList.remove("active");
+  renderFov();
 }
 
 /* ---------- Chamber, Depth & Dilution Between Visits ---------- */
@@ -969,7 +1117,7 @@ function initChamber() {
   }
   const inPreset = stored.brightfield?.countess_dilution;
   if (isDilution(inPreset)) {
-    applyPreset("countess_3");
+    chooseFov("countess_3");
     if (inPreset !== state.params.dilution_factor) setDilution(inPreset);
   }
   syncParamsUI();
@@ -981,7 +1129,7 @@ function chamberPicked() {
   if (beforeDemo?.countess && ownsDemoSettings()) Object.assign(beforeDemo, { settings: { grid_mode: defaultParams().grid_mode }, countess: null });
   rememberChamber();
   renderChamber();
-  recomputeCounts();
+  recomputeSample();
 }
 
 /* ---------- Settings a Demo Changes ---------- */
@@ -993,12 +1141,12 @@ function chamberPicked() {
 let beforeDemo = null;
 
 function keepSettingsBeforeDemo() {
-  const { grid_mode, manual_px_per_micron, manualScaleSource, manualScaleRefDim } = state.params;
+  const { grid_mode, manualScaleSource } = state.params;
   const kept = beforeDemo?.settings ? beforeDemo : {
     settings: { grid_mode, ...(state.countess && chamberSettings()) },
     countess: state.countess && { ...state.countess },
   };
-  const scale = manualScaleSource === "typed" ? { manual_px_per_micron, manualScaleSource, manualScaleRefDim } : beforeDemo?.scale;
+  const scale = manualScaleSource === "typed" ? scaleSettings(state.params) : beforeDemo?.scale;
   beforeDemo = { ...kept, scale };
 }
 
@@ -1024,7 +1172,7 @@ function adoptNextPhotoParams(base) {
   state.params = paramsForCanvas(nextPhotoParams(state.params), base);
   if (beforeDemo?.countess) state.countess = beforeDemo.countess;
   beforeDemo = null;
-  $("[data-preset='countess_3']").classList.toggle("active", !!state.countess);
+  renderFov();
 }
 
 /**
@@ -1095,7 +1243,6 @@ function releaseRecord() {
   if (back.length) toast(`Back to your own ${back.join(", ")} (dilution ${params.dilution_factor}×), not the record's`, { ms: 5000 });
   Object.assign(state, { params, squares, countess, flSpillover, recordStash: null });
   fillMeta(meta);
-  $("[data-preset='countess_3']").classList.toggle("active", !!countess);
   syncParamsUI();
 }
 
@@ -1125,7 +1272,8 @@ function syncParamsUI() {
   renderChamber();
   $("#dilutionInput").value = state.params.dilution_factor;
   $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === state.params.dilution_factor));
-  $("#gridModeSelect").value = state.params.grid_mode;
+  renderFov();
+  renderCellTypeChoice();
   $("#minDiamInput").value = state.params.min_cell_diameter_um;
   $("#maxDiamInput").value = state.params.max_cell_diameter_um;
   $("#sensSlider").value = state.params.sensitivity;
@@ -1184,30 +1332,117 @@ function tiffToCanvas(t) {
   return t.width === t.origWidth ? full : scaleCanvas(full, t.width, t.height);
 }
 
-async function decodeFileToCanvas(file, maxSide = WORK_SIDE) {
+/** The photo at display size. With `countWith`, also cuts the sharper view that small cells need from the original. */
+async function decodeFileToCanvas(file, { maxSide = WORK_SIDE, countWith = null } = {}) {
+  const bmp = await decodeBitmap(file);
+  const sc = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+  const c = scaleCanvas(bmp, Math.max(1, Math.round(bmp.width * sc)), Math.max(1, Math.round(bmp.height * sc)));
+  c.origWidth = bmp.width;
+  c.origHeight = bmp.height;
+  c.source = file;
+  const box = countWith && eyepieceBox(c, countWith);
+  if (box) c.sharpView = cutEyepiece(bmp, c, box);
+  bmp.close?.();
+  return c;
+}
+
+async function decodeBitmap(file) {
   // createImageBitmap respects EXIF orientation automatically in modern browsers!
-  let bmp;
   try {
-    bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+    return await createImageBitmap(file, { imageOrientation: "from-image" });
   } catch {
     const url = URL.createObjectURL(file);
-    bmp = await new Promise((res, rej) => {
+    return new Promise((res, rej) => {
       const img = new Image();
       img.onload = () => { URL.revokeObjectURL(url); res(img); };
       img.onerror = (e) => { URL.revokeObjectURL(url); rej(e); };
       img.src = url;
     });
   }
-  const sc = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
-  const w = Math.max(1, Math.round(bmp.width * sc));
-  const h = Math.max(1, Math.round(bmp.height * sc));
+}
+
+/* ---------- Sharper View for Small Cells ---------- */
+
+/** Where the round eyepiece view lies in a photo, in its pixels, or null. The engine looks for it on a small copy. */
+function findEyepiece(base) {
+  const sc = Math.min(1, 400 / longSide(base));
+  const small = scaleCanvas(base, Math.max(16, Math.round(base.width * sc)), Math.max(16, Math.round(base.height * sc)));
+  const { width, height } = small;
+  const { data } = readable2d(small).getImageData(0, 0, width, height);
+  small.width = small.height = 0;
+  const circle = prepareStage1(data, width, height, {
+    grid_mode: "free_fov", manual_px_per_micron: 1, enable_grid_suppression: false, auto_deskew: false,
+  }).prep.fovCircle;
+  if (!circle) return null;
+  // A dark rim is left around the view, because the engine looks for its edge again.
+  const reach = circle.r * 1.12, kx = base.width / width, ky = base.height / height;
+  const within = (v, max) => Math.max(0, Math.min(max, Math.round(v)));
+  const x = within((circle.cx - reach) * kx, base.width), y = within((circle.cy - reach) * ky, base.height);
+  return { x, y, w: within((circle.cx + reach) * kx, base.width) - x, h: within((circle.cy + reach) * ky, base.height) - y };
+}
+
+/** The view to cut from the original when these settings look for small cells and it is sharper there, or null. */
+function eyepieceBox(base, { expected_diameter_um: expected }) {
+  if (!(expected <= SMALL_CELL_UM) || !base.source || !(base.origWidth > base.width)) return null;
+  if (base.eyepiece === undefined) base.eyepiece = findEyepiece(base);
+  const box = base.eyepiece;
+  if (!box) return null;
+  const gain = Math.min(base.origWidth / base.width, EYEPIECE_SIDE / Math.max(box.w, box.h));
+  return gain > 1.1 ? { ...box, width: Math.round(box.w * gain), height: Math.round(box.h * gain) } : null;
+}
+
+/** Pixels of the eyepiece view, drawn from the original while it is still open. */
+function cutEyepiece(original, base, { x, y, w, h, width, height }) {
   const c = document.createElement("canvas");
-  c.width = w; c.height = h;
-  readable2d(c).drawImage(bmp, 0, 0, w, h);
-  c.origWidth = bmp.width;
-  c.origHeight = bmp.height;
-  if (bmp.close) bmp.close();
-  return c;
+  c.width = width; c.height = height;
+  const kx = original.width / base.width, ky = original.height / base.height;
+  readable2d(c).drawImage(original, x * kx, y * ky, w * kx, h * ky, 0, 0, width, height);
+  const { data } = readable2d(c).getImageData(0, 0, width, height);
+  c.width = c.height = 0; // phones run out of canvas memory otherwise
+  return { buffer: data.buffer, width, height };
+}
+
+/** Bring a count of the eyepiece view into the pixels of the photo. Sizes in µm and the count itself stay the same. */
+function placeInPhoto(result, box, { width, height }, params) {
+  const kx = box.w / box.width, ky = box.h / box.height, k = Math.sqrt(kx * ky);
+  const round2 = (v) => Math.round(v * 100) / 100;
+  for (const c of result.cells) {
+    c.x = round2(box.x + c.x * kx);
+    c.y = round2(box.y + c.y * ky);
+    c.radius_px = round2(c.radius_px * k);
+    c.area_px = round2(c.area_px * k * k);
+    if (c.outer_radius_px > 0) c.outer_radius_px = round2(c.outer_radius_px * k);
+  }
+  const cal = result.calibration;
+  const move = (keys, by, from = 0) => { for (const key of keys) if (Number.isFinite(cal[key])) cal[key] = from + cal[key] * by; };
+  move(["px_per_micron", "large_square_px", "sub_spacing_px"], k);
+  if (cal.grid_mode === "free_fov") Object.assign(cal, { origin_x: 0, origin_y: 0, grid_width_px: width, grid_height_px: height });
+  else {
+    move(["origin_x"], kx, box.x);
+    move(["origin_y"], ky, box.y);
+    move(["grid_width_px", "sub_square_step_x"], kx);
+    move(["grid_height_px", "sub_square_step_y"], ky);
+  }
+  move(["rotation_cx"], kx, box.x);
+  move(["rotation_cy"], ky, box.y);
+  if (cal.is_partial_grid) {
+    move(["sub_square_origin_x"], kx, box.x);
+    move(["sub_square_origin_y"], ky, box.y);
+  }
+  cal.v_line_positions = (cal.v_line_positions || []).map((v) => round2(box.x + v * kx));
+  cal.h_line_positions = (cal.h_line_positions || []).map((v) => round2(box.y + v * ky));
+  if (cal.fov_circle) {
+    const { cx, cy, r } = cal.fov_circle;
+    cal.fov_circle = { cx: box.x + cx * kx, cy: box.y + cy * ky, r: r * k };
+  }
+  const share = (box.w * box.h) / (width * height);
+  cal.fov_area_fraction = (cal.fov_area_fraction ?? 1) * share;
+  if (result.quality.fov_coverage_ratio > 0) result.quality.fov_coverage_ratio *= share;
+  result.params.manual_px_per_micron = params.manual_px_per_micron ?? null;
+  result.params.max_processing_dim = params.max_processing_dim;
+  Object.assign(result, { image_width: width, image_height: height, count_box: { x: box.x, y: box.y, w: box.w, h: box.h } });
+  result.summary = summarizeCounts(result.cells, cal, result.params, width, height);
+  return result;
 }
 
 async function loadDemo(name) {
@@ -1218,16 +1453,18 @@ async function loadDemo(name) {
     const { grid_mode } = DEMO_PRESETS.find((d) => d.name === name) || DEMO_PRESETS[0];
     const { params, squares, countess } = state.recordStash || state;
     const settings = countParams({ params: { ...params, ...countess, grid_mode, ...NO_MANUAL_SCALE }, squares });
-    const { result, imageBuffer, width, height } = await runWorkerJob("demo", { name, params: settings });
+    const id = newId();
+    const { result, imageBuffer, width, height } = await runWorkerJob("demo", { name, params: settings, imageId: id });
     if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting
     releaseRecord();
     keepSettingsBeforeDemo();
     leaveCountess();
     Object.assign(state.params, { grid_mode, ...NO_MANUAL_SCALE });
     const base = canvasFromRGBA(new Uint8ClampedArray(imageBuffer), width, height);
-    showPhoto({ id: newId(), base, result, frameScale: null, name, saved: null, split: null });
+    base.sentAs = id;
+    showPhoto({ id, base, result, frameScale: null, name, saved: null, split: null });
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
-    announceAnalysis(name, result.summary, result.calibration, result.quality);
+    announceAnalysis(name, result);
   } catch (err) {
     toast(`Error: ${err.message}`);
   } finally {
@@ -1247,17 +1484,17 @@ let photoWaiting = null; // { token, show } of a photo counted while Fluorescenc
 const photoComing = () => photosRunning && viewJob === photoJob;
 
 /** Settings that decide which cells are found. The others are applied without counting again. */
-const detectionKey = ({ dilution_factor, custom_depth_mm, selected_squares, manualScaleSource, manualScaleRefDim, ...rest }) =>
+const detectionKey = ({ dilution_factor, custom_depth_mm, selected_squares, manualScaleSource, manualScaleRefDim, manualScaleFrom, ...rest }) =>
   JSON.stringify(Object.entries(rest).sort(([a], [b]) => (a < b ? -1 : 1)));
 
 const fileStem = (file) => file.name.replace(/\.[^.]+$/, "");
 const captureName = () => `Capture_${new Date().toTimeString().slice(0, 8).replace(/:/g, "")}`;
 
-async function readPhoto(file) {
+async function readPhoto(file, countWith) {
   let tiff, base;
   try {
     tiff = await decodeIfTIFF(file);
-    base = tiff ? tiffToCanvas(tiff) : await decodeFileToCanvas(file);
+    base = tiff ? tiffToCanvas(tiff) : await decodeFileToCanvas(file, { countWith });
   } catch (err) {
     throw new Error(`Could not open ${file.name}${openErrorHint(file, err)}`);
   }
@@ -1281,19 +1518,60 @@ function countessScale(base, origWidth) {
   return (COUNTESS_PX_PER_UM * base.width) / (isFullFrame ? COUNTESS_WIDTH : origWidth);
 }
 
+/** The pixels to count: the photo as it is shown, or the sharper eyepiece view in `box`. */
+async function pixelsToCount(base, box) {
+  if (!box) {
+    const { width, height } = base;
+    return { buffer: readable2d(base).getImageData(0, 0, width, height).data.buffer, width, height };
+  }
+  const ready = base.sharpView;
+  base.sharpView = null; // used once, because its buffer moves to the worker
+  if (ready?.width === box.width && ready.height === box.height) return ready;
+  const original = await decodeBitmap(base.source);
+  try {
+    return cutEyepiece(original, base, box);
+  } finally {
+    original.close?.();
+  }
+}
+
+/**
+ * Run the engine on one photo. The worker keeps the slow first stages of the last photo under its `id`, so the same
+ * photo is counted again without sending its pixels, unless another photo took its place.
+ */
+async function countPixels(base, params, id) {
+  const box = eyepieceBox(base, params);
+  const imageId = id && box ? `${id}/eyepiece` : id;
+  const scale = params.manual_px_per_micron;
+  const settings = box
+    ? {
+        ...params,
+        max_processing_dim: Math.max(params.max_processing_dim || 0, Math.max(box.width, box.height)),
+        ...(scale > 0 ? { manual_px_per_micron: (scale * box.width) / box.w } : {}),
+      }
+    : params;
+  let result = null;
+  if (imageId && base.sentAs === imageId) ({ result = null } = await runWorkerJob("recount", { imageId, params: settings }));
+  if (!result) {
+    const read = async () => ({ ...(await pixelsToCount(base, box)), params: settings, imageId });
+    const payload = await read();
+    ({ result } = await runWorkerJob("analyze", payload, { transfer: [payload.buffer], reload: read }));
+    base.sentAs = imageId;
+  }
+  return box ? placeInPhoto(result, box, base, params) : result;
+}
+
 /** Count one image. Does not touch the view. */
-async function countCanvas(base, frameScale, { params: given, countess }) {
+async function countCanvas(base, frameScale, { params: given, countess }, id = null) {
   const params = paramsForCanvas(given, base);
-  const { width, height } = base;
-  const origWidth = base.origWidth || width;
+  const origWidth = base.origWidth || base.width;
   const scale = frameScale || (countess ? countessScale(base, origWidth) : null);
   const locked = !!(base.countess3 && frameScale);
   // A Countess frame has a known scale and no counting grid.
   const used = scale ? { ...params, grid_mode: "free_fov", manual_px_per_micron: scale, enable_grid_suppression: false } : { ...params };
   if (locked) Object.assign(used, COUNTESS_CHAMBER);
-  const read = () => ({ buffer: readable2d(base).getImageData(0, 0, width, height).data.buffer, width, height, params: used });
-  const payload = read();
-  const { result } = await runWorkerJob("analyze", payload, { transfer: [payload.buffer], reload: read });
+  const result = await countPixels(base, used, id);
+  result.engine_params = used;
   if (scale) {
     const { grid_mode, manual_px_per_micron, enable_grid_suppression } = params;
     Object.assign(result.params, { grid_mode, manual_px_per_micron, enable_grid_suppression });
@@ -1302,6 +1580,27 @@ async function countCanvas(base, frameScale, { params: given, countess }) {
   if (locked) result.calibration.chamber_lock = COUNTESS_CHAMBER.chamber_type;
   result.orig_width = origWidth;
   return result;
+}
+
+/**
+ * Count a photo for the pool. Where no grid is found, the scale measured by hand on an earlier square is used. A grid
+ * that is found is the better source, so it is compared with that scale and then replaces it.
+ */
+async function countSquare(base, frameScale, settings, id) {
+  const result = await countCanvas(base, frameScale, settings, id);
+  const { carry } = pool;
+  if (!carry || frameScale || settings.countess || settings.params.manual_px_per_micron > 0) return { result };
+  const inThisPhoto = paramsForCanvas(carry, base);
+  const { scaleEstimated, ambiguous } = effectiveQuality(result);
+  if (scaleEstimated || ambiguous) {
+    const scale = { ...inThisPhoto, manualScaleSource: "carried" };
+    return { scale, result: await countCanvas(base, frameScale, { ...settings, params: { ...settings.params, ...scale } }, id) };
+  }
+  if (!result.calibration.auto_detected) return { result };
+  pool.carry = null;
+  const found = result.calibration.px_per_micron, off = inThisPhoto.manual_px_per_micron / found - 1;
+  if (Math.abs(off) <= 0.05) return { result };
+  return { result, note: `This photo's own grid gives ${found.toFixed(3)} px/µm, but ${squareLabel(carry.manualScaleFrom)} was set to ${inThisPhoto.manual_px_per_micron.toFixed(3)}. Check that scale.` };
 }
 
 /** Name without its trailing number, so "HEK_01", "HEK (2)", and "IMG_4411" group as one series. */
@@ -1339,12 +1638,18 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
       if (inView()) showAnalyzing(true, n > 1 ? `Counting ${i + 1} of ${n}…` : undefined);
       let reserved = null, name = "";
       try {
-        const photo = await readers[i]();
+        const photo = await readers[i](settings.params);
         name = photo.name;
-        const { base, frameScale } = photo;
-        const result = await countCanvas(base, frameScale, settings);
+        const { base, frameScale } = photo, id = newId();
+        const { result, scale, note } = goal === "pool"
+          ? await countSquare(base, frameScale, settings, id)
+          : { result: await countCanvas(base, frameScale, settings, id) };
         settings.params.manualScaleRefDim ??= longSide(base); // typed before any photo was open
-        const counted = { id: newId(), base, result, frameScale, name, saved: null, from: goal === "show" ? "file" : from };
+        if (note) toast(note, { ms: 7000 });
+        const counted = {
+          id, base, result, frameScale, name, saved: null, source: from, from: goal === "show" ? "file" : from,
+          scale: scale || scaleSettings(paramsForCanvas(settings.params, base)),
+        };
         last = counted; // from here on it is shown even if saving fails, so the count is never lost
         if (goal === "show") {
           counted.split = hadPhoto ? null : undefined;
@@ -1353,11 +1658,12 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
         reserved = reserveName();
         if (reserved) counted.name = reserved.name;
         if (goal === "pool") {
-          const blocker = poolBlocker({ analysis: result });
+          const blocker = poolBlocker({ analysis: result }, poolOptions());
           if (blocker) {
             releaseName(reserved);
             if (reserved) counted.name = name;
             problems.push(blocker);
+            pool.waitingId = counted.id; // joins the pool as soon as its scale is set
             continue;
           }
           putInPool(counted);
@@ -1383,6 +1689,7 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
     const wanted = recountDue;
     releaseRecord();
     adoptNextPhotoParams(last.base);
+    if (last.scale.manualScaleSource === "carried") Object.assign(state.params, last.scale);
     showPhoto(last);
     shown = true;
     // A typed scale or a color profile chosen while this photo was counted applies to it too.
@@ -1394,9 +1701,7 @@ async function runPhotos(readers, { from = "file", keep = readers.length > 1, na
   else if (last && token === viewJob) photoWaiting = { token, show };
   else if (!last && recountDue && inView()) analyzeCurrentCanvas(recountDue); // nothing replaced the open photo
   if (goal === "save" && kept) refreshHistoryCount();
-  if (last && (shown || kept) && (goal !== "pool" || kept === 0)) {
-    announceAnalysis(last.name, last.result.summary, last.result.calibration, last.result.quality);
-  }
+  if (last && (shown || kept) && (goal !== "pool" || kept === 0)) announceAnalysis(last.name, last.result);
   if (last && goal === "show" && !shown) {
     toast(photoWaiting ? `Counted ${last.name}. Switch to Brightfield to see it.` : `Not shown: ${last.name}. Something else was opened while it was counted. Open it again.`, { ms: 6000 });
   } else report(photoMessage({ n, kept, last, goal, problems }), problems.length ? 6000 : undefined);
@@ -1414,16 +1719,17 @@ function photoMessage({ n, kept, last, goal, problems }) {
     const done = goal === "pool" ? `Added ${kept}${kept < n ? ` of ${n}` : ""} photos to pool` : `Saved ${kept}${kept < n ? ` of ${n}` : ""} counts`;
     return problems.length ? `${done}. ${nameList(problems)}` : done;
   }
-  if (problems.length) return problems[0].startsWith("Could not open") ? problems[0] : `${goal === "show" ? "Not counted" : "Not saved"}: ${problems[0]}`;
+  if (problems.length) return problems[0].startsWith("Could not open") ? problems[0] : `${{ show: "Not counted", pool: "Not pooled" }[goal] || "Not saved"}: ${problems[0]}`;
   if (!last) return "Nothing to count";
   if (goal === "show") return `Counted in ${Math.round(last.result.timings_ms.total)} ms`;
   const s = last.result.summary;
   if (goal === "pool") {
-    const p = poolReplicateRecords(pool.items);
-    if (!p) return `Added ${last.name} · ${s.included_total} cells`;
-    return `Added ${last.name} · ${s.included_total} cells · Mean of ${pool.items.length}: ${formatSci(p.summary.concentration_per_ml)}/mL`;
+    const item = pool.items.find((x) => x.id === last.id);
+    if (item?.isDuplicate) return `${last.name} shows the same cells as ${squareLabel(item.duplicateOf)}, so it is not counted. Move to another square.`;
+    const p = pooledResult();
+    return `Added ${last.name} · ${s.included_total} cells${p ? ` · Mean of ${p.summary.replicate_count}: ${formatSci(p.summary.concentration_per_ml)}/mL` : ""}`;
   }
-  const v = viabilityOf(s);
+  const v = viabilityFor(last.result);
   return `Saved ${last.name} · ${formatSci(s.concentration_per_ml)}/mL${v === null ? "" : ` · ${v.toFixed(0)}% live`}`;
 }
 
@@ -1433,12 +1739,15 @@ function report(msg, ms) {
   else toast(msg, { ms });
 }
 
-function showPhoto({ id, base, result, frameScale, name, saved, notes, split, from = "file", adopt = false }) {
+function showPhoto({ id, base, result, frameScale, name, saved, notes, split, from = "file", source = "file", adopt = false }) {
+  keepSquareView();
   $("#sampleNameInput").value = name;
   if (notes !== undefined) $("#notesInput").value = notes;
   if (split !== undefined) fillSplit(split);
   state.frameScale = frameScale;
   state.photoId = id;
+  state.photoFrom = source;
+  state.savedPool = null;
   state.saved = saved;
   state.dirty = false;
   state.manualGridOverride = null;
@@ -1468,7 +1777,7 @@ async function analyzeCurrentCanvas({ undo = null } = {}) {
     : null;
   showAnalyzing(true);
   try {
-    const result = await countCanvas(base, state.frameScale, countSettings());
+    const result = await countCanvas(base, state.frameScale, countSettings(), state.photoId);
     if (state.mode !== "brightfield" || token !== viewJob) return; // moved on while counting; setMode or runPhotos picks it up
     recountDue = null;
     if (override && override.grid_mode === result.calibration.grid_mode) {
@@ -1504,19 +1813,20 @@ async function analyzeCurrentCanvas({ undo = null } = {}) {
     hydrateSession(result, base);
     if (keep) setSquares(picked);
     if (undo) pushUndo(undo);
+    if (!joinWaitingPool()) announceActive();
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
-    announceAnalysis(
-      $("#sampleNameInput").value.trim() || "Sample",
-      state.analysis.summary,
-      state.analysis.calibration,
-      state.analysis.quality
-    );
   } catch (err) {
     if (token === viewJob) recountDue = null;
     toast(`Count failed: ${err.message}`);
   } finally {
     if (token === viewJob) showAnalyzing(false);
   }
+}
+
+/** Add the open photo to the pool once its scale has been set. Returns whether it was added. */
+function joinWaitingPool() {
+  if (!pool.on || pool.waitingId !== state.photoId || poolBlocker({ analysis: state.analysis }, poolOptions())) return false;
+  return putInPool(openPhoto());
 }
 
 /**
@@ -1528,8 +1838,8 @@ function hydrateSession(result, baseCanvas, { adopt = false } = {}) {
   const { calibration: cal, params } = result;
   if (adopt) {
     state.countess = null;
-    // Records saved before the depth override existed used the chamber's own depth.
-    state.params = { ...state.params, custom_depth_mm: null, thresholds: {}, threshold_auto: {}, ...NO_MANUAL_SCALE, ...params };
+    // Records saved before the depth override existed used the chamber's own depth, and those before cell types a cell line.
+    state.params = { ...state.params, custom_depth_mm: null, thresholds: {}, threshold_auto: {}, ...NO_MANUAL_SCALE, ...params, ...pickCellType(params) };
     state.params.manualScaleRefDim ??= longSide(baseCanvas);
     if (!cal.is_partial_grid && SQUARE_DEFAULTS[cal.grid_mode] && params.selected_squares) {
       state.squares = { ...state.squares, [cal.grid_mode]: [...params.selected_squares] };
@@ -1542,13 +1852,17 @@ function hydrateSession(result, baseCanvas, { adopt = false } = {}) {
   }
   syncParamsUI();
 
-  state.baseCanvas = baseCanvas;
-  state.thumbnailB64 = makeThumbnailB64(baseCanvas, 160);
-  state.imageB64 = baseCanvas.toDataURL("image/jpeg", 0.88);
-  state.debugCanvases = {};
-  for (const [k, layer] of Object.entries(result.debug_layers || {})) {
-    state.debugCanvases[k] = grayLayerToCanvas(layer);
+  // A recount shows the same pixels, so their copies are still good. Fluorescence draws a new canvas for every count.
+  const isSamePhoto = state.baseCanvas === baseCanvas && !!state.imageB64;
+  if (!isSamePhoto) {
+    state.baseCanvas = baseCanvas;
+    state.thumbnailB64 = makeThumbnailB64(baseCanvas, 160);
+    state.imageB64 = baseCanvas.toDataURL("image/jpeg", 0.88);
   }
+  if (isSamePhoto) dropStaleLayers();
+  else state.debugCanvases = {};
+  if (!adopt) syncOpenSquare({ recounted: true });
+  hideWhy();
   state.undoStack = [];
   state.redoStack = [];
   activePointers.clear();
@@ -1558,16 +1872,120 @@ function hydrateSession(result, baseCanvas, { adopt = false } = {}) {
 
   $("#emptyStage").classList.add("hidden");
   $("#canvasViewport").classList.remove("hidden");
-  $("#exportMenuBtn").disabled = false;
+  renderPooledStage();
   $("#reanalyzeBtn").disabled = false;
   renderSaveButton();
   renderScopeProfiles();
   renderTwoTapBar();
 
   resizeCanvas();
-  fitImageToCanvas();
+  if (!isSamePhoto) fitImageToCanvas();
   renderInspector({ syncFold: true });
   updateSeeding();
+  loadLayer();
+}
+
+/* ---------- Photo Layers, Loaded When Looked At ---------- */
+
+let layerJob = 0;
+const LAYER_NAMES = { flat_luma: "flat-fielded photo", blue_map: "trypan blue", grid_mask: "grid mask", illumination: "background" };
+
+/** Which part of the photo was counted. Layers cover the same part. */
+const boxKey = (result) => JSON.stringify(result.count_box ?? null);
+
+/** After another count of the same photo. The background and the flat-fielded photo do not depend on the grid. The others do. */
+function dropStaleLayers() {
+  const { illumination, flat_luma } = state.debugCanvases;
+  state.debugCanvases = Object.fromEntries(Object.entries({ illumination, flat_luma }).filter(([, l]) => l?.boxKey === boxKey(state.analysis)));
+}
+
+/** Engine settings of the open count. A History record has only the ones that were saved. */
+function engineParams(a) {
+  if (a.engine_params) return a.engine_params;
+  const params = { ...a.params };
+  if (state.frameScale) Object.assign(params, { grid_mode: "free_fov", manual_px_per_micron: state.frameScale, enable_grid_suppression: false });
+  return params;
+}
+
+/** Get the chosen layer from the engine, which keeps the working images of the last photo it counted. */
+async function loadLayer() {
+  const job = ++layerJob, layer = state.layers.underlay;
+  const { analysis, baseCanvas: base, photoId } = state;
+  const isNeeded = layer !== "original" && !!analysis && !!base && !analysis.summary.fluorescence && !state.debugCanvases[layer];
+  $("#layerLoading").classList.toggle("hidden", !isNeeded);
+  if (!isNeeded) return;
+  $("#layerLoadingText").textContent = `Loading ${LAYER_NAMES[layer]}…`;
+  const box = analysis.count_box ?? null;
+  const imageId = box ? `${photoId}/eyepiece` : photoId;
+  const ask = () => runWorkerJob("get_debug_layer", { imageId, layer });
+  try {
+    let reply = base.sentAs === imageId ? await ask() : { cacheMiss: true };
+    if (reply.cacheMiss && job === layerJob) {
+      // Another photo was counted since, or this one came from History. Counting it again brings its working images back.
+      base.sentAs = null;
+      await countPixels(base, engineParams(analysis), photoId);
+      reply = await ask();
+    }
+    if (job !== layerJob || state.baseCanvas !== base) return;
+    if (!reply.layer) throw new Error("this photo has none");
+    state.debugCanvases[layer] = { canvas: grayLayerToCanvas(reply.layer), box, boxKey: boxKey(analysis) };
+  } catch (err) {
+    if (job !== layerJob) return;
+    toast(`Could not show the ${LAYER_NAMES[layer]}: ${err?.message || "unknown error"}`);
+    state.layers.underlay = "original";
+    $("input[name='underlay'][value='original']").checked = true;
+  }
+  $("#layerLoading").classList.add("hidden");
+  draw();
+}
+
+/* ---------- The Result in Use ---------- */
+
+/** Viability that may be shown for a count, a pooled mean, or a History record, or null. */
+const viabilityFor = (r) => (r.summary.fluorescence ? null : viabilityOf(r.summary, effectiveQuality(r)));
+
+/**
+ * The one result that is shown, exported, spoken, and used for volumes: a pooled mean, or the open photo.
+ * The pool counts only while one of its squares is open, or no photo is. Any other photo, such as a sample, a History
+ * record, or a capture that could not join the pool, is a count of its own.
+ */
+function activeResult() {
+  if (state.mode === "brightfield") {
+    if (state.savedPool) return state.savedPool;
+    if (!state.recordStash && (!state.analysis || openSquareItem())) return pooledResult() || state.analysis;
+  }
+  return state.analysis;
+}
+
+/** Mean of the squares in the pool, in the shape of a single count, or null with fewer than two that can be used. */
+function pooledResult() {
+  const p = poolReplicateRecords(pool.items, poolOptions());
+  if (!p || p.summary.replicate_count < 2) return null;
+  const used = p.replicates.filter((r) => !r.is_duplicate).map((r) => pool.items[r.record_index]);
+  return asPooledResult(p, used);
+}
+
+/** What a pooled mean shares with a single count. `records` are the photos in it. */
+function asPooledResult({ summary, quality, replicates }, records) {
+  const same = (pick) => (records.every((r) => pick(r) === pick(records[0])) ? pick(records[0]) : null);
+  const paramsOf = (r) => r.params || r.analysis?.params || {};
+  return {
+    isPooled: true, summary, quality, replicates,
+    // Every photo was judged with its own grid. `known_scale` keeps the pool from being judged as one hand-drawn grid.
+    calibration: { px_per_micron: same((r) => (r.calibration || r.analysis?.calibration)?.px_per_micron ?? null), grid_mode: summary.grid_mode, scale_estimated: false, known_scale: true },
+    params: {
+      dilution_factor: summary.dilution_factor, chamber_type: summary.chamber_type, custom_depth_mm: summary.custom_depth_mm,
+      cell_profile: same((r) => paramsOf(r).cell_profile ?? "cell_line") ?? "mixed", viability_applicable: summary.viability_applicable,
+    },
+    cells: [], image_width: 0, image_height: 0, timings_ms: {},
+  };
+}
+
+/** Name of the active result, for exports and speech. */
+function activeName(r = activeResult()) {
+  if (state.savedPool) return state.savedPool.name;
+  if (r?.isPooled) return pooledName(r.replicates.filter((x) => !x.is_duplicate));
+  return $("#sampleNameInput").value.trim();
 }
 
 /** Count again from the cell list with the current dilution, chamber, squares, and gates. */
@@ -1592,6 +2010,7 @@ function resummarize() {
 function recomputeCounts() {
   if (!state.analysis) return;
   resummarize();
+  syncOpenSquare(); // first, because the Save button is about the pool while its mean is shown
   markDirty();
   renderInspector();
   updateSeeding();
@@ -1599,7 +2018,7 @@ function recomputeCounts() {
 }
 
 const CALC_OUTPUTS = [
-  "#recipeCellVol", "#recipeMediaVol", "#recipeTotalCells", "#recipeTotalVol",
+  "#recipeCellVol", "#recipeMediaVol", "#recipeTotalCells", "#recipeTotalVol", "#recipeVolRange",
   "#resuspVolOut", "#resuspVolUlOut", "#resuspVialsOut", "#resuspExactVialsOut", "#resuspTotalCells", "#resuspDirectOut",
   "#chromiumCellUl", "#chromiumWaterUl", "#chromiumStockConc", "#chromiumCellsToLoad", "#chromiumMultiplet", "#chromiumActionBadge",
 ];
@@ -1611,31 +2030,32 @@ function clearCalculators(todo) {
   ["#recipeGuidance", "#resuspGuidance"].forEach((id) => ($(id).textContent = `${todo} to calculate volumes.`));
   $("#chromiumGuidance").textContent = `${todo} to calculate 10x loading volumes.`;
   ["#resuspWarnings", "#chromiumWarnings"].forEach((id) => ($(id).innerHTML = ""));
+  $("#chromiumRecoveryRow").classList.add("hidden");
 }
 
 const LIVE_ONLY_BOXES = ["#seedLiveOnly", "#resuspLiveOnly", "#chromiumLiveOnly"];
 
-/** A grayscale photo has no viability, so "live only" is off and says why. The choice returns with the next stained photo. */
-function renderLiveOnly(grayscale) {
+/** Without a viability, "live only" is off and `why` says so. The choice returns with the next photo that has one. */
+function renderLiveOnly(why) {
   for (const id of LIVE_ONLY_BOXES) {
     const box = $(id);
     if (!box) continue;
     const row = box.closest(".toggle-row") || box.parentElement;
     let note = row.querySelector(".live-only-note");
-    if (grayscale && !box.disabled) {
+    if (why && !box.disabled) {
       box.dataset.wanted = String(box.checked);
       box.checked = false;
       box.disabled = true;
-    } else if (!grayscale && box.disabled) {
+    } else if (!why && box.disabled) {
       box.checked = box.dataset.wanted !== "false";
       box.disabled = false;
     }
-    if (grayscale && !note) {
+    if (why && !note) {
       note = document.createElement("span");
       note.className = "muted live-only-note";
-      note.textContent = "Grayscale: using total cells";
       row.append(note);
-    } else if (!grayscale) note?.remove();
+    } else if (!why) note?.remove();
+    if (why) note.textContent = why;
   }
 }
 
@@ -1647,23 +2067,98 @@ function fieldNumber(sel, fallback, min = 0) {
 
 const CHROMIUM_ACTIONS = { ready: "Ready", dilute: "Dilute", concentrate: "Concentrate", insufficient: "Too few cells" };
 
+/** The problems that get the red banner. `line` is the verdict below it, which then only says what follows from them. */
+const BANNERS = {
+  SCALE_ESTIMATED: { actionType: "two_tap", title: "Grid not found", text: "The scale is a guess, and so is the concentration.", line: ["Estimate only", "Set the scale before using any volume."] },
+  FOCUS_FAIL: { actionType: "retake", title: "Image blurry", text: "Too blurred to count, or to tell live from dead.", line: ["Do not use this count", "Viability hidden, volumes locked."] },
+  CROWDING_SATURATED: { actionType: "show_mix", title: "Cells not resolved", text: "Too dense, too small, or blurred. The real count is likely much higher.", line: ["Do not use this count", "Viability hidden, volumes locked."] },
+};
+
+/** Problems that lock the volumes until the user asks for them anyway. A guessed scale is worse, and has its own rule. */
+const NEEDS_CONSENT = ["SCALE_AMBIGUOUS", "FOCUS_FAIL", "CROWDING_SATURATED"];
+const PROBLEM_NAMES = { SCALE_AMBIGUOUS: "Check scale", QC_FAIL: "Unverified count" };
+
+/** What stands between a count and its volumes: { isGuess, problems } from every active code, not only the one shown. */
+function recipeDoubts(r, verdict = resolveVerdict(r)) {
+  const isFl = !!r.summary.fluorescence; // its scale is asked for separately, and the focus is that of brightfield
+  const problems = (isFl ? ["CROWDING_SATURATED"] : NEEDS_CONSENT).filter((code) => verdict.warning_codes.includes(code));
+  if (verdict.code === "QC_FAIL") problems.push("QC_FAIL");
+  return { isGuess: !isFl && verdict.warning_codes.includes("SCALE_ESTIMATED"), problems };
+}
+
+/** "Use anyway" holds for this count and these problems. A new photo, another square, or another problem asks again. */
+function overrideKey(r) {
+  const id = state.savedPool?.id ?? (r.isPooled ? r.replicates.map((x) => pool.items[x.record_index].id).join() : state.photoId);
+  return `${id}|${recipeDoubts(r).problems.join()}`;
+}
+
+/** The notice above the volumes. Returns "open", "locked", or "guess", when only labeled estimates may be shown. */
+function renderRecipeGate(r, verdict) {
+  const { isGuess, problems } = r ? recipeDoubts(r, verdict) : { isGuess: false, problems: [] };
+  const isAccepted = problems.length > 0 && state.recipeOverride === overrideKey(r);
+  const isLocked = problems.length > 0 && !isAccepted;
+  const names = problems.map((code) => BANNERS[code]?.title ?? PROBLEM_NAMES[code]);
+  if (isGuess) names.unshift(BANNERS.SCALE_ESTIMATED.title);
+  $("#recipeGate").classList.toggle("hidden", !names.length);
+  $("#recipeGate").classList.toggle("is-accepted", isAccepted && !isGuess);
+  $("#recipeOverrideBtn").classList.toggle("hidden", !isLocked);
+  $("#recipeScaleBtn").classList.toggle("hidden", !isGuess || !canSetScale());
+  $("#recipeGateTitle").textContent = names.join(" · ");
+  $("#recipeGateText").textContent = isLocked
+    ? "Volumes are locked, because this count may be far off."
+    : !isGuess
+      ? "Volumes use this doubtful count."
+      : "No volumes until the scale is set.";
+  return isLocked ? "locked" : isGuess ? "guess" : "open";
+}
+
+/** Which count the volumes are for. */
+function renderRecipeSource(r) {
+  const el = $("#recipeSource");
+  const hasConc = r && (!r.summary.fluorescence || r.summary.fluorescence.scale_known);
+  el.classList.toggle("hidden", !hasConc);
+  if (!hasConc) return;
+  const from = r.isPooled ? `mean of ${r.summary.replicate_count} squares` : "this photo";
+  el.textContent = `From ${from}: ${formatSci(r.summary.concentration_per_ml)} ${r.summary.viability_applicable === false ? "nuclei" : "cells"}/mL`;
+}
+
+/** Volume of suspension at both ends of the 95% interval of the count, as "0.121 to 0.172 mL". */
+function volumeRange(volume, { concentration_per_ml: conc, concentration_ci95_low: low, concentration_ci95_high: high }) {
+  if (!(volume > 0) || !(high >= conc) || !(conc > 0)) return "--";
+  const least = ((volume * conc) / high).toFixed(3);
+  return low > 0 ? `${least} to ${((volume * conc) / low).toFixed(3)} mL` : `${least} mL or more`;
+}
+
+/** Why "live only" cannot be used, or "". `gap` is the reason from noViability(). */
+const whyNoLiveOnly = (gap) => (!gap || gap === "No cells" ? "" : gap === "Total nuclei" ? "Nuclei: using the total count" : `${gap}: using total cells`);
+
 function updateSeeding() {
-  if (!state.analysis) {
+  const active = activeResult();
+  renderRecipeSource(active);
+  if (!active) {
+    renderRecipeGate(null);
     clearCalculators("Open a slide");
     return;
   }
-  const s = state.analysis.summary;
+  const s = active.summary;
   if (s.fluorescence && !s.fluorescence.scale_known) {
+    renderRecipeGate(null);
     clearCalculators("Set the image scale");
     return;
   }
-  const viability = s.fluorescence ? null : viabilityOf(s);
-  if (!s.fluorescence) renderLiveOnly(isGrayscale(s));
-  if (!s.fluorescence && state.analysis.calibration.scale_estimated === true) {
-    clearCalculators("Align grid or run 2-Tap Scale first"); // volumes from a guessed scale can be off many times over
-    return;
+  const verdict = resolveVerdict(active);
+  const gap = s.fluorescence ? "" : noViability(s, effectiveQuality(active));
+  const viability = verdict.withholdViability ? null : viabilityFor(active);
+  const nuclei = s.viability_applicable === false;
+  if (!s.fluorescence) renderLiveOnly(whyNoLiveOnly(gap));
+  const gate = renderRecipeGate(active, verdict);
+  if (gate !== "open") {
+    clearCalculators(gate === "locked" ? "Choose Use anyway" : "Align the grid or set the scale");
+    return; // volumes from a guessed scale or blocked count can be off many times over
   }
+  const cellProfile = nuclei ? "nuclei" : active.params.cell_profile;
   const liveOnly = (sel) => viability !== null && $(sel).checked;
+  updateChromium(active, { viability, gap, cellProfile, useLive: liveOnly("#chromiumLiveOnly"), isGuess: false });
   const plan = computeSeedingPlan({
     concentration_per_ml: s.concentration_per_ml,
     target_cells_per_well: parseFloat($("#seedTargetInput").value) || 200000,
@@ -1677,6 +2172,7 @@ function updateSeeding() {
   $("#recipeMediaVol").textContent = `${plan.fresh_media_ml.toFixed(3)} mL`;
   $("#recipeTotalCells").textContent = formatSci(plan.total_cells_needed);
   $("#recipeTotalVol").textContent = `${plan.total_final_volume_ml.toFixed(2)} mL`;
+  $("#recipeVolRange").textContent = volumeRange(plan.cell_suspension_ml, s);
   $("#recipeGuidance").textContent = plan.guidance;
 
   // Resuspend & cryovials plan
@@ -1689,6 +2185,8 @@ function updateSeeding() {
     target_concentration_per_ml: parseFloat($("#resuspTargetInput").value) || 1e6,
     vial_volume_ml: parseFloat($("#resuspVialInput").value) || 1.0,
     pellet_dead_volume_ul: pelletUl,
+    cell_profile: cellProfile,
+    viability_applicable: !nuclei,
   });
   const ul = (v) => `${Math.round(v).toLocaleString("en-US")} µL`;
   $("#resuspVolOut").textContent = `${resusp.resuspend_volume_ml.toFixed(3)} mL`;
@@ -1702,12 +2200,20 @@ function updateSeeding() {
     : "Spin down";
   $("#resuspGuidance").textContent = resusp.guidance;
   $("#resuspWarnings").innerHTML = resusp.warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+}
 
-  // 10x Genomics Chromium loading
+/** 10x Genomics Chromium loading. `isGuess` marks every volume as an estimate, because the scale is one. */
+function updateChromium({ summary: s }, { viability, gap, cellProfile, useLive, isGuess }) {
+  const nuclei = s.viability_applicable === false;
   const cr = computeSingleCellLoading({
     concentration_per_ml: s.concentration_per_ml,
     viability_percent: viability, // null when unknown, never 100
-    use_live_only: liveOnly("#chromiumLiveOnly"),
+    use_live_only: useLive,
+    cell_profile: cellProfile,
+    viability_applicable: !nuclei,
+    concentration_ci95_low: s.concentration_ci95_low,
+    concentration_ci95_high: s.concentration_ci95_high,
+    included_total: s.fluorescence ? s.fluorescence.total : s.included_total,
     target_recovery: parseInt($("#chromiumRecoveryInput").value, 10) || 10000,
     preset: $("#chromiumPresetSelect").value || "3p_v3.1",
     current_volume_ml: fieldNumber("#chromiumCurrentVolInput", 1.0),
@@ -1715,21 +2221,29 @@ function updateSeeding() {
   });
   const badge = $("#chromiumActionBadge");
   const action = cr.recommended_action;
-  badge.textContent = CHROMIUM_ACTIONS[action] || action;
-  badge.className = `status-text ${action === "ready" ? "pass" : action !== "insufficient" && cr.feasible ? "warn" : "fail"}`;
-  // Volumes are for this stock as it is. When it has to be adjusted first, the text below has them.
-  const loadable = cr.cell_suspension_ul > 0;
-  $("#chromiumCellUl").textContent = loadable ? `${cr.cell_suspension_ul.toFixed(1)} µL` : "-- µL";
-  $("#chromiumWaterUl").textContent = loadable ? `${cr.water_ul.toFixed(1)} µL` : "-- µL";
-  const diluentLabel = $("#chromiumWaterUl").previousElementSibling;
-  if (diluentLabel) diluentLabel.textContent = cr.diluent === "PBS" ? "PBS" : "Water";
-  $("#chromiumStockConc").textContent = `${Math.round(cr.cells_per_ul).toLocaleString("en-US")} /µL`;
-  $("#chromiumCellsToLoad").textContent = cr.cells_to_load.toLocaleString("en-US");
-  $("#chromiumMultiplet").textContent = `${cr.estimated_multiplet_pct.toFixed(1)}%`;
-  $("#chromiumGuidance").textContent = cr.recommendation_text;
-  // With no cells there is no viability either, but not because the photo is grayscale.
-  const isBlank = !s.fluorescence && s.included_total === 0;
-  $("#chromiumWarnings").innerHTML = cr.warnings.filter((w) => !(isBlank && /grayscale/i.test(w))).map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+  badge.textContent = isGuess ? "Estimate" : CHROMIUM_ACTIONS[action] || action;
+  badge.className = `status-text ${isGuess ? "fail" : action === "ready" ? "pass" : action !== "insufficient" && cr.feasible ? "warn" : "fail"}`;
+  const estimate = (text) => (isGuess ? `~${text} (est)` : text);
+  // When the stock has to be adjusted first, the volumes are those of the adjusted stock, and the label says so.
+  const cellUl = cr.cell_suspension_ul ?? cr.adjusted_cell_suspension_ul, diluentUl = cr.water_ul ?? cr.adjusted_diluent_ul;
+  const loadable = cellUl > 0;
+  $("#chromiumCellLabel").textContent = !cr.needs_adjustment ? (nuclei ? "Nuclei suspension" : "Cell suspension")
+    : action === "dilute" ? `After diluting ${cr.recommended_dilution_factor}×` : `After concentrating ${cr.recommended_concentration_factor}×`;
+  $("#chromiumCellUl").textContent = loadable ? estimate(`${cellUl.toFixed(1)} µL`) : "-- µL";
+  $("#chromiumWaterUl").textContent = loadable ? estimate(`${diluentUl.toFixed(1)} µL`) : "-- µL";
+  $("#chromiumDiluentLabel").textContent = cr.diluent === "PBS" ? "PBS" : "Water";
+  $("#chromiumStockConc").textContent = estimate(`${Math.round(cr.cells_per_ul).toLocaleString("en-US")} /µL`);
+  $("#chromiumCellsToLoad").textContent = estimate(cr.cells_to_load.toLocaleString("en-US"));
+  $("#chromiumMultiplet").textContent = estimate(`${cr.estimated_multiplet_pct.toFixed(1)}%`);
+  const hasRange = Number.isFinite(cr.recovery_ci95_low) && Number.isFinite(cr.recovery_ci95_high);
+  $("#chromiumRecoveryRow").classList.toggle("hidden", !hasRange);
+  // The range covers counting error only, which is the small part when the scale itself is a guess.
+  if (hasRange) $("#chromiumRecoveryRange").textContent = isGuess ? "--" : `${cr.recovery_ci95_low.toLocaleString("en-US")} to ${cr.recovery_ci95_high.toLocaleString("en-US")}`;
+  $("#chromiumGuidance").textContent = `${isGuess ? "Estimate only, from a guessed scale. " : ""}${cr.recommendation_text}`;
+  // Every missing viability is put down to a grayscale photo there. The recovery range has a row of its own.
+  const isShown = (w) => w !== cr.recovery_uncertainty_note && !(gap === "No cells" && /grayscale/i.test(w));
+  const withReason = (w) => (gap ? w.replace("grayscale image", gap.toLowerCase()) : w);
+  $("#chromiumWarnings").innerHTML = cr.warnings.filter(isShown).map((w) => `<div class="warning-box">${escapeHtml(pretty(withReason(w)))}</div>`).join("");
 }
 
 function bindCalculatorEvents() {
@@ -1790,121 +2304,299 @@ function formatMeanSd({ concentration_per_ml: mean, between_photo_sd: sd }) {
   return `${mant} ± ${(sd / 10 ** Math.floor(Math.log10(mean))).toFixed(2)} × ${power}`;
 }
 
+/** Show the active result and the open photo. */
 function renderInspector({ syncFold = false } = {}) {
-  const a = state.analysis;
-  if (!a) return;
-  const s = a.summary;
-  const q = a.quality || {};
-  const cal = a.calibration;
-  renderDilutionBadge(s.dilution_factor, s.chamber_depth_mm ?? chamberDepth(s.chamber_type, a.params.custom_depth_mm) ?? 0.1);
-  if (s.fluorescence) {
-    $("#qcAlertBanner")?.classList.add("hidden");
-    $("#concValue").classList.remove("is-estimated");
-    $("#scaleChip").classList.remove("is-estimated");
-    renderFluorescenceInspector();
+  const r = activeResult(), a = state.analysis;
+  document.documentElement.toggleAttribute("data-nuclei", isNuclei(r));
+  document.documentElement.toggleAttribute("data-saved-mean", !!state.savedPool);
+  if (state.tool === "add_dead" && isNuclei(r)) setTool("toggle");
+  renderPool();
+  renderVerdict(r);
+  if (state.mode === "fluorescence") {
+    if (a) renderFluorescenceInspector();
+    else clearHeadline();
     return;
   }
+  if (r) renderHeadline(r);
+  else clearHeadline();
+  renderPhotoDetails(a);
+  renderImageCheck(r, a, { syncFold });
+}
 
-  const { status: effectiveQc, scaleEstimated, checkScale, warnings } = effectiveQuality(a);
-  const allWarnings = enrichDensityWarnings(warnings, s);
+function clearHeadline() {
+  $("#concValue").classList.remove("is-estimated");
+  $("#scaleChip").classList.remove("is-estimated");
+  ["#concValue", "#flTotal", "#liveCount", "#deadCount", "#meanPerSq", "#poissonCV"].forEach((id) => ($(id).textContent = "--"));
+  $("#concCI").textContent = "95% CI --";
+  $("#concCaption").textContent = isNuclei(null) ? "Nuclei/mL" : "Cells/mL";
+  $("#viabCaption").textContent = "Viability";
+  $("#viabValue").textContent = "--%";
+  $("#viabBar").style.visibility = "hidden";
+  ["#viabNote", "#pooledPill"].forEach((id) => $(id).classList.add("hidden"));
+  ["#flStrip", "#flCombos", "#flWarnings"].forEach((id) => ($(id).innerHTML = ""));
+  renderChamber();
+}
 
+/** Why a brightfield count has no viability to show, or "". Takes the settled quality of the same count. */
+function noViability(s, { warning_codes: codes }) {
+  if (s.viability_applicable === false) return "Total nuclei";
+  if (codes.includes("CROWDING_SATURATED")) return "Cells not resolved";
+  if (codes.includes("FOCUS_FAIL")) return "Image blurry";
+  if (s.included_total === 0) return "No cells";
+  if (isGrayscale(s)) return codes.includes("SMALL_CELL_RES") ? "Cells too small" : "Grayscale";
+  return viabilityOf(s) === null ? "Not recorded" : "";
+}
+
+/** "(62–96%)" for fewer than 100 stained cells, where chance alone moves the viability a lot. "" otherwise. */
+function viabilityRange({ included_live: live, included_dead: dead }) {
+  const n = live + dead;
+  const interval = n > 0 && n < 100 ? wilsonInterval95(live, n) : null;
+  return interval ? `(${Math.round(interval.low)}–${Math.round(interval.high)}%)` : "";
+}
+
+/** Counting error of a concentration in percent: the wider side of its 95% interval. Null when there is none. */
+function countingError({ concentration_per_ml: conc, concentration_ci95_low: low, concentration_ci95_high: high }) {
+  return conc > 0 && high > conc && Number.isFinite(low) ? Math.round((100 * Math.max(high - conc, conc - low)) / conc) : null;
+}
+
+/** Concentration, viability, and counts of the active result. */
+function renderHeadline(r) {
+  const { summary: s } = r;
+  const eq = effectiveQuality(r), gap = noViability(s, eq);
+  const nuclei = s.viability_applicable === false;
+  renderDilutionBadge(s.dilution_factor, s.chamber_depth_mm ?? chamberDepth(s.chamber_type, r.params.custom_depth_mm) ?? 0.1);
+
+  $("#concCaption").textContent = nuclei ? "Nuclei/mL" : "Cells/mL";
   $("#concValue").textContent = formatSci(s.concentration_per_ml);
-  $("#concValue").classList.toggle("is-estimated", scaleEstimated);
-  $("#concCI").textContent = Number.isFinite(s.concentration_ci95_high)
+  $("#concValue").classList.toggle("is-estimated", eq.scaleEstimated);
+  // The interval covers counting error only, so it says nothing about a guessed scale.
+  $("#concCI").textContent = eq.scaleEstimated ? "95% CI needs a scale" : Number.isFinite(s.concentration_ci95_high)
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
     : "95% CI --";
+  const pill = $("#pooledPill");
+  pill.classList.toggle("hidden", !r.isPooled);
+  if (r.isPooled) pill.textContent = `Mean of ${s.replicate_count} · CV ${percentOr(s.between_photo_cv_percent)}${s.duplicates_excluded ? ` · ${s.duplicates_excluded} repeat left out` : ""}`;
 
-  const alertBanner = $("#qcAlertBanner");
-  const showAlert = scaleEstimated || effectiveQc === "fail";
-  if (alertBanner) {
-    alertBanner.classList.toggle("hidden", !showAlert);
-    if (showAlert) {
-      $("#qcAlertTitle").textContent = scaleEstimated ? "Grid not found" : "Unverified count";
-      $("#qcAlertText").textContent = scaleEstimated
-        ? "Grid not found. Tap 2-Tap Scale or drag grid to calibrate."
-        : (allWarnings[0] || "Image quality failed QC. Verify focus and grid alignment.");
-      const calBtn = $("#qcAlertCalBtn");
-      calBtn.classList.toggle("hidden", !state.baseCanvas || !!scaleLock());
-      calBtn.disabled = !state.baseCanvas;
-    }
-  }
+  const pct = gap ? null : Math.max(0, Math.min(100, s.viability_percent));
+  $("#viabCaption").textContent = nuclei ? "Count" : "Viability";
+  $("#viabValue").textContent = nuclei ? s.included_total.toLocaleString("en-US") : pct === null ? "N/A" : `${pct.toFixed(1)}%`;
+  const range = pct === null ? "" : viabilityRange(s);
+  if (range) $("#viabValue").insertAdjacentHTML("beforeend", ` <span class="viab-ci" title="95% interval">${range}</span>`);
+  $("#viabNote").classList.toggle("hidden", !gap);
+  $("#viabNote").textContent = gap;
+  $("#viabBarFill").style.width = `${(pct ?? 0).toFixed(1)}%`;
+  $("#viabBar").style.visibility = pct === null ? "hidden" : "";
 
-  const viability = viabilityOf(s);
-  const stained = !isGrayscale(s);
-  const pct = Math.max(0, Math.min(100, viability ?? 0));
-  $("#viabBarFill").style.width = `${pct.toFixed(1)}%`;
-  $("#viabBar").style.visibility = viability !== null ? "" : "hidden";
-  $("#viabValue").textContent = viability !== null ? `${pct.toFixed(1)}%` : "N/A";
-  $("#viabNote").classList.toggle("hidden", viability !== null);
-  $("#viabNote").textContent = s.included_total === 0 ? "No cells" : "Grayscale";
-
-  $("#liveDot").classList.toggle("hidden", !stained);
-  $("#liveLabel").textContent = stained ? "Live" : "Cells";
-  $("#liveCount").textContent = stained ? s.included_live : s.included_total;
-  $("#deadCount").textContent = stained ? s.included_dead : "--";
-  $("#meanLabel").textContent = cal.is_partial_grid ? "Per mm²" : "Per sq";
+  // A pool may hold photos without a color, whose cells are in the total only.
+  const isSplit = !gap || gap === "No cells";
+  $("#liveDot").classList.toggle("hidden", !isSplit);
+  $("#liveLabel").textContent = isSplit ? "Live" : nuclei ? "Nuclei" : "Cells";
+  $("#liveCount").textContent = isSplit ? s.included_live : s.included_total;
+  $("#deadCount").textContent = isSplit ? s.included_dead : "--";
+  $("#meanLabel").textContent = s.is_partial_grid ? "Per mm²" : "Per sq";
   $("#meanPerSq").textContent = s.mean_per_large_square.toFixed(1);
   $("#poissonCV").textContent = s.included_total > 0 ? `${s.poisson_cv_percent.toFixed(1)}%` : "--";
 
-  $("#scaleChip").textContent = scaleEstimated
-    ? `${cal.px_per_micron.toFixed(2)} px/µm (est)`
-    : `${cal.px_per_micron.toFixed(2)} px/µm`;
+  if (Number.isFinite(s.dilution_factor)) {
+    $("#dilutionInput").value = s.dilution_factor;
+    $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === s.dilution_factor));
+  }
+  $("#chamberLabel").textContent = s.chamber_type === "mixed" ? "Mixed chambers" : chamberLabel(s.chamber_type, r.params.custom_depth_mm);
+}
+
+/** Scale, squares, and alignment, which belong to the open photo even while a mean is shown. */
+function renderPhotoDetails(a) {
+  renderScale();
+  renderGridAlignControls();
+  $("#demoGtChip").classList.toggle("hidden", !a?.demo_meta);
+  if (!a) return;
+  const { summary: s, calibration: cal } = a, { scaleEstimated } = effectiveQuality(a);
+  $("#scaleChip").textContent = `${cal.px_per_micron.toFixed(2)} px/µm${scaleEstimated ? " (est)" : ""}`;
   $("#scaleChip").classList.toggle("is-estimated", scaleEstimated);
   $("#timingChip").textContent = a.timings_ms?.total ? `${Math.round(a.timings_ms.total)} ms` : "Saved";
+  if (a.demo_meta) $("#demoGtChip").textContent = `Ref ${a.demo_meta.gt_count} (${a.demo_meta.gt_live}L/${a.demo_meta.gt_dead}D)`;
+  const gap = noViability(s, effectiveQuality(a));
+  renderSquares(s, cal, !gap || gap === "No cells");
+}
 
-  const gtChip = $("#demoGtChip");
-  if (a.demo_meta) {
-    gtChip.classList.remove("hidden");
-    gtChip.textContent = `Ref ${a.demo_meta.gt_count} (${a.demo_meta.gt_live}L/${a.demo_meta.gt_dead}D)`;
-  } else {
-    gtChip.classList.add("hidden");
-  }
+const QC_LABELS = { SCALE_ESTIMATED: "Grid not found", FOCUS_FAIL: "Blurry", SCALE_AMBIGUOUS: "Check scale" };
 
-  $("#dilutionInput").value = s.dilution_factor;
-  $$("[data-dilution]").forEach((b) => b.classList.toggle("active", parseFloat(b.dataset.dilution) === s.dilution_factor));
-  $("#chamberLabel").textContent = chamberLabel(s.chamber_type, a.params.custom_depth_mm);
-
-  renderScale();
-  renderSquares(s, cal, stained);
-  renderGridAlignControls();
-
-  const qcBadge = $("#qcBadge");
-  const qcFailLabel = scaleEstimated ? "Grid not found" : ((q.focus_score ?? 100) < 25 ? "Blurry" : "Fail");
-  qcBadge.className = `status-text ${effectiveQc}`;
-  qcBadge.textContent = effectiveQc === "pass"
-    ? "Good"
-    : effectiveQc === "warn"
-      ? (checkScale ? "Check scale" : "Check")
-      : qcFailLabel;
-
-  const qcFold = $("#qcFold");
-  if (effectiveQc === "fail") qcFold.open = true;
-  else if (syncFold && effectiveQc === "pass") qcFold.open = false;
-
+/** Focus, light, and warnings of the open photo, then the range this chamber can measure. */
+function renderImageCheck(r, a, { syncFold }) {
+  const shown = a ?? r; // a saved mean has no photo, but it keeps the warnings of those it came from
+  const fold = $("#qcFold");
+  const q = shown?.quality || {};
+  $("#qcFoldTitle").textContent = a && r?.isPooled ? `Image check · ${squareLabel(state.photoId)}` : "Image check";
+  const percent = (v, digits) => (Number.isFinite(v) ? `${(v * 100).toFixed(digits)}%` : "--");
   const focusLabel = q.focus_score >= 80 ? "Sharp" : q.focus_score >= 25 ? "Fair" : "Soft";
-  $("#qcFocus").textContent = `${focusLabel} (${(q.focus_score ?? 0).toFixed(0)})`;
-  $("#qcGlare").textContent = `${((q.glare_ratio ?? 0) * 100).toFixed(1)}%`;
-  $("#qcUniform").textContent = `${Math.round((q.illumination_uniformity ?? 0) * 100)}%`;
-  $("#qcCal").textContent = calibrationSource(a);
-  const diam = $("#qcMedianDiam");
-  diam.textContent = formatMedianDiameterIQR(a.cells, stained);
-  if (diam.previousElementSibling) diam.previousElementSibling.textContent = stained && s.included_live > 0 ? "Live Ø" : "Cell Ø";
+  $("#qcFocus").textContent = Number.isFinite(q.focus_score) ? `${focusLabel} (${q.focus_score.toFixed(0)})` : "--";
+  $("#qcGlare").textContent = percent(q.glare_ratio, 1);
+  $("#qcUniform").textContent = percent(q.illumination_uniformity, 0);
+  $("#qcCal").textContent = a ? calibrationSource(a) : "--";
+  $("#qcMedianDiam").textContent = a ? formatMedianDiameterIQR(a.cells, isStained(a)) : "--";
+  $("#qcMedianDiam").previousElementSibling.textContent = !a || isNuclei(a) ? "Median Ø" : isStained(a) && a.summary.included_live > 0 ? "Live Ø" : "Cell Ø";
 
-  const wList = $("#warningsList");
-  wList.innerHTML = "";
-  $("#warningCount").textContent = allWarnings.length
-    ? `${allWarnings.length} warning${allWarnings.length === 1 ? "" : "s"}` : "";
-  allWarnings.forEach((w) => {
-    const box = document.createElement("div");
-    box.className = "warning-box";
-    box.textContent = w;
-    wList.appendChild(box);
+  const eq = shown ? effectiveQuality(shown) : { status: "", warnings: [], warning_codes: [] };
+  const badge = $("#qcBadge");
+  const named = Object.keys(QC_LABELS).find((code) => eq.warning_codes.includes(code));
+  badge.className = `status-text ${eq.status}`;
+  badge.textContent = !shown ? "Ready" : eq.status === "pass" ? "Good" : QC_LABELS[named] ?? (eq.status === "fail" ? "Fail" : "Check");
+  if (eq.status === "fail") fold.open = true;
+  else if (syncFold && eq.status === "pass") fold.open = false;
+
+  const warnings = shown ? enrichDensityWarnings(eq.warnings, shown.summary) : [];
+  $("#warningCount").textContent = warnings.length ? `${warnings.length} warning${warnings.length === 1 ? "" : "s"}` : "";
+  $("#warningsList").innerHTML = warnings.map((w) => `<div class="warning-box">${escapeHtml(pretty(w))}</div>`).join("");
+
+  const advice = r && r.summary.included_total < 100 ? lowCountAdvice(r).options : [];
+  $("#lowCountList").classList.toggle("hidden", !advice.length);
+  $("#lowCountList").innerHTML = advice.map((o) => `<li>${escapeHtml(o.summary)}</li>`).join("");
+  renderWorkingRange(r, a);
+}
+
+/** Can live and dead cells be told apart in this photo? */
+const isStained = (a) => !noViability(a.summary, effectiveQuality(a));
+
+const depthOfResult = (r) => r.summary.chamber_depth_mm ?? chamberDepth(r.summary.chamber_type, r.params.custom_depth_mm);
+
+function lowCountAdvice(r) {
+  const { included_total, squares_counted, counted_area_mm2, dilution_factor, concentration_per_ml, viability_applicable } = r.summary;
+  return computeLowCountAdvice({
+    included_total, squares_counted, counted_area_mm2, dilution_factor, concentration_per_ml,
+    chamber_depth_mm: depthOfResult(r), cell_profile: viability_applicable === false ? "nuclei" : r.params.cell_profile,
   });
-  renderPool();
+}
+
+/** Concentrations of the undiluted sample that this counted area, depth, and dilution can measure. */
+function renderWorkingRange(r, a) {
+  const s = r?.summary, depth = r ? depthOfResult(r) : null;
+  const diameters = (a?.cells || []).filter((c) => c.is_included && c.diameter_um > 0).map((c) => c.diameter_um).sort((x, y) => x - y);
+  const range = r ? computeChamberWorkingRange({
+    chamber_depth_mm: depth, counted_area_mm2: s.counted_area_mm2, dilution_factor: s.dilution_factor,
+    ...(diameters.length && { median_diameter_um: diameters[diameters.length >> 1] }),
+  }) : {};
+  const text = (v) => (v > 0 ? `${formatSci(v)} /mL` : "--");
+  $("#rangeN30").textContent = text(range.n30_cells_per_ml);
+  $("#rangeN100").textContent = text(range.n100_cells_per_ml);
+  $("#rangeUpper").textContent = text(range.upper_caution_cells_per_ml);
+  $("#rangeBasis").textContent = range.n30_cells_per_ml > 0 ? `${s.counted_area_mm2.toFixed(2)} mm² · ${s.dilution_factor}× · ${depth} mm` : "";
+}
+
+/* ---------- The Verdict and Its One Action ---------- */
+
+/** Engine texts are plain ASCII, because the exports use them too. */
+const pretty = (text) => text.replace(/\+\/-/g, "±").replace(/ -> /g, " → ").replace(/>=/g, "≥").replace(/<=/g, "≤");
+
+const canSetScale = () => state.mode === "brightfield" && !!state.analysis && !!state.baseCanvas && !scaleLock();
+
+/** Squares of the pool that have a problem. Empty for a single photo and for a saved mean. */
+const squaresWith = (r, code) => (!r.isPooled || state.savedPool ? []
+  : r.replicates.filter((x) => !x.is_duplicate).map((x) => pool.items[x.record_index]).filter((item) => item.quality.warning_codes.includes(code)));
+
+/** { type, label } of the button for a verdict, or null when nothing can be done here. */
+function verdictAction(r, { code, actionType: type }) {
+  const isLive = !state.savedPool && !state.recordStash;
+  if (type === "two_tap") return canSetScale() || squaresWith(r, code).some((item) => item.base) ? { type, label: "2-Tap Scale" } : null;
+  if (type === "show_mix") return { type, label: code === "CROWDING_SATURATED" ? "Dilute 10x" : "Show mix" };
+  if (type === "pool_more") return isLive && state.mode === "brightfield" ? { type, label: "Pool more" } : null;
+  if (type === "retake") return isLive && state.mode === "brightfield" ? { type, label: "Retake" } : null;
+  return null;
+}
+
+/** [title, detail] of the verdict line. */
+function verdictWords(r, verdict) {
+  const { summary: s } = r, { code } = verdict;
+  if (BANNERS[code]) return BANNERS[code].line;
+  const error = countingError(s);
+  if (code === "LOW_COUNT") {
+    const { extra_individual_squares: more } = lowCountAdvice(r);
+    const unit = s.grid_mode === "free_fov" ? "photo" : "square";
+    return [`Low count · ${verdictUnits(s)}`, `${error ? `±${error}%. ` : ""}${more > 0 ? `Count ${more} more ${unit}${more === 1 ? "" : "s"} to reach 100.` : ""}`];
+  }
+  if (code === "OK") return [verdict.title, error && s.included_total < 100 ? `±${error}% counting error` : ""];
+  return [verdict.title, pretty(verdict.detail)];
+}
+
+const verdictUnits = (s) => `${s.included_total} ${s.viability_applicable === false ? "nuclei" : "cells"}`;
+
+/** One line below the concentration, and a red banner above it only when the number itself cannot be trusted. */
+function renderVerdict(r) {
+  const verdict = r && resolveVerdict(r);
+  // Fluorescence has its own warnings. Only cells that touch or were not resolved change its counts.
+  const isShown = !!verdict && (!r.summary.fluorescence || verdict.code.startsWith("CROWDING_"));
+  // An unclear scale comes first in the verdict, but a blurred photo has to be taken again whatever its scale is.
+  const alert = isShown ? [verdict.code, ...verdict.warning_codes].find((code) => BANNERS[code]) : null;
+  const banner = alert ? BANNERS[alert] : null;
+  const action = !isShown ? null : verdictAction(r, alert ? { code: alert, actionType: BANNERS[alert].actionType } : verdict);
+  $("#qcAlertBanner").classList.toggle("hidden", !banner);
+  $("#verdictLine").classList.toggle("hidden", !isShown);
+  const showButton = (id, isHere) => {
+    const btn = $(id);
+    btn.classList.toggle("hidden", !isHere || !action);
+    btn.dataset.action = action?.type ?? "";
+    btn.textContent = action?.label ?? "";
+  };
+  showButton("#qcAlertCalBtn", !!banner);
+  showButton("#verdictBtn", !banner);
+  if (action?.type !== "show_mix") $("#verdictMix").classList.add("hidden");
+  if (!isShown) return;
+  if (banner) {
+    const where = squaresWith(r, alert).map((item) => squareLabel(item.id));
+    $("#qcAlertTitle").textContent = where.length ? `${banner.title}: ${where.join(", ")}` : banner.title;
+    $("#qcAlertText").textContent = banner.text;
+  }
+  const [title, detail] = verdictWords(r, verdict);
+  $("#verdictLine").dataset.severity = verdict.severity;
+  $("#verdictTitle").textContent = title;
+  $("#verdictDetail").textContent = detail && `· ${detail}`;
+  $("#verdictLine").title = detail;
+  $("#verdictMix").textContent = mixText(r.summary, alert ?? verdict.code);
+  $("#verdictLine").dataset.code = alert ?? verdict.code;
+}
+
+/** How much more to dilute a crowded sample: 10× when cells were not resolved, else down to about 75 per square. */
+const extraDilution = (s, isSaturated = false) => (isSaturated ? 10 : Math.max(2, Math.ceil((s.mean_per_large_square || 0) / 75)));
+
+/** 10 µL in 10 × (N - 1) µL is exact at every N. */
+function mixText(s, code) {
+  const fold = extraDilution(s, code === "CROWDING_SATURATED");
+  const total = Number.isFinite(s.dilution_factor) ? ` Then set the dilution to ${Number((s.dilution_factor * fold).toFixed(2))}×.` : "";
+  return `Mix 10 µL sample + ${10 * (fold - 1)} µL buffer (${fold}×) and count again.${total}`;
+}
+
+function runVerdictAction(type) {
+  const r = activeResult();
+  if (!r) return;
+  const [square] = squaresWith(r, type === "two_tap" && recipeDoubts(r).isGuess ? "SCALE_ESTIMATED" : $("#verdictLine").dataset.code);
+  if (type === "two_tap") {
+    if (square && square.id !== state.photoId && !openSquare(square)) return;
+    startTwoTapScale();
+  } else if (type === "show_mix") {
+    $("#verdictMix").classList.toggle("hidden");
+  } else if (type === "pool_more") {
+    pool.on = true;
+    if (pool.saved) pool.extend = true;
+    if (!openSquareItem() && state.analysis && !putInPool(openPhoto())) return;
+    storePool();
+    renderInspector();
+    takeNextPhoto();
+  } else if (type === "retake") {
+    const item = square || openSquareItem();
+    pool.retakeId = item?.id ?? null;
+    if (item) toast(`The next photo replaces ${squareLabel(item.id)}`, { ms: 5000 });
+    takeNextPhoto();
+  }
+}
+
+/** Ask for another photo the way the open one came. A picker opens only from inside a tap, so nothing may be awaited first. */
+function takeNextPhoto() {
+  if (state.photoFrom === "camera") openCamera();
+  else $(state.photoFrom === "phone" ? "#nativeCameraInput" : "#fileInput").click();
 }
 
 /** Where the px/µm scale comes from. A scale the engine had to guess must not look like a choice. */
 function calibrationSource({ calibration: cal, params }) {
+  if (params.manualScaleSource === "carried" || state.params.manualScaleSource === "carried") return "Carried";
   if (cal.auto_detected) return "Auto";
   if (state.frameScale || cal.known_scale) return "Countess 3";
   return !cal.scale_estimated && (cal.user_adjusted || params.manual_px_per_micron) ? "Manual" : "Estimated";
@@ -1928,14 +2620,14 @@ function formatMedianDiameterIQR(cells, stained) {
   return `${qAt(0.5).toFixed(1)} µm (IQR ${qAt(0.25).toFixed(1)} to ${qAt(0.75).toFixed(1)})`;
 }
 
-/** Add a dilution recipe to the "High density" warning. 10 µL in 10 × (N - 1) µL is exact at every N. */
+/** Add a dilution recipe to the "High density" warning. */
 function enrichDensityWarnings(warnings, summary) {
   if (summary?.density_status !== "high" || !(summary.mean_per_large_square > 0)) return warnings;
   const mean = summary.mean_per_large_square;
-  const extra = Math.max(2, Math.ceil(mean / 75));
+  const extra = extraDilution(summary);
   const unit = summary.is_partial_grid || summary.grid_mode === "free_fov" ? "mm²" : "sq";
-  const total = Number((summary.dilution_factor * extra).toFixed(2));
-  const hint = `Dilute ${extra}× more: 10 µL sample + ${10 * (extra - 1)} µL buffer, for about ${Math.round(mean / extra)}/${unit}. Then set the total dilution to ${total}×.`;
+  const total = Number.isFinite(summary.dilution_factor) ? ` Then set the total dilution to ${Number((summary.dilution_factor * extra).toFixed(2))}×.` : "";
+  const hint = `Dilute ${extra}× more: 10 µL sample + ${10 * (extra - 1)} µL buffer, for about ${Math.round(mean / extra)}/${unit}.${total}`;
   const at = warnings.findIndex((w) => /^High density/i.test(w));
   if (at < 0) return [...warnings, `High density (${mean.toFixed(1)}/${unit}). ${hint}`];
   return warnings.map((w, i) => (i === at ? `${w} ${hint}` : w));
@@ -2019,7 +2711,7 @@ function toggleSquare(idx) {
 /* ---------- Canvas Rendering ---------- */
 
 function resizeCanvas() {
-  const rect = $("#canvasViewport").getBoundingClientRect();
+  const rect = canvas.getBoundingClientRect(); // smaller than the viewport, so that the tools never cover the photo
   const dpr = window.devicePixelRatio || 1;
   canvas.width = Math.max(1, Math.floor(rect.width * dpr));
   canvas.height = Math.max(1, Math.floor(rect.height * dpr));
@@ -2032,8 +2724,8 @@ function resizeCanvas() {
 function fitImageToCanvas() {
   if (!state.baseCanvas) return;
   state.autoFit = true;
-  const rect = $("#canvasViewport").getBoundingClientRect();
-  const pad = 42;
+  const rect = canvas.getBoundingClientRect();
+  const pad = Math.min(8, rect.width * 0.02);
   const sx = (rect.width - pad * 2) / state.baseCanvas.width;
   const sy = (rect.height - pad * 2) / state.baseCanvas.height;
   state.zoom = Math.max(0.1, Math.min(sx, sy));
@@ -2045,7 +2737,7 @@ function fitImageToCanvas() {
 
 function zoomBy(factor, cx = null, cy = null) {
   state.autoFit = false;
-  const rect = $("#canvasViewport").getBoundingClientRect();
+  const rect = canvas.getBoundingClientRect();
   const x = cx ?? rect.width * 0.5;
   const y = cy ?? rect.height * 0.5;
   const ix = (x - state.panX) / state.zoom;
@@ -2066,7 +2758,7 @@ function getCssVar(name) {
 }
 
 function draw() {
-  const rect = $("#canvasViewport").getBoundingClientRect();
+  const rect = canvas.getBoundingClientRect();
   ctx.clearRect(0, 0, rect.width, rect.height);
   if (!state.baseCanvas || !state.analysis) return;
 
@@ -2074,13 +2766,26 @@ function draw() {
   const imgH = state.analysis.image_height;
   const underlay = state.layers.underlay;
   const isFl = !!state.analysis.summary.fluorescence;
-  const drawSrc = isFl || underlay === "original" ? state.baseCanvas : (state.debugCanvases[underlay] || state.baseCanvas);
+  const isPlain = isFl || underlay === "original";
+  const layer = isPlain ? null : state.debugCanvases[underlay];
 
   ctx.save();
   ctx.translate(state.panX, state.panY);
   ctx.scale(state.zoom, state.zoom);
   ctx.imageSmoothingEnabled = state.zoom < 3;
-  ctx.drawImage(drawSrc, 0, 0, imgW, imgH);
+  if (!isPlain) {
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, imgW, imgH);
+  }
+  if (layer) {
+    const { x, y, w, h } = layer.box ?? { x: 0, y: 0, w: imgW, h: imgH };
+    ctx.drawImage(layer.canvas, x, y, w, h);
+  } else {
+    // Dimmed while its layer loads, so that the plain photo is never taken for the layer.
+    ctx.globalAlpha = isPlain ? 1 : 0.35;
+    ctx.drawImage(state.baseCanvas, 0, 0, imgW, imgH);
+    ctx.globalAlpha = 1;
+  }
 
   if (state.layers.grid) drawGridOverlay();
   if (state.layers.detections && isFl) {
@@ -2109,6 +2814,7 @@ function draw() {
     drawTwoTapOverlay();
   }
   ctx.restore();
+  placeWhy();
 }
 
 function drawCrosshair(pt, color) {
@@ -2265,13 +2971,14 @@ function drawDetections() {
   const liveCol = getCssVar("--live");
   const deadCol = getCssVar("--dead");
   const warnCol = getCssVar("--warn");
+  const oneCol = canFlip() ? "" : getCssVar("--accent"); // nobody knows which cells are dead, so no color may say so
   const baseLw = Math.max(1.4, 2.0 / state.zoom);
 
   for (const c of state.analysis.cells) {
     if (!c.is_included && !state.layers.excluded) continue;
     const isHover = c.id === state.hoverCellId;
     const r = Math.max(4.5, c.radius_px);
-    const color = !c.is_included ? "#86868b" : c.is_live ? liveCol : deadCol;
+    const color = !c.is_included ? "#86868b" : oneCol || (c.is_live ? liveCol : deadCol);
 
     ctx.beginPath();
     ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
@@ -2280,8 +2987,10 @@ function drawDetections() {
     ctx.stroke();
 
     if (isHover) {
-      ctx.fillStyle = c.is_live ? "rgba(36,138,61,0.18)" : "rgba(215,0,21,0.18)";
+      ctx.globalAlpha = 0.2;
+      ctx.fillStyle = color;
       ctx.fill();
+      ctx.globalAlpha = 1;
     }
 
     ctx.beginPath();
@@ -2303,17 +3012,24 @@ function drawDetections() {
 
 /* ---------- Editing & Undo/Redo ---------- */
 
-const scaleSettings = ({ manual_px_per_micron = null, manualScaleSource = null, manualScaleRefDim = null }) =>
-  ({ manual_px_per_micron, manualScaleSource, manualScaleRefDim });
+const scaleSettings = ({ manual_px_per_micron = null, manualScaleSource = null, manualScaleRefDim = null, manualScaleFrom = null }) =>
+  ({ manual_px_per_micron, manualScaleSource, manualScaleRefDim, manualScaleFrom });
 
 /**
  * Everything an edit can change: cells, the grid position, the scale set by hand, and the spillover settings.
- * With `recount`, also what a new count replaces.
+ * With `recount`, also what a new count replaces. With `settings`, also the cell type and field of view.
  */
-const editSnapshot = ({ recount = false } = {}) => JSON.parse(JSON.stringify({
+const editSnapshot = ({ recount = false, settings = false } = {}) => JSON.parse(JSON.stringify({
   cells: state.analysis.cells, calibration: state.analysis.calibration, spillover: state.flSpillover,
   scale: scaleSettings(state.params), frameScale: state.frameScale, manualGridOverride: state.manualGridOverride,
-  ...(recount && { counted: { quality: state.analysis.quality, params: state.analysis.params }, partialSquares: state.partialSquares }),
+  ...(recount && {
+    counted: {
+      quality: state.analysis.quality, params: state.analysis.params,
+      engine_params: state.analysis.engine_params ?? null, count_box: state.analysis.count_box ?? null,
+    },
+    partialSquares: state.partialSquares,
+  }),
+  ...(settings && { settings: { grid_mode: state.params.grid_mode, ...chamberSettings(), ...pickCellType(state.params) }, countess: state.countess }),
 }));
 
 function pushUndo(snapshot = null) {
@@ -2338,19 +3054,32 @@ function stepHistory(from, to) {
     toast("Still counting"); // the result would bring back what is undone here
     return;
   }
-  const { cells, calibration, spillover, scale, frameScale, manualGridOverride, counted, partialSquares } = from.pop();
-  to.push(editSnapshot({ recount: !!counted }));
+  const { cells, calibration, spillover, scale, frameScale, manualGridOverride, counted, partialSquares, settings, countess } = from.pop();
+  to.push(editSnapshot({ recount: !!counted, settings: !!settings }));
+  hideWhy();
   Object.assign(state.analysis, { cells, calibration, ...counted });
-  Object.assign(state.params, scale);
+  Object.assign(state.params, scale, settings);
   Object.assign(state, { frameScale, manualGridOverride });
-  if (counted) state.partialSquares = partialSquares;
+  if (settings) {
+    state.countess = countess;
+    rememberCellType();
+    rememberChamber();
+    syncParamsUI();
+  }
+  if (counted) {
+    state.partialSquares = partialSquares;
+    state.baseCanvas.sentAs = null; // the worker holds the working images of the count that was just undone
+    dropStaleLayers();
+    loadLayer();
+  }
   const f = state.analysis.summary.fluorescence;
   if (f) {
     state.flSpillover = spillover;
     if (Object.keys(activeSpilloverCoeffs(f.channels)).length) compensateCells(cells, f.channels);
   }
   updateUndoButtons();
-  recomputeCounts();
+  if (settings) recomputeSample();
+  else recomputeCounts();
 }
 
 function updateUndoButtons() {
@@ -2393,6 +3122,7 @@ function startPan(e, sx, sy) {
 
 /** Forget the pan, lasso, or grid drag in progress. */
 function endDrag() {
+  cancelLongPress();
   if (state.activePointer !== null && canvas.hasPointerCapture?.(state.activePointer)) canvas.releasePointerCapture(state.activePointer);
   Object.assign(state, {
     activePointer: null, pendingTap: null, isPanning: false, isLassoing: false, lassoPoints: [],
@@ -2421,10 +3151,8 @@ function commitTap(imgPt) {
   else if (state.tool === "toggle") {
     const hit = isFl ? null : findCellNear(imgPt.x, imgPt.y);
     if (!hit) return;
-    pushUndo();
-    hit.is_live = !hit.is_live;
-    hit.is_manual = true;
-    recomputeCounts();
+    if (canFlip()) flipCell(hit);
+    else showWhy(hit); // live and dead mean nothing here, so a tap only says what was counted
   } else if (isFl && state.tool === "add_live") addFluorescenceCell(imgPt);
   else if (state.tool === "add_live" || state.tool === "add_dead") {
     pushUndo();
@@ -2442,14 +3170,14 @@ function commitTap(imgPt) {
       is_live: state.tool === "add_live",
       confidence: 1,
       hue: 0, saturation: 0, value: 0, lab_l: 50, lab_a: 0, lab_b: 0, core_contrast: 0,
-      was_clump_split: false, square_index: null, is_included: true, is_manual: true,
+      was_clump_split: false, square_index: null, is_included: true, is_manual: true, is_added: true,
     });
     recomputeCounts();
   }
 }
 
 function onPointerDown(e) {
-  if (!state.analysis) return;
+  if (!state.analysis || e.button === 2 || (e.ctrlKey && e.pointerType === "mouse")) return; // those open the cell's details
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   activePointers.set(e.pointerId, { sx, sy });
@@ -2480,6 +3208,7 @@ function onPointerDown(e) {
     startPan(e, sx, sy);
     return;
   }
+  armLongPress(e, sx, sy, imgPt);
 
   if (isTapTarget(imgPt)) {
     claimPointer(e);
@@ -2575,6 +3304,7 @@ function onPointerMove(e) {
     return;
   }
   if (isOtherPointer(e)) return;
+  if (longPress && Math.hypot(sx - longPress.sx, sy - longPress.sy) > LONG_PRESS_SLOP_PX) cancelLongPress();
 
   if (state.pendingTap) {
     const { sx: x0, sy: y0 } = state.pendingTap;
@@ -2630,6 +3360,7 @@ function onPointerMove(e) {
     return;
   }
 
+  if (whyCell) return; // its details are open
   const hit = findCellNear(imgPt.x, imgPt.y);
   const tip = $("#cellTooltip");
   if (hit) {
@@ -2641,7 +3372,7 @@ function onPointerMove(e) {
     if (f) {
       const on = f.channels.filter((k) => hit.pos?.[k]).map((k) => `${k}+`).join(" ") || "Unlabeled";
       tip.innerHTML = `<strong>#${hit.id} · ${on}</strong><br/><span class="mono">${f.channels.map((k) => `${k} ${(hit.fl?.[k] ?? 0).toFixed(1)}`).join(" · ")}</span>`;
-    } else tip.innerHTML = `<strong>#${hit.id} · ${hit.is_live ? "Live" : "Dead"}</strong><br/><span class="mono">Ø ${hit.diameter_um.toFixed(1)} µm · ${(hit.confidence * 100).toFixed(0)}%</span>`;
+    } else tip.innerHTML = `<strong>#${hit.id} · ${cellStatus(hit)}</strong><br/><span class="mono">Ø ${hit.diameter_um.toFixed(1)} µm · ${(hit.confidence * 100).toFixed(0)}%</span>`;
     draw();
   } else if (state.hoverCellId !== null) {
     state.hoverCellId = null;
@@ -2652,6 +3383,7 @@ function onPointerMove(e) {
 
 /** The system took the pointer (a call, a palm, a page gesture), so put a half-done drag back. */
 function onPointerCancel(e) {
+  cancelLongPress();
   activePointers.delete(e.pointerId);
   if (pinchState && activePointers.size < 2) {
     pinchState = null;
@@ -2665,6 +3397,7 @@ function onPointerCancel(e) {
 }
 
 function onPointerUp(e) {
+  cancelLongPress();
   activePointers.delete(e.pointerId);
   if (pinchState) {
     if (activePointers.size < 2) {
@@ -2696,6 +3429,7 @@ function onPointerUp(e) {
     // The frame and a round eyepiece edge are measured again on every count. Any other edge is not.
     if (cal.square_coverages && (cal.fov_circle || !quality.eyepiece_vignette_detected)) cal.square_coverages = cal.square_coverages.map(() => 1);
     recomputeCounts();
+    joinWaitingPool();
   }
   if (isLassoing) {
     if (pts.length <= 4) {
@@ -2719,6 +3453,139 @@ function onPointerUp(e) {
   }
 }
 
+/* ---------- Why a Cell Was Counted ---------- */
+
+const LONG_PRESS_MS = 450, LONG_PRESS_SLOP_PX = 8;
+let longPress = null; // { timer, sx, sy } of a press on a cell that may become a long one
+let whyCell = null;   // { id } of the cell whose details are open
+
+/** Live and dead can only be told apart, and switched, where the photo gives a viability. */
+function canFlip() {
+  const { summary } = state.analysis;
+  return !!summary.fluorescence || ["", "No cells"].includes(noViability(summary, effectiveQuality(state.analysis)));
+}
+
+function flipCell(cell) {
+  pushUndo();
+  cell.is_live = !cell.is_live;
+  cell.is_manual = true;
+  recomputeCounts();
+}
+
+function cellStatus(cell) {
+  if (isNuclei()) return "Nucleus";
+  return canFlip() ? (cell.is_live ? "Live" : "Dead") : "Cell";
+}
+
+/** Hold a cell to see why it was counted. The tap it would have been is dropped when the details open. */
+function armLongPress(e, sx, sy, imgPt) {
+  cancelLongPress();
+  if (state.analysis.summary.fluorescence || state.calibratingDeadCell || !["toggle", "add_live", "add_dead", "lasso"].includes(state.tool)) return;
+  const cell = findCellNear(imgPt.x, imgPt.y);
+  if (!cell) return;
+  const timer = setTimeout(() => {
+    endDrag();
+    draw();
+    showWhy(cell);
+  }, LONG_PRESS_MS);
+  longPress = { timer, sx, sy };
+}
+
+function cancelLongPress() {
+  if (!longPress) return;
+  clearTimeout(longPress.timer);
+  longPress = null;
+}
+
+/** Right click, or the long press of Android, which opens the details itself. */
+function onCanvasMenu(e) {
+  e.preventDefault();
+  if (!state.analysis || state.analysis.summary.fluorescence) return;
+  const rect = canvas.getBoundingClientRect();
+  const { x, y } = screenToImage(e.clientX - rect.left, e.clientY - rect.top);
+  const cell = findCellNear(x, y);
+  if (!cell || whyCell?.id === cell.id) return;
+  endDrag();
+  showWhy(cell);
+}
+
+function showWhy(cell) {
+  whyCell = { id: cell.id };
+  state.hoverCellId = cell.id;
+  $("#cellTooltip").classList.add("hidden");
+  const { params, calibration: cal } = state.analysis;
+  const num = (v, digits) => (cell.is_added || !Number.isFinite(v) ? "--" : v.toFixed(digits));
+  const row = (label, value, note = "") => `<div class="kv-row"><span>${label}</span><span class="mono">${value}${note && ` <small>${note}</small>`}</span></div>`;
+  const flips = canFlip(), cut = params.blue_lab_b_threshold;
+  const how = cell.is_added ? "Added by hand" : cell.is_manual ? "Changed by hand" : `${Math.round(cell.confidence * 100)}% confident`;
+  const el = $("#cellWhyPopover");
+  el.innerHTML = `
+    <div class="why-head"><strong>${flips ? `<span class="dot ${cell.is_live ? "live" : "dead"}"></span>` : ""}${cellStatus(cell)} #${cell.id}</strong><span class="muted">${how}</span></div>
+    ${cell.is_included ? "" : `<p class="why-note">Not counted: outside the counted squares.</p>`}
+    <div class="kv-list">
+      ${row("Diameter", `${cell.diameter_um.toFixed(1)} µm`, cal.scale_estimated ? "est" : "")}
+      ${row("Blue stain (b*)", num(cell.lab_b, 1), Number.isFinite(cut) ? `blue ≤ ${cut}` : "")}
+      ${row("Core contrast", num(cell.core_contrast, 2))}
+      ${row("Split from a clump", cell.was_clump_split ? "Yes" : "No")}
+    </div>
+    <div class="why-actions">
+      ${flips ? `<button class="btn btn-secondary" data-why="flip" type="button">Flip to ${cell.is_live ? "dead" : "live"}</button>` : ""}
+      <button class="btn btn-secondary" data-why="remove" type="button">Remove</button>
+      <button class="btn btn-ghost" data-why="close" type="button">Close</button>
+    </div>`;
+  el.classList.remove("hidden");
+  draw(); // also puts it next to the cell
+  el.focus({ preventScroll: true });
+}
+
+const isPhoneLayout = window.matchMedia("(max-width: 900px)");
+
+/** Keep the details beside their cell while the photo is moved or zoomed. On a phone they dock clear of it, below or above. */
+function placeWhy() {
+  if (!whyCell) return;
+  const cell = state.analysis?.cells.find((c) => c.id === whyCell.id);
+  if (!cell) {
+    hideWhy();
+    return;
+  }
+  const el = $("#cellWhyPopover"), rect = canvas.getBoundingClientRect();
+  const x = rect.left + state.panX + cell.x * state.zoom, y = rect.top + state.panY + cell.y * state.zoom;
+  const gap = cell.radius_px * state.zoom + 12;
+  const { offsetWidth: w, offsetHeight: h } = el;
+  if (isPhoneLayout.matches) {
+    const below = window.innerHeight - $(".save-bar").offsetHeight - h - 8;
+    el.style.left = `${(window.innerWidth - w) / 2}px`;
+    el.style.top = `${y + gap <= below ? below : 8}px`;
+    return;
+  }
+  const stage = $("#canvasViewport").getBoundingClientRect();
+  const left = x + gap + w <= stage.right - 8 ? x + gap : x - gap - w;
+  el.style.left = `${Math.max(stage.left + 8, Math.min(stage.right - w - 8, left))}px`;
+  el.style.top = `${Math.max(stage.top + 8, Math.min(stage.bottom - h - 8, y - h / 2))}px`;
+}
+
+function hideWhy() {
+  if (!whyCell) return;
+  whyCell = null;
+  state.hoverCellId = null;
+  $("#cellWhyPopover").classList.add("hidden");
+  draw();
+}
+
+function onWhyClick(e) {
+  const action = e.target.closest("[data-why]")?.dataset.why;
+  const cell = whyCell && state.analysis?.cells.find((c) => c.id === whyCell.id);
+  if (!action) return;
+  hideWhy();
+  if (!cell || action === "close") return;
+  if (action === "flip") flipCell(cell);
+  else {
+    pushUndo();
+    state.analysis.cells = state.analysis.cells.filter((c) => c !== cell);
+    recomputeCounts();
+  }
+}
+
 function pointInPolygon(x, y, poly) {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -2731,6 +3598,7 @@ function pointInPolygon(x, y, poly) {
 /* ---------- IndexedDB History & Offline Exports ---------- */
 
 async function saveCurrentSample() {
+  if (activeResult()?.isPooled) return savePool();
   if (!state.analysis) return false;
   if (state.mode === "fluorescence" && state.baseCanvas) {
     // Save the composite as it looks now, with the current channels and opacity.
@@ -2809,30 +3677,40 @@ async function saveAnalysis({ name, base, result, meta }) {
   return { id, created_at };
 }
 
-/** Auto-saved photos are replaced on save; everything else is saved as a new record. */
+/** Auto-saved photos and saved pools are replaced on save; everything else is saved as a new record. */
 function renderSaveButton() {
+  const r = activeResult();
+  const { saved, dirty } = state.savedPool ? { saved: true, dirty: false } : r?.isPooled ? pool : state;
   const btn = $("#saveSampleBtn");
-  btn.textContent = !state.saved ? "Save" : state.dirty ? "Update" : "Saved";
-  btn.disabled = !state.analysis || (!!state.saved && !state.dirty);
-  const copyBtn = $("#copySummaryBtn");
-  if (copyBtn) copyBtn.disabled = !state.analysis;
-  const shareBtn = $("#shareSummaryBtn");
-  if (shareBtn) shareBtn.disabled = !state.analysis;
+  btn.textContent = saved ? (dirty ? "Update" : "Saved") : r?.isPooled ? "Save mean" : "Save";
+  btn.disabled = !r || (!!saved && !dirty);
+  ["#recipeJumpBtn", "#copySummaryBtn", "#shareSummaryBtn", "#exportMenuBtn"].forEach((id) => ($(id).disabled = !r));
 }
 
+/** What must be said along with a number that cannot be trusted, for one result: "est", "not resolved", "blurry", or "". */
+function doubtOf(r) {
+  const { warning_codes: codes } = resolveVerdict(r);
+  if (codes.includes("CROWDING_SATURATED")) return "not resolved";
+  if (r.summary.fluorescence) return "";
+  return codes.includes("SCALE_ESTIMATED") ? "est" : codes.includes("FOCUS_FAIL") ? "blurry" : "";
+}
+const DOUBT_NOTES = { est: "estimated concentration: grid not found", "not resolved": "cells not resolved: the count reads low", blurry: "image blurry: do not rely on the count" };
+
 async function copySummaryRow() {
-  if (!state.analysis) return;
-  const s = state.analysis.summary;
+  const r = activeResult();
+  if (!r) return;
+  const s = r.summary;
   const f = s.fluorescence;
-  const viability = f ? null : viabilityOf(s);
+  const viability = viabilityFor(r);
   const hasConc = !f || f.scale_known;
   const hasSplit = viability !== null || (!f && s.included_total === 0);
-  const est = !f && state.analysis.calibration?.scale_estimated === true ? " (est)" : "";
+  const doubt = doubtOf(r), flag = doubt && ` (${doubt})`;
+  const done = `Copied${r.isPooled ? ` the mean of ${s.replicate_count}` : " to clipboard"}${doubt && `. Note: ${DOUBT_NOTES[doubt]}`}`;
   // Spreadsheets run text that starts like a formula.
-  const name = ($("#sampleNameInput").value.trim() || "Untitled").replace(/[\t\r\n]+/g, " ").replace(/^(?=[=+\-@])/, "'");
+  const name = (activeName(r) || "Untitled").replace(/[\t\r\n]+/g, " ").replace(/^(?=[=+\-@])/, "'");
   const row = [
     name,
-    hasConc ? `${Math.round(s.concentration_per_ml || 0)}${est}` : "",
+    hasConc ? `${Math.round(s.concentration_per_ml || 0)}${flag}` : "",
     viability === null ? "" : viability.toFixed(1),
     hasSplit ? s.included_live : "",
     hasSplit ? s.included_dead : "",
@@ -2846,7 +3724,7 @@ async function copySummaryRow() {
     } else {
       throw new Error("no clipboard");
     }
-    toast(est ? "Copied. The concentration is an estimate: grid not found" : "Copied to clipboard");
+    toast(done);
   } catch {
     try {
       const ta = document.createElement("textarea");
@@ -2857,7 +3735,7 @@ async function copySummaryRow() {
       ta.select();
       document.execCommand("copy");
       ta.remove();
-      toast(est ? "Copied. The concentration is an estimate: grid not found" : "Copied to clipboard");
+      toast(done);
     } catch {
       toast("Copy is blocked in this browser");
     }
@@ -2926,7 +3804,7 @@ function renderBatch() {
   $("#nextNumInput").value = padNumber(batch.next);
   const next = $("#sampleNameInput");
   // Before the first photo, the title shows the name it will get.
-  if (batch.on && !state.analysis && autoName() && document.activeElement !== next) next.value = autoName();
+  if (batch.on && !state.analysis && !state.savedPool && autoName() && document.activeElement !== next) next.value = autoName();
   renderCameraControls();
 }
 
@@ -2942,7 +3820,12 @@ function bindBatchEvents() {
   $("#nextNumInput").addEventListener("change", (e) => setNextNumber(parseInt(e.target.value, 10) || batch.next));
   $("#resetNumBtn").addEventListener("click", () => setNextNumber(1));
   $("#sampleNameInput").addEventListener("input", (e) => {
-    if (!batch.on || state.analysis) return;
+    const square = openSquareItem();
+    if (square) {
+      square.name = e.target.value.trim() || "Untitled";
+      storePool();
+    }
+    if (!batch.on || state.analysis || state.savedPool) return;
     const { prefix, number } = splitCounter(e.target.value);
     batch.prefix = prefix;
     if (number) batch.next = number;
@@ -2960,7 +3843,59 @@ function bindBatchEvents() {
 
 // Kept for the browser session, because phones may reload the page after taking a photo.
 const POOL_KEY = "cytocount-pool";
-const pool = { on: false, items: [], ...readStored("sessionStorage", POOL_KEY) };
+const MAX_POOL_PHOTOS = 16; // more full-size photos than this may not fit in the memory of a phone
+
+/**
+ * The squares of one sample. Each item keeps its photo and its cells, so it can be opened and edited again:
+ * { id, name, base, analysis, scale, frameScale, isDuplicate, duplicateOf, view, fingerprint, thumbnail_b64 }, plus the
+ * `summary`, `quality`, `calibration`, and `params` that pooling reads. After a page reload only those are left.
+ */
+const pool = {
+  on: false, items: [],
+  allowSaturated: false, // the user pooled a photo whose cells were not resolved
+  saved: null,           // { id, created_at, notes } of the History record of this pool. The next photo then starts a new one
+  dirty: false,          // changed since it was saved
+  extend: false,         // the next photo joins the pool although it was saved
+  carry: null,           // scale set by hand on one square, for squares where no grid is found
+  waitingId: null,       // photo that joins the pool once its scale is set
+  retakeId: null,        // square that the next photo replaces
+  ...readStored("sessionStorage", POOL_KEY),
+};
+pool.items = pool.items.filter((item) => item.quality && item.params); // older versions kept less
+state.pool = pool.items;
+
+const poolOptions = () => ({ allowSaturatedOverride: pool.allowSaturated });
+
+function storePool() {
+  const items = pool.items.map(({ base, analysis, view, ...item }) => item);
+  writeStored("sessionStorage", POOL_KEY, { ...pool, items, waitingId: null, retakeId: null });
+}
+
+/** The square that is open, or undefined. */
+const openSquareItem = () => (state.recordStash || state.mode !== "brightfield" ? undefined : pool.items.find((x) => x.id === state.photoId));
+
+let squareNumbers = new Map(); // id -> number, as in the warnings of the pool. Squares that cannot be used have none
+
+function squareLabel(id) {
+  return squareNumbers.has(id) ? `sq #${squareNumbers.get(id)}` : "an earlier square";
+}
+
+/** What pooling reads from a count. The quality is settled first, so a scale set by hand since is taken into account. */
+function poolEntry(result) {
+  const { per_square, ...summary } = result.summary;
+  const { calibration: cal, params } = result;
+  const eq = effectiveQuality(result);
+  return {
+    analysis: result,
+    summary: { ...summary, warning_codes: summary.warning_codes?.filter((code) => !code.startsWith("SCALE_") || eq.warning_codes.includes(code)) },
+    quality: { ...result.quality, qc_status: eq.status, warnings: eq.warnings, warning_codes: eq.warning_codes },
+    calibration: { px_per_micron: cal.px_per_micron ?? null, scale_estimated: eq.scaleEstimated, scale_ambiguous: eq.ambiguous, known_scale: true },
+    params: {
+      custom_depth_mm: params.custom_depth_mm ?? null, cell_profile: params.cell_profile ?? "cell_line",
+      viability_applicable: params.viability_applicable, min_focus_score: params.min_focus_score,
+    },
+  };
+}
 
 /**
  * Where the cells of a photo lie, for spotting the same square photographed twice. Different squares of one
@@ -2974,165 +3909,375 @@ function fingerprintOf({ cells, calibration }) {
   }
 }
 
-function findDuplicateWarnings(items) {
-  const { compareConstellations } = benchAssist;
-  if (typeof compareConstellations !== "function") return [];
-  const isRepeat = (a, b) => {
-    try {
-      return !!a && !!b && !!compareConstellations(a, b)?.isDuplicate;
-    } catch {
-      return false;
-    }
-  };
-  const warns = [];
-  items.forEach((item, j) => {
-    const i = items.findIndex((other, k) => k < j && isRepeat(other.fingerprint, item.fingerprint));
-    if (i >= 0) warns.push(`Photo #${j + 1} shows the same cells as photo #${i + 1}. Remove one of them.`);
-  });
-  return warns;
+function isRepeat(a, b) {
+  try {
+    return !!a && !!b && !!benchAssist.compareConstellations?.(a, b)?.isDuplicate;
+  } catch {
+    return false;
+  }
 }
 
-function putInPool({ id, name, base, result }) {
-  const blocker = poolBlocker({ analysis: result });
+/** Mark squares that show the same cells as an earlier one. They stay in the pool, but count for nothing. */
+function flagDuplicates(items, options) {
+  const originals = [];
+  for (const item of items) {
+    const first = originals.find((other) => isRepeat(other.fingerprint, item.fingerprint));
+    item.isDuplicate = !!first;
+    item.duplicateOf = first?.id ?? null;
+    if (!first && !poolBlocker(item, options)) originals.push(item);
+  }
+  return items;
+}
+
+/** The open photo in the form that putInPool takes. */
+const openPhoto = () => ({
+  id: state.photoId, name: $("#sampleNameInput").value.trim() || "Untitled", base: state.baseCanvas, result: state.analysis,
+  frameScale: state.frameScale, scale: scaleSettings(state.params), from: $("#nextPhotoBtn").dataset.from || "file", source: state.photoFrom,
+});
+
+/** Add a square, or replace the one being retaken. Returns whether it was added. */
+function putInPool({ id, name, base, result, frameScale = null, scale, from = "file", source = "file" }) {
+  const blocker = poolBlocker({ analysis: result }, poolOptions());
   if (blocker) {
     toast(blocker, { ms: 5000 });
     return false;
   }
-  const { per_square, ...summary } = result.summary;
-  const item = {
-    id, name, summary,
-    calibration: {
-      scale_estimated: Boolean(result.calibration?.scale_estimated),
-      scale_ambiguous: effectiveQuality(result).ambiguous,
-      px_per_micron: result.calibration?.px_per_micron ?? null,
-    },
-    fingerprint: fingerprintOf(result),
-    params: { custom_depth_mm: result.params.custom_depth_mm ?? null },
-    thumbnail_b64: makeThumbnailB64(base, 160),
-  };
-  const at = pool.items.findIndex((x) => x.id === id);
-  if (at >= 0) pool.items[at] = item;
-  else {
-    pool.items.push(item);
-    $("#poolCard").open = true;
+  let at = pool.items.findIndex((x) => x.id === id);
+  if (at < 0 && pool.retakeId) {
+    at = pool.items.findIndex((x) => x.id === pool.retakeId);
+    if (at >= 0) toast(`Replaced ${squareLabel(pool.retakeId)}`);
+    if (pool.carry?.manualScaleFrom === pool.retakeId) pool.carry = null;
   }
+  if (at < 0 && pool.saved && !pool.extend) startNextPool();
+  const item = { id, name, base, frameScale, scale, from, source, fingerprint: fingerprintOf(result), thumbnail_b64: makeThumbnailB64(base, 160), ...poolEntry(result) };
+  if (at >= 0) pool.items[at] = item;
+  else pool.items.push(item);
+  pool.items.slice(0, -MAX_POOL_PHOTOS).forEach((x) => { if (x.id !== state.photoId) x.base = null; });
+  Object.assign(pool, { waitingId: null, retakeId: null });
+  $("#poolCard").open = true;
+  updateCarry();
   changePool();
   announcePool();
   return true;
 }
 
-let duplicateWarnings = null; // compared once per change of the pool, not on every edit of the open photo
-
-function changePool() {
-  duplicateWarnings = null;
-  writeStored("sessionStorage", POOL_KEY, pool);
-  renderPool();
+/** The saved pool is done. Notes typed for it do not belong to the next sample. */
+function startNextPool() {
+  if (pool.dirty) savePool({ isQuiet: true });
+  if (!state.recordStash && $("#notesInput").value.trim() === pool.saved.notes) {
+    $("#notesInput").value = "";
+    fillSplit(null);
+  }
+  emptyPool();
+  toast("The last pool is saved. Started a new one.", { ms: 4000 });
 }
 
-const countKey = (s) => [s.included_live, s.included_dead, s.included_total, s.concentration_per_ml].join();
+function emptyPool() {
+  Object.assign(pool, { items: [], allowSaturated: false, saved: null, dirty: false, extend: false, carry: null, waitingId: null, retakeId: null });
+}
+
+/** Squares were added, removed, or counted again. */
+function changePool() {
+  flagDuplicates(pool.items, poolOptions());
+  state.pool = pool.items;
+  if (pool.saved) pool.dirty = true;
+  storePool();
+  showResult();
+}
+
+/** Show the active result after something other than the open photo changed. */
+function showResult() {
+  renderInspector();
+  renderSaveButton();
+  updateSeeding();
+  renderGuidedProgress();
+}
+
+function removeFromPool(id) {
+  const at = pool.items.findIndex((x) => x.id === id);
+  if (at < 0) return;
+  const [item] = pool.items.splice(at, 1);
+  if (pool.carry?.manualScaleFrom === id) pool.carry = null;
+  if (!pool.items.length) emptyPool();
+  changePool();
+  toast(`Removed ${item.name} from the pool`, {
+    ms: 5000, action: "Undo",
+    onAction: () => {
+      if (pool.items.some((x) => x.id === id)) return;
+      pool.items.splice(at, 0, item);
+      changePool();
+    },
+  });
+}
+
+function clearPool() {
+  if (!pool.items.length) return;
+  const before = { ...pool };
+  emptyPool();
+  changePool();
+  toast("Pool cleared", {
+    ms: 5000, action: "Undo",
+    onAction: () => {
+      if (pool.items.length) return;
+      const { on, ...kept } = before;
+      Object.assign(pool, kept);
+      changePool();
+    },
+  });
+}
+
+/** What the open square loses when another photo takes its place, except its count, which the pool keeps up to date. */
+function keepSquareView() {
+  const item = pool.items.find((x) => x.id === state.photoId);
+  if (!item || state.mode !== "brightfield") return;
+  const { undoStack, redoStack, manualGridOverride, saved, dirty } = state;
+  Object.assign(item, { view: { undoStack, redoStack, manualGridOverride, saved, dirty }, name: $("#sampleNameInput").value.trim() || item.name });
+}
+
+/** Open a square of the pool with its cells, scale, and undo steps. Returns whether it is open. */
+function openSquare(item) {
+  if (item === openSquareItem() && !state.savedPool) return true;
+  if (photosRunning || isOpen("#analyzingOverlay")) {
+    toast("Still counting");
+    return false;
+  }
+  if (!item.base || !item.analysis) {
+    toast(`The photo of ${squareLabel(item.id)} is no longer in memory. Its count is still in the mean.`, { ms: 5000 });
+    return false;
+  }
+  const meta = state.recordStash?.meta;
+  releaseRecord();
+  if (meta) fillMeta(meta); // the notes typed for this pool
+  ++viewJob;
+  keepSquareView();
+  const { view, analysis } = item;
+  const { calibration: cal, params } = analysis;
+  Object.assign(state.params, item.scale);
+  if (!cal.is_partial_grid && SQUARE_DEFAULTS[cal.grid_mode] && params.selected_squares) state.squares[cal.grid_mode] = [...params.selected_squares];
+  showPhoto({ ...item, result: analysis, saved: view?.saved ?? null });
+  if (view) {
+    Object.assign(state, { undoStack: view.undoStack, redoStack: view.redoStack, manualGridOverride: view.manualGridOverride, dirty: view.dirty });
+    updateUndoButtons();
+    renderGridAlignControls();
+    renderSaveButton();
+  }
+  return true;
+}
+
+/** The open photo changed. If it is a square of the pool, the square and the mean change with it. */
+function syncOpenSquare({ recounted = false } = {}) {
+  updateCarry();
+  const item = openSquareItem();
+  if (!item) return;
+  const before = countKey(item.summary);
+  if (recounted && item.analysis !== state.analysis) item.fingerprint = fingerprintOf(state.analysis);
+  Object.assign(item, poolEntry(state.analysis), { scale: scaleSettings(state.params), frameScale: state.frameScale });
+  if (recounted) flagDuplicates(pool.items, poolOptions());
+  if (pool.saved && countKey(item.summary) !== before) pool.dirty = true;
+  storePool();
+}
+
+const countKey = (s) => [s.included_live, s.included_dead, s.included_total, s.concentration_per_ml, s.concentration_ci95_high].join();
+
+/** A scale measured on a square of the pool is good for the next ones, as long as the zoom stays the same. */
+function updateCarry() {
+  if (state.mode !== "brightfield" || state.recordStash || !state.analysis) return;
+  const scale = scaleSettings(state.params), { manualScaleSource: source } = scale;
+  if (source === "two_tap" || source === "grid_drag") {
+    if (pool.on || openSquareItem()) pool.carry = { ...scale, manualScaleFrom: state.photoId };
+  } else if (source !== "carried" && pool.carry?.manualScaleFrom === state.photoId) pool.carry = null;
+}
+
+/** Dilution, chamber, and depth belong to the sample, so all squares of the pool change with them. */
+function recomputeSample() {
+  if (state.mode === "brightfield" && !state.recordStash) {
+    for (const item of pool.items) if (item.id !== state.photoId) resummarizeSquare(item, chamberSettings());
+    if (pool.saved) pool.dirty = true;
+    storePool();
+  }
+  if (state.analysis) recomputeCounts();
+  else showResult();
+}
+
+function resummarizeSquare(item, chamber) {
+  const { analysis } = item;
+  if (analysis) {
+    analysis.params = { ...analysis.params, ...chamber, ...(analysis.calibration.chamber_lock && COUNTESS_CHAMBER) };
+    analysis.summary = summarizeCounts(analysis.cells, analysis.calibration, analysis.params, analysis.image_width, analysis.image_height);
+    Object.assign(item, poolEntry(analysis));
+    return;
+  }
+  // The cells are gone after a page reload, but a concentration only scales with dilution and depth.
+  const s = item.summary, depth = chamberDepth(chamber.chamber_type, chamber.custom_depth_mm) ?? 0.1;
+  const k = (chamber.dilution_factor / s.dilution_factor) * ((s.chamber_depth_mm || 0.1) / depth);
+  for (const key of ["concentration_per_ml", "concentration_ci95_low", "concentration_ci95_high"]) if (Number.isFinite(s[key])) s[key] *= k;
+  Object.assign(s, chamber, { chamber_depth_mm: depth });
+  item.params.custom_depth_mm = chamber.custom_depth_mm;
+}
 
 function renderPool() {
-  $("#poolToggle").checked = pool.on;
-  $("#cameraPoolToggle").checked = pool.on;
-  const n = pool.items.length;
-  const p = poolReplicateRecords(pool.items);
-  duplicateWarnings ??= findDuplicateWarnings(pool.items);
-  const allPoolWarnings = [...(p?.warnings || []), ...duplicateWarnings];
+  $("#poolToggle").checked = $("#cameraPoolToggle").checked = pool.on;
+  const { items } = pool, n = items.length;
+  const p = poolReplicateRecords(items, poolOptions());
+  const byItem = new Map((p?.replicates || []).map((r, i) => [r.record_index, { ...r, number: i + 1 }]));
+  squareNumbers = new Map([...byItem].map(([index, { number }]) => [items[index].id, number]));
+  const warnings = p?.warnings || [];
   $("#poolCount").textContent = n;
-  $("#poolCount").classList.toggle("warn", !!allPoolWarnings.length);
+  $("#poolCount").classList.toggle("warn", !!warnings.length);
   $("#poolBody").classList.toggle("hidden", !n);
-  $("#savePoolBtn").classList.toggle("hidden", n < 2);
   $("#clearPoolBtn").classList.toggle("hidden", !n);
+  const isUsable = p?.summary.replicate_count >= 2;
+  $("#savePoolBtn").classList.toggle("hidden", !isUsable);
+  $("#savePoolBtn").textContent = !pool.saved ? "Save pooled" : pool.dirty ? "Update pooled" : "Saved";
+  $("#savePoolBtn").disabled = !!pool.saved && !pool.dirty;
 
+  const s = state.savedPool ? null : state.analysis?.summary;
+  const blocker = s ? poolBlocker({ analysis: state.analysis }, poolOptions()) : "";
+  const isIn = !!openSquareItem();
   const add = $("#addPoolBtn");
-  const s = state.analysis?.summary;
-  const currentBlocker = state.analysis ? poolBlocker({ analysis: state.analysis }) : "";
-  const mine = pool.items.find((x) => x.id === state.photoId);
-  const changed = mine && s && countKey(mine.summary) !== countKey(s);
-  add.textContent = !mine ? "Add to pool" : changed ? "Update in pool" : "In pool";
-  add.title = currentBlocker || "";
-  add.disabled = !s || !!s.fluorescence || Boolean(currentBlocker) || (!!mine && !changed);
-  if (!p) return;
+  add.textContent = isIn ? "In pool" : "Add to pool";
+  add.title = blocker;
+  add.disabled = !s || !!s.fluorescence || !!blocker || isIn;
+  $("#poolAnywayBtn").classList.toggle("hidden", blocker !== SATURATED_POOL_BLOCKER || isIn);
 
-  const chips = $("#poolChips");
-  chips.innerHTML = replicateChips(p.replicates, true);
-  chips.querySelectorAll("button").forEach((b, i) =>
-    b.addEventListener("click", () => { pool.items.splice(i, 1); changePool(); })
-  );
+  const isActive = !state.savedPool && (isIn || !state.analysis) && !state.recordStash;
+  $("#poolStrip").classList.toggle("hidden", !n);
+  $("#poolStrip").classList.toggle("is-aside", !isActive);
+  $("#poolStripLabel").textContent = isActive ? "Squares" : "Pool, not in this count";
+  $("#poolChips").innerHTML = items.map((item, i) => poolChip(item, byItem.get(i))).join("");
+  if (!p) return;
   $("#poolMean").textContent = `${formatSci(p.summary.concentration_per_ml)} /mL`;
   $("#poolCV").textContent = percentOr(p.summary.between_photo_cv_percent);
-  $("#poolViab").textContent = percentOr(viabilityOf(p.summary), "N/A");
-  $("#poolWarnings").innerHTML = allPoolWarnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+  $("#poolViab").textContent = percentOr(viabilityOf(p.summary, p.quality), "N/A");
+  $("#poolWarnings").innerHTML = warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("");
+}
+
+/** A square of the pool: tap it to open its photo, or × to remove it. `rep` is missing when it cannot be used. */
+function poolChip(item, rep) {
+  const isCurrent = item === openSquareItem() && !state.savedPool;
+  const why = !rep ? poolBlocker(item, poolOptions()) : rep.is_duplicate ? "Repeats another photo, not counted" : rep.is_outlier ? "Differs from the rest" : "";
+  const label = rep ? `#${rep.number} · ${rep.total}${rep.is_duplicate ? " repeat" : ""}` : `! · ${item.summary.included_total}`;
+  const name = escapeHtml(`${item.name}${why && `. ${why}`}`);
+  return `<span class="pool-chip mono ${!rep || rep.is_outlier || rep.is_duplicate ? "outlier" : ""} ${isCurrent ? "is-open" : ""}">
+    <button class="pool-chip-open" data-pool-open="${item.id}" type="button" title="${name}" aria-label="Open ${name}" aria-pressed="${isCurrent}">${label}</button>
+    <button class="pool-chip-remove" data-pool-remove="${item.id}" type="button" aria-label="Remove ${name}">×</button>
+  </span>`;
 }
 
 const percentOr = (v, none = "--") => (v === null || v === undefined ? none : `${v.toFixed(1)}%`);
 
-const replicateChips = (reps, removable = false) =>
-  reps.map((r, i) =>
-    `<span class="pool-chip mono ${r.is_outlier ? "outlier" : ""} ${removable ? "" : "static"}" title="${escapeHtml(r.name)}">#${i + 1} · ${r.total}${removable ? `<button aria-label="Remove #${i + 1}">×</button>` : ""}</span>`
-  ).join("");
+const replicateChips = (reps) =>
+  reps.map((r, i) => `<span class="pool-chip static mono ${r.is_outlier || r.is_duplicate ? "outlier" : ""}" title="${escapeHtml(r.name)}">#${i + 1} · ${r.total}${r.is_duplicate ? " repeat" : ""}</span>`).join("");
 
-async function savePooled(records, meta) {
-  const { summary, replicates } = poolReplicateRecords(records);
-  const name = pooledName(records);
+/** Save the mean of some photos as one record. `meta` with the id of an earlier save replaces that one. */
+async function savePooled(records, meta, options) {
+  const p = poolReplicateRecords(records, options);
+  const used = p.replicates.filter((r) => !r.is_duplicate).map((r) => records[r.record_index]);
+  const { summary, quality, replicates, calibration, params } = asPooledResult(p, used);
+  const name = pooledName(used);
   stampSplit({ summary }, meta.split_ratio);
-  await saveSampleRecord({
+  const { id, created_at } = await saveSampleRecord({
     ...meta,
     name,
     notes: [meta.notes, replicateNotes(replicates)].filter(Boolean).join("\n"),
     is_pooled: true,
     replicates,
-    thumbnail_b64: records[0].thumbnail_b64,
-    analysis: {
-      image_width: 0, image_height: 0, cells: [], calibration: null, quality: null,
-      summary, params: { custom_depth_mm: summary.custom_depth_mm },
-    },
+    thumbnail_b64: used[0].thumbnail_b64,
+    analysis: { image_width: 0, image_height: 0, cells: [], calibration, quality, summary, params },
   });
   refreshHistoryCount();
-  return name;
+  return { id, created_at, name };
+}
+
+let poolSaving = false;
+
+/** Save the open pool, or replace its record. It stays open, so its volumes can still be read. */
+async function savePool({ isQuiet = false } = {}) {
+  if (poolSaving || (!isQuiet && !pooledResult())) return false;
+  poolSaving = true;
+  const { items, saved } = pool;
+  const meta = sessionMeta();
+  const notes = saved && isQuiet ? saved.notes : meta.notes;
+  try {
+    const { id, created_at, name } = await savePooled(items, { ...saved, ...meta, notes }, poolOptions());
+    if (pool.items === items) {
+      Object.assign(pool, { saved: { id, created_at, notes }, dirty: false, extend: false });
+      storePool();
+      showResult();
+    }
+    toast(saved ? `Updated ${name}` : `Saved ${name}`);
+    return true;
+  } catch (err) {
+    toast(`Save error: ${err.message}`);
+    return false;
+  } finally {
+    poolSaving = false;
+  }
+}
+
+function setPooling(on) {
+  pool.on = on;
+  if (on) $("#poolCard").open = true;
+  storePool();
+  renderPool();
+  renderCameraControls();
 }
 
 function bindPoolEvents() {
-  ["#poolToggle", "#cameraPoolToggle"].forEach((id) =>
-    $(id).addEventListener("change", (e) => {
-      pool.on = e.target.checked;
-      if (pool.on) $("#poolCard").open = true;
-      changePool();
-      renderCameraControls();
-    })
-  );
-  $("#addPoolBtn").addEventListener("click", () =>
-    putInPool({ id: state.photoId, name: $("#sampleNameInput").value.trim() || "Untitled", base: state.baseCanvas, result: state.analysis })
-  );
-  $("#clearPoolBtn").addEventListener("click", () => { pool.items = []; changePool(); });
-  $("#savePoolBtn").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    try {
-      const items = [...pool.items];
-      const name = await savePooled(items, sessionMeta());
-      // Start empty for the next sample, but keep photos added while saving.
-      pool.items = pool.items.filter((x) => !items.includes(x));
-      changePool();
-      // Saved with this pool, so the next count starts without them.
-      if (state.recordStash) Object.assign(state.recordStash.meta, { notes: "", split_ratio: null });
-      else if (!state.saved) {
-        $("#notesInput").value = "";
-        fillSplit(null);
-      }
-      toast(`Saved ${name}`);
-    } catch (err) {
-      toast(`Save error: ${err.message}`);
-    } finally {
-      btn.disabled = false;
-    }
+  ["#poolToggle", "#cameraPoolToggle"].forEach((id) => $(id).addEventListener("change", (e) => setPooling(e.target.checked)));
+  $("#addPoolBtn").addEventListener("click", () => putInPool(openPhoto()));
+  $("#poolAnywayBtn").addEventListener("click", () => {
+    pool.allowSaturated = true;
+    putInPool(openPhoto());
   });
+  $("#poolChips").addEventListener("click", (e) => {
+    const { poolOpen, poolRemove } = e.target.closest("button")?.dataset ?? {};
+    if (poolRemove) removeFromPool(poolRemove);
+    else if (poolOpen) openSquare(pool.items.find((x) => x.id === poolOpen));
+  });
+  $("#clearPoolBtn").addEventListener("click", clearPool);
+  $("#savePoolBtn").addEventListener("click", () => savePool());
   $$("[data-squares]").forEach((b) => b.addEventListener("click", () => setSquares(quickSquares(b))));
+}
+
+/* ---------- Guided Count of Four Squares ---------- */
+
+/** One switch for a whole count: photos are pooled, and the camera stays open between them. */
+const isGuided = () => pool.on && batch.keepOpen;
+
+function setGuided(on) {
+  batch.keepOpen = on;
+  storeBatch();
+  setPooling(on);
+  renderBatch();
+}
+
+/** How far the count is, in squares and cells. A saved pool is done, so the next count starts from nothing. */
+function guidedProgress() {
+  const items = pool.saved && !pool.extend ? [] : pool.items.filter((item) => !poolBlocker(item, poolOptions()));
+  return computeGuidedProgress(items.map(({ summary: s, isDuplicate }) => ({
+    isDuplicate, included_total: s.included_total,
+    // Small squares are part of one 1 mm square. Only a full grid shows several of those.
+    squares_counted: s.grid_mode === "full_grid_3mm" && !s.is_partial_grid ? s.squares_counted : 1,
+  })));
+}
+
+function renderGuidedProgress() {
+  const on = isGuided();
+  const { prompt, isReady, duplicateEntries, uniqueSquares } = guidedProgress();
+  const text = pool.saved && !pool.extend ? "Saved. The next photo starts a new pool." : `${pretty(prompt)}${duplicateEntries ? ` · ${duplicateEntries} repeat not counted` : ""}`;
+  $("#guidedBtn").classList.toggle("active", on);
+  $("#guidedBtn").setAttribute("aria-pressed", String(on));
+  $("#guidedProgress").textContent = pool.on ? text : "Pools four squares into one count";
+  $("#guidedProgress").classList.toggle("is-ready", pool.on && isReady);
+  $("#guidedRestartBtn").classList.toggle("hidden", !pool.on || !uniqueSquares);
+  $("#poolProgress").classList.toggle("hidden", !pool.on);
+  $("#poolProgress").textContent = text;
 }
 
 /* ---------- History ---------- */
 
-const history = { items: [], selected: new Set(), open: new Set(), poolOpen: false, poolToken: 0, fingerprints: new Map() };
+const history = { items: [], selected: new Set(), poolOpen: false, allowSaturated: false, poolToken: 0, fingerprints: new Map() };
 const pendingDeletes = new Map(); // id -> commits the delete; still in the database until the Undo toast is gone
 const UNDO_MS = 5000;
 let historyTrigger = null;
@@ -3216,7 +4361,10 @@ function deleteWithUndo(item) {
   // The open photo can be saved again, and must not update a record that is about to go.
   const linked = [state, ...Object.values(parkedSessions)].filter((s) => s?.saved?.id === item.id).map((s) => [s, s.saved, s.photoId]);
   for (const [s] of linked) s.saved = null;
+  const poolSaved = pool.saved?.id === item.id ? pool.saved : null;
+  if (poolSaved) pool.saved = null;
   renderSaveButton();
+  renderPool();
 
   const commit = async () => {
     clearTimeout(timer);
@@ -3243,7 +4391,9 @@ function deleteWithUndo(item) {
       clearTimeout(timer);
       if (!pendingDeletes.delete(item.id)) return;
       for (const [s, saved, photoId] of linked) if (!s.saved && s.photoId === photoId) s.saved = saved;
+      if (poolSaved && !pool.saved && pool.items.length) pool.saved = poolSaved;
       renderSaveButton();
+      renderPool();
       loadHistory();
     },
   });
@@ -3315,15 +4465,20 @@ function renderHistoryGrowth(items) {
   $("#growthSvgWrap").innerHTML = renderGrowthSparklineSVG(activeSeries, { width: 336, height: 136, theme });
 }
 
+function safeDataImageUrl(val) {
+  return typeof val === "string" && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(val) ? val : "";
+}
+
 function historyRow(item) {
   const row = document.createElement("div");
   row.className = `history-item ${item.is_pooled ? "is-pooled" : ""}`;
   const dt = item.created_at ? new Date(item.created_at).toLocaleString() : "No date";
   const s = item.analysis.summary;
   const pooledLine = item.is_pooled ? `<div class="history-stats">Pooled ${s.replicate_count} photos · CV ${percentOr(s.between_photo_cv_percent)}</div>` : "";
+  const safeThumb = safeDataImageUrl(item.thumbnail_b64);
   row.innerHTML = `
     <label class="history-check-hit"><input class="history-check" type="checkbox" ${history.selected.has(item.id) ? "checked" : ""} aria-label="Select ${escapeHtml(item.name)}" /></label>
-    ${item.thumbnail_b64 ? `<img class="history-thumb" src="${item.thumbnail_b64}" alt="" />` : `<div class="history-thumb"></div>`}
+    ${safeThumb ? `<img class="history-thumb" src="${escapeHtml(safeThumb)}" alt="" />` : `<div class="history-thumb"></div>`}
     <div class="history-meta">
       <div class="history-name">${escapeHtml(item.name)}</div>
       <div class="history-stats mono">${historyStats(item)}</div>
@@ -3331,7 +4486,6 @@ function historyRow(item) {
       <div class="history-stats">${dt}${item.project ? ` · ${escapeHtml(item.project)}` : ""}</div>
     </div>
     <button class="icon-btn" title="Delete" aria-label="Delete ${escapeHtml(item.name)}">✕</button>
-    ${item.is_pooled && history.open.has(item.id) ? `<div class="history-detail"><div class="pool-chips">${replicateChips(item.replicates || [])}</div><p class="hint-text">${escapeHtml(item.notes)}</p></div>` : ""}
   `;
   row.querySelector(".history-check-hit").addEventListener("click", (e) => e.stopPropagation());
   row.querySelector(".history-check").addEventListener("change", (e) => {
@@ -3342,15 +4496,7 @@ function historyRow(item) {
     e.stopPropagation();
     deleteWithUndo(item);
   });
-  row.addEventListener("click", () => {
-    if (!item.is_pooled) {
-      openHistoryRecord(item.id);
-      return;
-    }
-    // A pooled record has no image of its own, so it opens in place.
-    history.open[history.open.has(item.id) ? "delete" : "add"](item.id);
-    row.replaceWith(historyRow(item));
-  });
+  row.addEventListener("click", () => (item.is_pooled ? openPooledRecord : openHistoryRecord)(item.id));
   return row;
 }
 
@@ -3373,12 +4519,13 @@ function renderHistorySelection() {
 }
 
 /** The same cells saved twice would look like two perfect replicates. The list has no cells, so the records are read again. */
-async function warnHistoryDuplicates(records, list) {
+async function findHistoryRepeats(records) {
   const token = history.poolToken;
   const { fingerprints } = history;
+  const missing = records.filter(({ id }) => !fingerprints.has(id));
+  if (!missing.length) return;
   try {
-    for (const { id } of records) {
-      if (fingerprints.has(id)) continue;
+    for (const { id } of missing) {
       const record = await getSampleRecord(id);
       if (token !== history.poolToken) return;
       fingerprints.set(id, record && fingerprintOf(record.analysis));
@@ -3387,26 +4534,35 @@ async function warnHistoryDuplicates(records, list) {
     toast(`Could not check for repeated photos: ${err?.message || "database error"}`);
     return;
   }
-  for (const w of findDuplicateWarnings(records.map(({ id }) => ({ fingerprint: fingerprints.get(id) })))) {
-    list.insertAdjacentHTML("beforeend", `<div class="warning-box">${escapeHtml(w)}</div>`);
-  }
+  renderHistoryPool();
 }
 
 function renderHistoryPool() {
   const box = $("#historyPool");
   history.poolToken++;
   box.classList.toggle("hidden", !history.poolOpen);
-  if (!history.poolOpen) return;
-  const records = selectedHistory().reverse(); // oldest first, so #1 is the first photo
-  const blocked = records.find(poolBlocker);
-  if (blocked) {
-    const reason = poolBlocker(blocked);
-    box.innerHTML = `<div class="muted">${escapeHtml(blocked.name)}: ${escapeHtml(reason)}${reason.endsWith(".") ? "" : "."}</div>`;
+  if (!history.poolOpen) {
+    history.allowSaturated = false;
     return;
   }
-  const { summary: s, replicates, warnings } = poolReplicateRecords(records);
-  const name = pooledName(records);
-  const viability = percentOr(viabilityOf(s), "N/A");
+  const options = { allowSaturatedOverride: !!history.allowSaturated };
+  // Oldest first, so #1 is the first photo.
+  const records = flagDuplicates(selectedHistory().reverse().map((r) => ({ ...r, fingerprint: history.fingerprints.get(r.id) })), options);
+  const blocked = records.find((r) => poolBlocker(r, options));
+  if (blocked) {
+    const reason = poolBlocker(blocked, options);
+    box.innerHTML = `<div class="muted">${escapeHtml(blocked.name)}: ${escapeHtml(reason)}${reason.endsWith(".") ? "" : "."}</div>
+      ${reason === SATURATED_POOL_BLOCKER ? `<div class="action-row"><button class="btn btn-secondary">Pool anyway</button></div>` : ""}`;
+    box.querySelector("button")?.addEventListener("click", () => {
+      history.allowSaturated = true;
+      renderHistoryPool();
+    });
+    return;
+  }
+  const p = poolReplicateRecords(records, options);
+  const { summary: s, warnings } = p;
+  const name = pooledName(records.filter((r) => !r.isDuplicate));
+  const viability = percentOr(viabilityOf(s, p.quality), "N/A");
   box.innerHTML = `
     <div class="pool-banner-name">${escapeHtml(name)}</div>
     <div class="kv-list">
@@ -3416,7 +4572,7 @@ function renderHistoryPool() {
     </div>
     <div class="warnings-list">${warnings.map((w) => `<div class="warning-box">${escapeHtml(w)}</div>`).join("")}</div>
     <div class="action-row"><button class="btn btn-primary">Save pooled</button><button class="btn btn-secondary">Copy</button></div>`;
-  warnHistoryDuplicates(records, box.querySelector(".warnings-list"));
+  findHistoryRepeats(records);
   const [save, copy] = box.querySelectorAll("button");
   save.addEventListener("click", async () => {
     save.disabled = true;
@@ -3424,7 +4580,7 @@ function renderHistoryPool() {
     const splitOf = (r) => r.split_ratio ?? r.analysis.summary.split_ratio ?? null;
     const split_ratio = records.every((r) => splitOf(r) === splitOf(records[0])) ? splitOf(records[0]) : null;
     try {
-      await savePooled(records, { project: shared("project"), operator: shared("operator"), notes: "", split_ratio });
+      await savePooled(records, { project: shared("project"), operator: shared("operator"), notes: "", split_ratio }, options);
       toast(`Saved ${name}`);
       history.selected.clear();
       history.poolOpen = false;
@@ -3435,7 +4591,8 @@ function renderHistoryPool() {
     }
   });
   copy.addEventListener("click", async () => {
-    const text = `${name}: ${formatMeanSd(s)} cells/mL (mean ± SD, ${replicates.length} photos), CV ${percentOr(s.between_photo_cv_percent)}, viability ${viability}`;
+    const doubt = doubtOf({ ...p, params: {} });
+    const text = `${name}: ${formatMeanSd(s)} ${s.viability_applicable === false ? "nuclei" : "cells"}/mL${doubt && ` (${doubt})`} (mean ± SD, ${s.replicate_count} photos), CV ${percentOr(s.between_photo_cv_percent)}, viability ${viability}`;
     try {
       await navigator.clipboard.writeText(text);
       toast("Copied");
@@ -3443,6 +4600,79 @@ function renderHistoryPool() {
       toast("Copy is blocked in this browser");
     }
   });
+}
+
+/** Open a saved mean. It has no photo, but its volumes, exports, and squares are those of the record. */
+async function openPooledRecord(id) {
+  const token = ++openRecordToken, startedView = viewJob;
+  let item;
+  try {
+    item = await getSampleRecord(id);
+  } catch (err) {
+    toast(`Could not open this record: ${err?.message || "database error"}`, { ms: 5000 });
+    return;
+  }
+  if (token !== openRecordToken || viewJob !== startedView) return;
+  if (!item) {
+    toast("This record is missing or incomplete");
+    loadHistory();
+    return;
+  }
+  setMode("brightfield");
+  ++viewJob;
+  showAnalyzing(false);
+  keepSquareView();
+  stashSession();
+  const { summary, quality, calibration, params } = item.analysis;
+  recountDue = null;
+  Object.assign(state, {
+    analysis: null, baseCanvas: null, thumbnailB64: null, imageB64: null, debugCanvases: {}, undoStack: [], redoStack: [],
+    photoId: item.id, photoFrom: "file", saved: null, dirty: false, frameScale: null, manualGridOverride: null, partialSquares: null, countess: null,
+  });
+  // Records from before pools kept their quality have none, and count as not assessed.
+  state.savedPool = {
+    id: item.id, name: item.name, created_at: item.created_at, thumbnail_b64: item.thumbnail_b64, notes: item.notes,
+    isPooled: true, summary, quality: quality || {}, replicates: item.replicates || [],
+    calibration: calibration || { px_per_micron: null, grid_mode: summary.grid_mode, scale_estimated: false, known_scale: true },
+    params: { cell_profile: "cell_line", ...params }, cells: [], image_width: 0, image_height: 0, timings_ms: {},
+  };
+  const own = (key) => (summary[key] === "mixed" || summary[key] === undefined ? state.params[key] : summary[key]);
+  Object.assign(state.params, NO_MANUAL_SCALE, { dilution_factor: own("dilution_factor"), chamber_type: own("chamber_type"), custom_depth_mm: own("custom_depth_mm") });
+  $("#sampleNameInput").value = item.name;
+  fillMeta({ ...item, split_ratio: item.split_ratio ?? summary.split_ratio });
+  hideWhy();
+  endDrag();
+  updateUndoButtons();
+  syncParamsUI();
+  showSession();
+  closeHistory();
+  toast(`Loaded ${item.name}`);
+}
+
+/** In place of a photo: which squares the saved mean came from. */
+function renderPooledStage() {
+  const p = state.savedPool;
+  $("#pooledStage").classList.toggle("hidden", !p);
+  if (!p) return;
+  const date = p.created_at ? ` · ${new Date(p.created_at).toLocaleString()}` : "";
+  const safeThumb = safeDataImageUrl(p.thumbnail_b64);
+  $("#pooledStage").innerHTML = `
+    <div class="empty-card pooled-card">
+      ${safeThumb ? `<img class="pooled-thumb" src="${escapeHtml(safeThumb)}" alt="" />` : ""}
+      <h1>${escapeHtml(p.name)}</h1>
+      <p>Saved mean of ${p.summary.replicate_count} squares${date}</p>
+      <div class="pool-chips">${replicateChips(p.replicates)}</div>
+      ${p.notes ? `<p class="hint-text">${escapeHtml(p.notes)}</p>` : ""}
+    </div>`;
+}
+
+/** A saved mean has no cells, so its settings are part of the record. Returns whether a change was refused. */
+function refuseForSavedMean() {
+  if (!state.savedPool) return false;
+  toast("This saved mean keeps the settings it was counted with. Open a photo to change them.", { ms: 5000 });
+  syncParamsUI();
+  renderInspector();
+  return true;
 }
 
 let openRecordToken = 0; // the last record clicked wins, whichever loads first
@@ -3511,7 +4741,7 @@ async function openHistoryRecord(id) {
   else {
     // Leaving the preset on a Countess record goes back to the session's own chamber.
     if (isCountess(state.params) && chamber_type !== "countess_3") state.countess = { chamber_type, dilution_factor, custom_depth_mm };
-    $("[data-preset='countess_3']").classList.toggle("active", !!state.countess);
+    renderFov();
   }
   closeHistory();
   toast(`Loaded ${item.name}`);
@@ -3521,52 +4751,60 @@ const fileName = (name) => name.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+$/, 
 let shareInFlight = false;
 
 async function triggerExport(kind) {
-  if (!state.analysis) return;
+  if (kind === "copy") {
+    copySummaryRow();
+    return;
+  }
   const isShareKind = kind === "share-csv" || kind === "share-pdf";
   if (isShareKind && shareInFlight) return;
-  const { analysis, baseCanvas } = state;
-  const sampleName = $("#sampleNameInput").value.trim() || "sample";
+  const active = activeResult();
+  // Cells and the marked photo exist for one photo at a time. Everything else is about the active result.
+  const isOfPhoto = kind === "detections" || kind === "png";
+  const result = isOfPhoto ? state.analysis : active;
+  if (!result) {
+    if (active) toast("This mean has no photo of its own. Open one of its squares first.", { ms: 5000 });
+    return;
+  }
+  const isPooled = !!result.isPooled;
+  const baseCanvas = isPooled ? null : state.baseCanvas;
+  const sampleName = (isOfPhoto ? $("#sampleNameInput").value.trim() : activeName(result)) || "sample";
   const stem = fileName(sampleName);
+  const saved = isPooled ? state.savedPool ?? pool.saved : state.saved;
   // The report keeps the name as typed. Only the file name is limited to safe characters.
-  const meta = { ...recordMeta(), sampleName, created_at: state.saved?.created_at || analysis.created_at || null, spillover: analysis.params.spillover };
-  const isEst = !analysis.summary?.fluorescence && analysis.calibration?.scale_estimated === true;
+  const meta = { ...recordMeta(), sampleName, created_at: saved?.created_at || result.created_at || null, spillover: result.params.spillover };
+  if (isPooled && !state.savedPool) meta.notes = [meta.notes, replicateNotes(result.replicates)].filter(Boolean).join("\n");
+  const doubt = doubtOf(result), note = doubt && ` (${DOUBT_NOTES[doubt]})`;
   if (isShareKind) shareInFlight = true;
   try {
     if (kind === "summary") {
-      const csv = "\uFEFF" + buildSummaryCSV(analysis, meta);
+      const csv = "\uFEFF" + buildSummaryCSV(result, meta);
       triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `${stem}_summary.csv`);
     } else if (kind === "detections") {
-      const csv = buildDetectionsCSV(analysis);
+      const csv = buildDetectionsCSV(result);
       triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `${stem}_cells.csv`);
     } else if (kind === "png" && baseCanvas) {
-      const ann = renderAnnotatedCanvas(baseCanvas, analysis);
+      const ann = renderAnnotatedCanvas(baseCanvas, result);
       ann.toBlob((blob) => { if (blob) triggerDownload(blob, `${stem}_annotated.png`); }, "image/png");
     } else if (kind === "pdf") {
-      const blob = await buildPDFBlob(baseCanvas, analysis, meta);
+      const blob = await buildPDFBlob(baseCanvas, result, meta);
       triggerDownload(blob, `${stem}_report.pdf`);
     } else if (kind === "share-csv") {
-      const csv = "\uFEFF" + buildSummaryCSV(analysis, meta);
+      const csv = "\uFEFF" + buildSummaryCSV(result, meta);
       const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-      const text = buildShareSummaryText(analysis, meta);
+      const text = buildShareSummaryText(result, meta);
       const res = await shareOrDownloadFile(blob, `${stem}_summary.csv`, { title: `CytoCount: ${sampleName}`, text });
-      if (res.method === "share") {
-        toast(isEst ? "Shared CSV (estimated concentration: grid not found)" : "Shared CSV");
-      } else if (res.method !== "cancelled") {
-        toast(isEst ? "Native share unavailable here; downloaded CSV (est)" : "Native share unavailable here; downloaded CSV");
-      }
+      if (res.method === "share") toast(`Shared CSV${note}`);
+      else if (res.method !== "cancelled") toast(`Native share unavailable here; downloaded CSV${doubt && ` (${doubt})`}`);
     } else if (kind === "share-pdf") {
-      const blob = await buildPDFBlob(baseCanvas, analysis, meta);
-      const text = buildShareSummaryText(analysis, meta);
+      const blob = await buildPDFBlob(baseCanvas, result, meta);
+      const text = buildShareSummaryText(result, meta);
       const res = await shareOrDownloadFile(blob, `${stem}_report.pdf`, { title: `CytoCount Report: ${sampleName}`, text });
-      if (res.method === "share") {
-        toast(isEst ? "Shared PDF (estimated concentration: grid not found)" : "Shared PDF report");
-      } else if (res.method !== "cancelled") {
-        toast("Native share unavailable here; downloaded PDF report");
-      }
+      if (res.method === "share") toast(`Shared PDF report${note}`);
+      else if (res.method !== "cancelled") toast(`Native share unavailable here; downloaded PDF report${doubt && ` (${doubt})`}`);
     } else if (kind === "email") {
-      const { url } = buildEmailExport(analysis, meta);
+      const { url } = buildEmailExport(result, meta);
       openMailto(url);
-      toast(isEst ? "Opened email draft (estimated concentration: grid not found)" : "Opened email draft");
+      toast(`Opened email draft${note}`);
     }
   } catch (err) {
     toast(`Export failed: ${err?.message || "unknown error"}`);
@@ -3632,6 +4870,7 @@ function closeCamera() {
 
 /** Closed by the user, not by a capture that is about to show its photo. */
 function dismissCamera() {
+  pool.retakeId = null; // no photo was taken to replace the square
   closeCamera();
   returnFocus(cameraTrigger, "#cameraBtn");
   cameraTrigger = null;
@@ -3792,8 +5031,6 @@ async function runZSweep() {
   const totalFrames = 6;
   const intervalMs = 265;
   const frames = [];
-  let frameW = 0;
-  let frameH = 0;
 
   try {
     for (let i = 1; i <= totalFrames; i++) {
@@ -3803,23 +5040,20 @@ async function runZSweep() {
       setCameraFocusHud({ visible: true, pill: msg, score: "Turn fine focus", progress: Math.round((i / totalFrames) * 100), tone: "locking" });
       const cap = captureVideoFrame(video, 1200);
       if (!cap) throw new Error("the camera stopped");
-      frameW = cap.width;
-      frameH = cap.height;
-      frames.push({ rgba: new Uint8ClampedArray(cap.rgba), width: frameW, height: frameH });
+      frames.push({ rgba: new Uint8ClampedArray(cap.rgba), width: cap.width, height: cap.height });
       if (i < totalFrames) await new Promise((r) => setTimeout(r, intervalMs));
     }
     if (zSweepAborted || frames.length < 2) return;
 
     setCameraStatus("Fusing focus stack…");
     setCameraFocusHud({ visible: true, pill: "Fusing focus stack…", score: `${frames.length} planes`, progress: 100, tone: "ready" });
-    await new Promise((r) => setTimeout(r, 20));
+    const fused = await runWorkerJob("fuse_focus_stack", { frames });
     if (zSweepAborted) return;
-
-    const fused = fuseFocusStack(frames, frameW, frameH);
     const fusedCanvas = canvasFromRGBA(fused.rgba, fused.width, fused.height);
     zSweepActive = false;
-    const sweepMsg = fused.warning || `Focus sweep fused (${fused.frame_count} planes)`;
-    if (fused.warning) toast(fused.warning, { ms: 5000 });
+    const doubt = fused.warning || (fused.fallback_single_frame ? "Camera moved during Z-sweep; kept sharpest single frame" : "");
+    const sweepMsg = doubt || `Focus sweep fused (${fused.frame_count} planes)`;
+    if (doubt) toast(doubt, { ms: 7000 }); // stays when the status line moves on to the count
     if (batch.keepOpen) {
       setCameraStatus(sweepMsg);
     } else {
@@ -3847,6 +5081,7 @@ function renderCameraControls() {
   const next = $("#cameraNext");
   next.textContent = `Next: ${autoName()}`;
   next.classList.toggle("hidden", !autoName() || !(batch.on || batch.keepOpen || pool.on));
+  renderGuidedProgress();
 }
 
 function snapCamera() {
@@ -3891,29 +5126,54 @@ function unlockVoice({ silent = true } = {}) {
   if (voice.on) announcer.unlock?.({ silent });
 }
 
-function announceAnalysis(sampleName, summary, calibration = null, quality = null) {
-  if (!voice.on || !summary) return;
-  const isBf = !summary.fluorescence;
+/** Read out one count. Every doubt is settled first, so a problem is spoken in place of a number that is wrong. */
+function announceAnalysis(sampleName, r) {
+  if (!voice.on || !r) return;
+  const { summary: s, calibration } = r;
+  const verdict = resolveVerdict(r);
+  if (s.fluorescence && verdict.code !== "CROWDING_SATURATED") {
+    announcer.speak(formatSpokenSummary({ sampleName, summary: s, calibration }));
+    return;
+  }
+  const { fluorescence, ...summary } = s;
+  const eq = effectiveQuality(r), warning_codes = fluorescence ? verdict.warning_codes : eq.warning_codes;
   announcer.speak(formatSpokenSummary({
-    sampleName, calibration,
-    summary: isBf && viabilityOf(summary) === null ? { ...summary, viability_available: false } : summary,
-    quality: isBf && quality ? { ...quality, qc_status: effectiveQuality({ quality, calibration, summary }).status } : quality,
+    sampleName, calibration, warning_codes,
+    summary: { ...summary, warning_codes, viability_available: !verdict.withholdViability && viabilityFor(r) !== null },
+    quality: { ...r.quality, qc_status: eq.status, warnings: eq.warnings, warning_codes },
+    range_status: verdict.rangeStatus,
+    focus_score: r.quality?.focus_score,
+    qc_status: eq.status,
   }));
 }
 
+const announceActive = () => announceAnalysis(activeName() || "Sample", activeResult());
+
+/** Read out the mean after a square was added. */
 function announcePool() {
-  if (!voice.on || !pool.items.length) return;
-  const p = poolReplicateRecords(pool.items);
-  if (!p) return;
-  const viab = viabilityOf(p.summary);
+  if (!voice.on) return;
+  const r = pooledResult();
+  if (!r) {
+    const last = pool.items[pool.items.length - 1];
+    if (last?.analysis) announceAnalysis(last.name, last.analysis);
+    return;
+  }
+  const { problems } = recipeDoubts(r);
+  if (problems.length) {
+    announceAnalysis(pooledName(pool.items), r); // says what is wrong instead of the mean
+    return;
+  }
+  const { summary: s } = r, viability = viabilityFor(r);
   announcer.speak(formatSpokenSummary({
-    sampleName: $("#sampleNameInput").value.trim(),
     poolSummary: {
-      count: pool.items.length,
-      mean_concentration_per_ml: p.summary.concentration_per_ml,
-      viability_percent: viab,
-      viability_available: viab !== null,
+      count: s.replicate_count,
+      mean_concentration_per_ml: s.concentration_per_ml,
+      total_cells: s.included_total,
+      viability_percent: viability,
+      viability_available: viability !== null,
+      range_status: s.range_status,
     },
+    range_status: s.range_status,
   }));
 }
 
@@ -4060,7 +5320,7 @@ function escapeHtml(s) {
 const SESSION_KEYS = [
   "analysis", "baseCanvas", "thumbnailB64", "imageB64", "debugCanvases", "undoStack", "redoStack", "params", "frameScale",
   "photoId", "saved", "dirty", "countess", "squares", "partialSquares", "recordStash", "manualGridOverride",
-  "flSpillover",
+  "flSpillover", "savedPool", "photoFrom", "recipeOverride",
 ];
 const parkedSessions = {
   fluorescence: {
@@ -4068,6 +5328,7 @@ const parkedSessions = {
     undoStack: [], redoStack: [], params: defaultFluorescenceParams(), frameScale: null, sampleName: "Sample 1",
     photoId: null, saved: null, dirty: false, countess: null, squares: { ...SQUARE_DEFAULTS },
     partialSquares: null, recordStash: null, manualGridOverride: null, flSpillover: {},
+    savedPool: null, photoFrom: "file", recipeOverride: "",
   },
 };
 
@@ -4076,6 +5337,7 @@ function setMode(mode) {
   beginFluorescenceJob();
   showAnalyzing(false);
   endDrag();
+  hideWhy();
   if (state.mode === "fluorescence") flQueueId++;
   const parked = { sampleName: $("#sampleNameInput").value, notes: $("#notesInput").value, split: $("#splitRatioInput")?.value };
   // Both modes share the project and initials, but not those of an open History record.
@@ -4125,12 +5387,12 @@ function setMode(mode) {
   } else if (recountDue && state.baseCanvas) analyzeCurrentCanvas(recountDue);
 }
 
-/** Reflect whether the current mode has a counted image. */
+/** Reflect whether the current mode has a counted image. A pool can be the result without one. */
 function showSession() {
   const has = !!state.analysis;
-  $("#emptyStage").classList.toggle("hidden", has);
+  $("#emptyStage").classList.toggle("hidden", has || !!state.savedPool);
   $("#canvasViewport").classList.toggle("hidden", !has);
-  $("#exportMenuBtn").disabled = !has;
+  renderPooledStage();
   renderSaveButton();
   $("#reanalyzeBtn").disabled = !has || (state.mode === "fluorescence" && !Object.keys(state.fl.channels).length);
   renderScopeProfiles();
@@ -4146,21 +5408,10 @@ function showSession() {
   if (has) {
     resizeCanvas();
     fitImageToCanvas();
-    renderInspector({ syncFold: true });
-    updateSeeding();
-  } else {
-    $("#qcAlertBanner")?.classList.add("hidden");
-    $("#concValue").classList.remove("is-estimated");
-    $("#scaleChip").classList.remove("is-estimated");
-    ["#concValue", "#flTotal"].forEach((id) => ($(id).textContent = "--"));
-    $("#concCI").textContent = "95% CI --";
-    $("#flStrip").innerHTML = "";
-    $("#flCombos").innerHTML = "";
-    $("#flWarnings").innerHTML = "";
-    updateSeeding();
-    renderBatch();
-    renderPool();
-  }
+    loadLayer();
+  } else renderBatch();
+  renderInspector({ syncFold: true });
+  updateSeeding();
 }
 
 /* ---------- Fluorescence: Opening Images ---------- */
@@ -4253,7 +5504,7 @@ function openPhotoFiles(items) {
   const queue = photos.length ? photos : items.slice(0, 1);
   toastSkipped("Skipped, merged image", namesOf(items.filter((i) => !queue.includes(i))));
   queue.sort((a, b) => a.file.name.localeCompare(b.file.name, undefined, { numeric: true }));
-  runPhotos(queue.map(({ file }) => () => readPhoto(file)), { names: queue.map(({ file }) => fileStem(file)) });
+  runPhotos(queue.map(({ file }) => (params) => readPhoto(file, params)), { names: queue.map(({ file }) => fileStem(file)) });
 }
 
 let flQueue = Promise.resolve(); // channel files open one after another, so two quick drops both land
@@ -4416,12 +5667,7 @@ async function runFluorescence() {
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
     const mismatch = controlScaleWarning();
     if (mismatch) toast(mismatch, { ms: 7000 });
-    announceAnalysis(
-      $("#sampleNameInput").value.trim() || "Fluorescence",
-      state.analysis.summary,
-      state.analysis.calibration,
-      state.analysis.quality
-    );
+    announceAnalysis($("#sampleNameInput").value.trim() || "Fluorescence", state.analysis);
     return true;
   } catch (err) {
     if (token === flJob) {
@@ -4461,12 +5707,7 @@ async function loadFluorescenceDemo() {
     $("#sampleNameInput").value = "fluorescence_sample";
     showFluorescence(result, signals);
     toast(`Counted in ${Math.round(result.timings_ms.total)} ms`);
-    announceAnalysis(
-      "fluorescence_sample",
-      state.analysis.summary,
-      state.analysis.calibration,
-      state.analysis.quality
-    );
+    announceAnalysis("fluorescence_sample", state.analysis);
   } catch (err) {
     if (token === flJob) toast(`Error: ${err.message}`);
   } finally {
@@ -4578,6 +5819,9 @@ function renderFluorescenceInspector() {
   const a = state.analysis;
   const s = a.summary;
   const f = s.fluorescence;
+  renderDilutionBadge(s.dilution_factor, s.chamber_depth_mm ?? chamberDepth(s.chamber_type, a.params.custom_depth_mm) ?? 0.1);
+  $("#concCaption").textContent = "Cells/mL";
+  ["#concValue", "#scaleChip"].forEach((id) => $(id).classList.remove("is-estimated"));
   $("#concValue").textContent = f.scale_known ? formatSci(s.concentration_per_ml) : "--";
   $("#concCI").textContent = f.scale_known && f.total
     ? `95% CI ${formatSci(s.concentration_ci95_low)} – ${formatSci(s.concentration_ci95_high)}`
@@ -4611,8 +5855,15 @@ function renderFlWarnings() {
 /** Numbers that follow the thresholds. Runs on every slider step. */
 function updateGateReadout() {
   const f = state.analysis.summary.fluorescence;
+  // With fewer than 100 cells, chance alone moves a percentage by 10 points, so the range and the total are shown.
+  const sub = (v) => {
+    const total = v.total_cells ?? f.total;
+    if (!(total > 0 && total < 100)) return v.positive;
+    const low = v.percent_ci95_low ?? wilsonInterval95(v.positive, total)?.low, high = v.percent_ci95_high ?? wilsonInterval95(v.positive, total)?.high;
+    return `${v.positive} of ${total}</span><span class="stat-sub mono" title="95% interval">${Math.round(low)}–${Math.round(high)}%`;
+  };
   const stat = (dot, label, v) =>
-    `<div class="stat-item"><span class="stat-label">${dot}${label}</span><span class="stat-num mono">${f.total ? pctText(v.percent) : "--"}</span><span class="stat-sub mono">${v.positive}</span></div>`;
+    `<div class="stat-item"><span class="stat-label">${dot}${label}</span><span class="stat-num mono">${f.total ? pctText(v.percent) : "--"}</span><span class="stat-sub mono">${sub(v)}</span></div>`;
   let html = f.channels.map((k) => stat(`<span class="ch-dot ${k}"></span>`, `${k}+`, f.by_channel[k])).join("");
   if (f.channels.length === 2) html += stat("", "Double+", f.coexpression[0]);
   $("#flStrip").innerHTML = html;
@@ -4788,6 +6039,10 @@ function renderScale() {
   const source = $("#scaleSource");
   const hint = $("#scaleHint");
   const autoBtn = $("#scaleAutoBtn");
+  $("#scaleChip").disabled = state.mode === "fluorescence" || !!state.analysis?.calibration.chamber_lock;
+  const isCarried = state.mode === "brightfield" && !!state.analysis && state.params.manualScaleSource === "carried";
+  $("#scaleCarryPill").classList.toggle("hidden", !isCarried);
+  if (isCarried) $("#scaleCarryPill").textContent = `Carried from ${squareLabel(state.params.manualScaleFrom)}`;
   if (state.mode === "fluorescence") {
     const { pxPerUm, scaleSource, savedView } = state.fl;
     const known = pxPerUm || state.analysis?.summary.fluorescence?.scale_known;
@@ -4826,8 +6081,8 @@ function renderScale() {
 function historyStats(item) {
   if (item.is_corrupt) return "Incomplete record";
   const f = item.analysis.summary.fluorescence;
-  const est = item.analysis.calibration?.scale_estimated === true ? " (est)" : "";
-  if (!f) return `${formatSci(item.concentration_per_ml)} /mL${est} · ${percentOr(viabilityOf(item.analysis.summary), "N/A")}`;
+  const doubt = doubtOf(item.analysis);
+  if (!f) return `${formatSci(item.concentration_per_ml)} /mL${doubt && ` (${doubt})`} · ${isNuclei(item.analysis) ? `${item.analysis.summary.included_total} nuclei` : percentOr(viabilityFor(item.analysis), "N/A")}`;
   const conc = f.scale_known ? `${formatSci(item.concentration_per_ml)} /mL` : `${f.total} cells`;
   return `${conc} · ${f.channels.map((k) => `${k}+ ${f.by_channel[k].percent.toFixed(0)}%`).join(" ")}`;
 }

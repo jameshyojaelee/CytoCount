@@ -17,11 +17,14 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
             }
 
-            Section("Presets") {
-                Button("10× (1 mm square, 6–34 µm)") { settings.applyPreset(.standard10x, includingGridMode: true) }
-                Button("4× (3×3 mm grid, 8–36 µm)") { settings.applyPreset(.full3x3, includingGridMode: true) }
-                Button("Small cells (4–18 µm)") { settings.applyPreset(.smallCells) }
-                Button("Large cells (12–48 µm)") { settings.applyPreset(.largeCells) }
+            Section {
+                CellTypePicker()
+            } header: {
+                Text("Sample")
+            } footer: {
+                Text(settings.cellProfile == .nuclei
+                    ? "Counts stained and unstained nuclei together. No viability is reported."
+                    : "Sets the usual cell size and the size limits below. The field of view does not change.")
             }
 
             Section("Chamber") {

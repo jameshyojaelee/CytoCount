@@ -28,6 +28,7 @@ heavily compressed images set ``FluorescenceChannelSpec.threshold`` explicitly.
 from __future__ import annotations
 
 import io
+import math
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -154,6 +155,25 @@ class IntensityHistogram:
     counts: List[int]
 
 
+# Exact 95% two-sided normal quantile for Wilson score intervals (matching counting.py & JS)
+WILSON_Z_95 = 1.959963984540054
+
+
+def _wilson_ci95(positive: int, total: int) -> Tuple[Optional[float], Optional[float]]:
+    """Exact Wilson score 95% CI in [0, 100] rounded to 2 decimals, or (None, None) when total <= 0."""
+    if total <= 0:
+        return None, None
+    n = float(total)
+    p = max(0.0, min(1.0, float(positive) / n))
+    z2 = WILSON_Z_95 * WILSON_Z_95
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (WILSON_Z_95 * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+    lo = round(max(0.0, min(100.0, (center - half) * 100.0)), 2)
+    hi = round(max(0.0, min(100.0, (center + half) * 100.0)), 2)
+    return lo, hi
+
+
 @dataclass
 class ChannelSummary:
     """Per-channel statistics. Intensity and SNR averages are over positive cells (0 if there are none)."""
@@ -175,6 +195,10 @@ class ChannelSummary:
     noise_sigma: float
     saturated_pixel_fraction: float
     histogram: IntensityHistogram
+    percent_ci95_low: Optional[float] = None
+    percent_ci95_high: Optional[float] = None
+    live_percent_ci95_low: Optional[float] = None
+    live_percent_ci95_high: Optional[float] = None
 
 
 @dataclass
@@ -186,6 +210,8 @@ class CoexpressionClass:
     count: int
     percent: float
     concentration_per_ml: Optional[float]
+    percent_ci95_low: Optional[float] = None
+    percent_ci95_high: Optional[float] = None
 
 
 @dataclass
@@ -525,6 +551,8 @@ def _summarize(
         meas = [r.channels[name] for r in counted]
         pos = [m for m in meas if m.is_positive]
         n_live_pos = sum(r.is_live and r.channels[name].is_positive for r in counted)
+        ci_lo, ci_hi = _wilson_ci95(len(pos), total)
+        live_ci_lo, live_ci_hi = _wilson_ci95(n_live_pos, live)
         channel_summaries[name] = ChannelSummary(
             **f,
             positive_count=len(pos),
@@ -537,6 +565,10 @@ def _summarize(
             mean_snr=float(np.mean([m.snr for m in pos])) if pos else 0.0,
             median_snr=float(np.median([m.snr for m in pos])) if pos else 0.0,
             histogram=_histogram(np.array([m.signal for m in meas]), f["threshold"]),
+            percent_ci95_low=ci_lo,
+            percent_ci95_high=ci_hi,
+            live_percent_ci95_low=live_ci_lo,
+            live_percent_ci95_high=live_ci_hi,
         )
 
     coexpression: List[CoexpressionClass] = []
@@ -546,8 +578,17 @@ def _summarize(
         # Single positives first, then doubles/triples, with the negative class last
         for combo in sorted(combos, key=lambda c: len(c) or MAX_CHANNELS + 1):
             n = by_label[_phenotype(combo)]
+            c_lo, c_hi = _wilson_ci95(n, total)
             coexpression.append(
-                CoexpressionClass(_phenotype(combo), combo, n, _percent(n, total), conc(n))
+                CoexpressionClass(
+                    _phenotype(combo),
+                    combo,
+                    n,
+                    _percent(n, total),
+                    conc(n),
+                    percent_ci95_low=c_lo,
+                    percent_ci95_high=c_hi,
+                )
             )
 
     return FluorescenceSummary(

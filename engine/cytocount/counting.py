@@ -5,11 +5,17 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from scipy.special import stdtrit
+from scipy.special import chdtrc, gammaincinv, stdtrit
 
 from .models import (
     CLIP_COVERAGE,
+    INVERTED_CELL_WARNING,
+    LARGE_AREA_WARNING,
+    RULING_ARTIFACT_WARNING,
+    SCALE_AMBIGUOUS_WARNING,
     SCALE_ESTIMATED_WARNING,
+    SMALL_CELL_WARNING,
+    WARNING_CODES,
     ChamberType,
     CountSummary,
     DetectionParams,
@@ -21,8 +27,21 @@ from .models import (
     rotate_offset,
 )
 
-# Exact two-sided 95% Poisson upper limit for zero counted cells: -ln(0.025)
+# Exact two-sided 95% standard normal quantile: Phi^-1(0.975)
+Z_95 = 1.959963984540054
+
+# Exact two-sided 95% Poisson upper limit for zero counted cells: -ln(0.025) = 0.5 * chi2.ppf(0.975, 2)
 ZERO_COUNT_UPPER_95 = -math.log(0.025)
+
+# Crowding and dynamic-range thresholds
+PACKING_CROWDED_THRESHOLD = 0.15
+PACKING_SATURATED_THRESHOLD = 0.25
+UNEXPLAINED_CAUTION_PCT = 5.0
+UNEXPLAINED_SATURATED_PCT = 10.0
+OCCUPIED_CROWDED_PCT = 45.0
+OCCUPIED_SATURATED_PCT = math.inf  # occupied area alone never saturates; only packing, unexplained or large blobs do
+LARGE_BLOB_SATURATED_FOV = 0.05    # fraction of the view; the detector folds it into the unexplained percentage
+DISPERSION_ALPHA = 0.01
 
 
 class CountingEngine:
@@ -111,20 +130,77 @@ class CountingEngine:
         return [i for i in range(n * n) if i not in clipped] or default
 
     @staticmethod
+    def garwood_poisson_ci95(n: int) -> Tuple[float, float]:
+        """Exact two-sided 95% Garwood Poisson confidence interval on expected count.
+
+        Uses the exact chi-square / inverse-gamma identity:
+        - N == 0: low = 0.0, high = 0.5 * chi2.ppf(0.975, 2) = -ln(0.025) ~= 3.688879
+        - N > 0:  low = 0.5 * chi2.ppf(0.025, 2*N), high = 0.5 * chi2.ppf(0.975, 2*N + 2)
+        """
+        if n < 0:
+            raise ValueError(f"Count must be non-negative, got {n!r}")
+        if n == 0:
+            return 0.0, ZERO_COUNT_UPPER_95
+        low = float(gammaincinv(float(n), 0.025))
+        high = float(gammaincinv(float(n + 1), 0.975))
+        return low, high
+
+    @staticmethod
+    def wilson_viability_ci95(
+        live: int, total: int, z: float = Z_95
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Exact Wilson Score 95% confidence interval for viability percentage in [0, 100]."""
+        if total <= 0:
+            return None, None
+        p = min(max(live / total, 0.0), 1.0)
+        z2 = z * z
+        denom = 1.0 + z2 / total
+        center = (p + z2 / (2.0 * total)) / denom
+        margin = (z / denom) * math.sqrt((p * (1.0 - p)) / total + z2 / (4.0 * total * total))
+        low = max(0.0, (center - margin) * 100.0)
+        high = min(100.0, (center + margin) * 100.0)
+        return round(low, 2), round(high, 2)
+
+    @staticmethod
+    def poisson_dispersion_p_value(
+        counts: Sequence[int], weights: Optional[Sequence[float]] = None
+    ) -> Optional[float]:
+        """Upper-tail chi-square Poisson dispersion test p-value across >= 4 squares with mean >= 5."""
+        k = len(counts)
+        if k < 4:
+            return None
+        total = sum(counts)
+        if total / k < 5.0:
+            return None
+        w = list(weights) if weights is not None else [1.0] * k
+        if len(w) != k or any(wi <= 0 or not math.isfinite(wi) for wi in w):
+            return None
+        w_sum = sum(w)
+        expected = [total * (wi / w_sum) for wi in w]
+        if any(e <= 0 for e in expected):
+            return None
+        chi2_stat = sum(((c - e) ** 2) / e for c, e in zip(counts, expected))
+        p_val = float(chdtrc(k - 1, chi2_stat))
+        return p_val if math.isfinite(p_val) else None
+
+    @staticmethod
     def robust_inliers(
-        values: List[float], threshold: float = 2.5, per_count: Optional[List[float]] = None
+        values: List[float],
+        threshold: float = 2.5,
+        per_count: Optional[List[float]] = None,
+        min_n: int = 4,
     ) -> List[bool]:
-        """Modified Z-score (MAD) outlier mask for >= 4 squares.
+        """Modified Z-score (MAD) outlier mask for >= ``min_n`` observations.
 
         The spread is never taken as smaller than Poisson counting noise at the median, so [50, 51, 52, 56]
         has no outlier and [50, 50, 50, 500] has one. ``per_count`` is what one counted cell adds to each
         value (default 1); pass it if the values are not plain counts.
         """
         n = len(values)
-        if n < 4:
+        if n < min_n:
             return [True] * n
         med = CountingEngine._median(values)
-        mad_sigma = CountingEngine._median([abs(v - med) for v in values]) / 0.6745
+        mad_sigma = 1.4826 * CountingEngine._median([abs(v - med) for v in values])
         # A count N worth k each has variance N * k^2 = median * k; at least one cell's worth of noise
         floors = [math.sqrt(k * max(med, k)) for k in (per_count or [1.0] * n)]
         return [abs(v - med) <= threshold * max(mad_sigma, floor) for v, floor in zip(values, floors)]
@@ -136,6 +212,8 @@ class CountingEngine:
         params: DetectionParams,
         image_size: Tuple[int, int],
         viability_available: Optional[bool] = None,
+        unexplained_pct: Optional[float] = None,
+        occupied_pct: Optional[float] = None,
     ) -> CountSummary:
         """Compute full count statistics, updating each cell's square_index and is_included.
 
@@ -154,6 +232,8 @@ class CountingEngine:
         weight = [min(max(c, 0.05), 1.0) for c in coverages]
         if viability_available is None:
             viability_available = not CountingEngine._cells_are_colorless(cells)
+        image_has_color = bool(viability_available)
+        effective_viability_available = image_has_color and bool(params.viability_applicable)
 
         selected_set = set(CountingEngine._select_squares(params.selected_squares, calibration, clipped))
 
@@ -162,6 +242,7 @@ class CountingEngine:
 
         total_live = 0
         total_dead = 0
+        included_disk_area_um2 = 0.0
         for cell in cells:
             if cell.is_live:
                 total_live += 1
@@ -170,6 +251,9 @@ class CountingEngine:
             sq = CountingEngine.map_to_square(cell.x, cell.y, calibration)
             cell.square_index = sq
             cell.is_included = sq is not None and sq in selected_set
+            if cell.is_included:
+                r_um = max(float(cell.diameter_um), 0.0) * 0.5
+                included_disk_area_um2 += math.pi * r_um * r_um
             if sq is not None:
                 if cell.is_live:
                     live_by_sq[sq] += 1
@@ -178,12 +262,15 @@ class CountingEngine:
 
         # Important bugfix over v1: include zero-count selected squares in the mean!
         selected_indices = sorted(selected_set)
-        selected_totals = [(live_by_sq[i] + dead_by_sq[i]) / weight[i] for i in selected_indices]
+        selected_raw_counts = [live_by_sq[i] + dead_by_sq[i] for i in selected_indices]
+        selected_weights = [weight[i] for i in selected_indices]
+        selected_totals = [cnt / w for cnt, w in zip(selected_raw_counts, selected_weights)]
         # Partial-grid squares hold too few cells for the MAD test, which would often fire by chance
         inlier_mask = [True] * len(selected_indices) if partial else CountingEngine.robust_inliers(
-            selected_totals, threshold=2.8, per_count=[1.0 / weight[i] for i in selected_indices]
+            selected_totals, threshold=2.8, per_count=[1.0 / w for w in selected_weights]
         )
         outlier_set = {idx for idx, ok in zip(selected_indices, inlier_mask) if not ok}
+        dispersion_p = CountingEngine.poisson_dispersion_p_value(selected_raw_counts, selected_weights)
 
         per_square: List[SquareCount] = []
         for idx in range(total_squares):
@@ -221,7 +308,7 @@ class CountingEngine:
             mean_per_mm2 = mean_per_sq
             squares_counted = 1
         else:
-            visible_squares = sum(weight[i] for i in selected_indices)
+            visible_squares = sum(selected_weights)
             mean_per_sq = included_total / visible_squares
             mean_per_mm2 = mean_per_sq / square_area
             squares_counted = len(selected_indices)
@@ -237,31 +324,114 @@ class CountingEngine:
         if not (math.isfinite(per_mm2_to_ml) and math.isfinite(per_ml_per_cell) and math.isfinite(conc)):
             raise ValueError("Computed concentration is not finite; check dilution_factor, depth, and scale")
 
-        # Viability (%) of the counted cells only; 0 if there are none
+        # Viability (%) and exact Wilson Score 95% CI of counted cells only
         viability = (100.0 * included_live / included_total) if included_total > 0 else 0.0
-
-        # Poisson counting uncertainty (CV% = 100 / sqrt(N_counted)) and 95% confidence interval
-        if included_total > 0:
-            cv_pct = 100.0 / math.sqrt(included_total)
-            se_conc = conc / math.sqrt(included_total)
-            ci_low = max(0.0, conc - 1.96 * se_conc)
-            ci_high = conc + 1.96 * se_conc
+        if effective_viability_available and included_total > 0:
+            viab_ci_low, viab_ci_high = CountingEngine.wilson_viability_ci95(included_live, included_total)
         else:
-            # Seeing no cells still allows up to 3.69 expected cells in the counted area
-            cv_pct = 0.0
-            ci_low = 0.0
-            ci_high = ZERO_COUNT_UPPER_95 * per_ml_per_cell
+            viab_ci_low, viab_ci_high = None, None
+
+        # Exact Garwood Poisson 95% confidence interval and Poisson counting CV%
+        cv_pct = (100.0 / math.sqrt(included_total)) if included_total > 0 else 0.0
+        count_ci_low, count_ci_high = CountingEngine.garwood_poisson_ci95(included_total)
+        ci_low = count_ci_low * per_ml_per_cell
+        ci_high = count_ci_high * per_ml_per_cell
         if not (math.isfinite(ci_low) and math.isfinite(ci_high)):
             raise ValueError("Computed confidence interval is not finite; check dilution_factor, depth, and scale")
 
-        # Density guidance
+        # Geometric cell packing fraction over the counted area (1 mm^2 = 1e6 um^2)
+        packing_fraction = included_disk_area_um2 / (max(counted_area, 1e-12) * 1e6)
+
+        clean_unexplained = (
+            round(float(unexplained_pct), 2)
+            if unexplained_pct is not None and math.isfinite(unexplained_pct)
+            else None
+        )
+        clean_occupied = (
+            round(float(occupied_pct), 2)
+            if occupied_pct is not None and math.isfinite(occupied_pct)
+            else None
+        )
+
+        # Dynamic-range status ladder (crowding/saturation takes precedence even when N == 0)
+        is_unexplained_saturated = clean_unexplained is not None and clean_unexplained >= UNEXPLAINED_SATURATED_PCT
+        is_occupied_saturated = clean_occupied is not None and clean_occupied >= OCCUPIED_SATURATED_PCT
+        is_packing_saturated = packing_fraction >= PACKING_SATURATED_THRESHOLD
+        is_unexplained_crowded = clean_unexplained is not None and clean_unexplained >= UNEXPLAINED_CAUTION_PCT
+        is_occupied_crowded = clean_occupied is not None and clean_occupied >= OCCUPIED_CROWDED_PCT
+        is_packing_crowded = packing_fraction >= PACKING_CROWDED_THRESHOLD
+
+        if is_packing_saturated or is_unexplained_saturated or is_occupied_saturated:
+            range_status = "saturated"
+            reasons: List[str] = []
+            if is_packing_saturated:
+                reasons.append(f"cell packing {packing_fraction * 100:.1f}% >= {PACKING_SATURATED_THRESHOLD * 100:.0f}%")
+            if is_unexplained_saturated and clean_unexplained is not None:
+                reasons.append(f"unexplained foreground {clean_unexplained:.1f}% >= {UNEXPLAINED_SATURATED_PCT:.0f}%")
+            if is_occupied_saturated and clean_occupied is not None:
+                reasons.append(f"occupied area {clean_occupied:.1f}% >= {OCCUPIED_SATURATED_PCT:.0f}%")
+            range_reason = "Overcrowded / saturated (" + "; ".join(reasons) + "); dilute sample before recounting."
+        elif is_packing_crowded or is_unexplained_crowded or is_occupied_crowded:
+            range_status = "crowded"
+            reasons = []
+            if is_packing_crowded:
+                reasons.append(f"cell packing {packing_fraction * 100:.1f}% >= {PACKING_CROWDED_THRESHOLD * 100:.0f}%")
+            if is_unexplained_crowded and clean_unexplained is not None:
+                reasons.append(f"unexplained foreground {clean_unexplained:.1f}% >= {UNEXPLAINED_CAUTION_PCT:.0f}%")
+            if is_occupied_crowded and clean_occupied is not None:
+                reasons.append(f"occupied area {clean_occupied:.1f}% >= {OCCUPIED_CROWDED_PCT:.0f}%")
+            range_reason = "Crowded sample (" + "; ".join(reasons) + "); consider higher dilution."
+        elif included_total == 0:
+            range_status = "none"
+            range_reason = "No cells counted in selected area."
+        elif included_total < 30:
+            range_status = "low_severe"
+            range_reason = (
+                f"Low cell count ({included_total} cells; Poisson CV {cv_pct:.1f}%). "
+                "Count more squares or use lower dilution."
+            )
+        elif included_total < 100:
+            range_status = "low_caution"
+            range_reason = (
+                f"Moderate-low count ({included_total} cells; Poisson CV {cv_pct:.1f}%). "
+                "Counting >= 100 cells keeps Poisson CV <= 10%."
+            )
+        else:
+            range_status = "optimal"
+            range_reason = ""
+
+        # Density guidance & canonical warning codes
         warnings: List[str] = []
+        warning_codes: List[str] = []
+
+        def add_code(code: str) -> None:
+            if code not in warning_codes:
+                warning_codes.append(code)
+
         if mode != GridMode.FREE_FOV and not calibration.auto_detected and params.manual_px_per_micron is None:
             warnings.append(SCALE_ESTIMATED_WARNING)
-        warnings.extend(w for w in calibration.warnings if w not in warnings)
+            add_code(WARNING_CODES.SCALE_ESTIMATED)
+        for w in calibration.warnings:
+            if w not in warnings:
+                warnings.append(w)
+            if w == SCALE_ESTIMATED_WARNING:
+                add_code(WARNING_CODES.SCALE_ESTIMATED)
+            elif w.startswith(SCALE_AMBIGUOUS_WARNING):
+                add_code(WARNING_CODES.SCALE_AMBIGUOUS)
+            elif w.startswith(RULING_ARTIFACT_WARNING):
+                add_code(WARNING_CODES.RULING_ARTIFACTS)
+            elif w.startswith(LARGE_AREA_WARNING):
+                add_code(WARNING_CODES.LARGE_AREA_IGNORED)
+            elif w.startswith(SMALL_CELL_WARNING):
+                add_code(WARNING_CODES.SMALL_CELL_RES)
+            elif w.startswith(INVERTED_CELL_WARNING):
+                add_code(WARNING_CODES.INVERTED_PHASE)
+
         # 5x5 mode is for small, dense cells: a standard 1:200 red cell count gives about 100 per 0.2 mm square
-        low, high, ideal = (5, 150, "10–120") if mode == GridMode.CENTER_5X5_SUBSQUARES else (20, 200, "25–150")
-        if mean_per_sq == 0:
+        low, high, ideal = (5, 150, "10-120") if (mode == GridMode.CENTER_5X5_SUBSQUARES and not partial) else (20, 200, "25-150")
+        if range_status == "saturated":
+            density_status = "high"
+        elif mean_per_sq == 0:
             density_status = "low"
         elif mean_per_sq < low:
             density_status = "low"
@@ -272,8 +442,25 @@ class CountingEngine:
         else:
             density_status = "optimal"
 
+        if range_status == "saturated":
+            add_code(WARNING_CODES.CROWDING_SATURATED)
+        elif range_status == "crowded":
+            add_code(WARNING_CODES.CROWDING_CAUTION)
+        if is_packing_crowded:
+            add_code(WARNING_CODES.PACKING_HIGH)
+        if range_status != "saturated" and ((0 < included_total < 30) or (included_total > 0 and density_status == "low")):
+            add_code(WARNING_CODES.LOW_COUNT)
+
         if outlier_set:
             warnings.append(f"Uneven distribution: square(s) {sorted(outlier_set)} flagged as MAD outlier(s) but still counted; resuspend gently before loading.")
+            add_code(WARNING_CODES.UNEVEN_SQUARES)
+        elif dispersion_p is not None and dispersion_p < DISPERSION_ALPHA:
+            warnings.append(
+                f"Uneven distribution across squares (Poisson dispersion p={dispersion_p:.4g} < {DISPERSION_ALPHA}); "
+                "resuspend gently before loading."
+            )
+            add_code(WARNING_CODES.UNEVEN_SQUARES)
+
         if (partial or mode == GridMode.CENTER_5X5_SUBSQUARES) and abs(calibration.rotation_deg) >= 1.0:
             warnings.append(
                 f"Grid is tilted {calibration.rotation_deg:.1f}°; the small squares were tilted to match. "
@@ -285,18 +472,24 @@ class CountingEngine:
             warnings.append(
                 f"Partial grid: counted {squares_counted} complete {size} mm sub-squares ({counted_area:.2f} mm²); clipped edges excluded."
             )
+            add_code(WARNING_CODES.PARTIAL_GRID)
         elif clipped.intersection(selected_indices):
             warnings.append(
                 f"Clipped grid: square(s) {sorted(clipped.intersection(selected_indices))} are cut off by the image or eyepiece edge; "
                 f"only the visible area ({counted_area:.2f} mm² in total) was used. Retake the photo with whole squares in view."
             )
+            add_code(WARNING_CODES.CLIPPED_GRID)
         elif clipped.intersection(mode.resolve_selected_squares(params.selected_squares)):
             warnings.append(
                 f"Clipped grid: square(s) {sorted(clipped)} are cut off by the image or eyepiece edge and were excluded; "
                 f"counted {squares_counted} intact square(s) {selected_indices} ({counted_area:.2f} mm²)."
             )
-        if not viability_available:
+            add_code(WARNING_CODES.CLIPPED_GRID)
+        if not image_has_color:
             warnings.append("Viability unavailable: the image has no color, so Trypan Blue staining cannot be seen.")
+            add_code(WARNING_CODES.VIABILITY_UNAVAILABLE)
+        elif not params.viability_applicable:
+            add_code(WARNING_CODES.VIABILITY_UNAVAILABLE)
 
         return CountSummary(
             live_count=total_live,
@@ -319,10 +512,19 @@ class CountingEngine:
             density_status=density_status,
             warnings=warnings,
             chamber_depth_mm=depth_mm,
-            viability_available=viability_available,
+            viability_available=effective_viability_available,
             counted_area_mm2=round(counted_area, 6),
             is_partial_grid=partial,
             clipped_squares=len(clipped),
+            warning_codes=warning_codes,
+            range_status=range_status,
+            range_reason=range_reason,
+            packing_fraction=round(packing_fraction, 6),
+            unexplained_pct=clean_unexplained,
+            occupied_pct=clean_occupied,
+            viability_ci95_low=viab_ci_low,
+            viability_ci95_high=viab_ci_high,
+            dispersion_p_value=round(dispersion_p, 6) if dispersion_p is not None else None,
         )
 
     @staticmethod
@@ -342,12 +544,35 @@ class CountingEngine:
         viability_percent: float = 100.0,
     ) -> SeedingPlan:
         """Compute exact cell suspension and fresh media volumes for plating/passaging."""
-        eff_conc = concentration_per_ml * (viability_percent / 100.0 if use_live_only else 1.0)
+        if (
+            not math.isfinite(concentration_per_ml)
+            or not math.isfinite(target_cells_per_well)
+            or not math.isfinite(volume_per_well_ml)
+            or not math.isfinite(overage_percent)
+            or target_cells_per_well < 0
+            or volume_per_well_ml <= 0
+            or num_wells < 1
+        ):
+            return SeedingPlan(
+                target_cells_per_well=target_cells_per_well if math.isfinite(target_cells_per_well) else 0.0,
+                num_wells=max(1, num_wells),
+                volume_per_well_ml=volume_per_well_ml if math.isfinite(volume_per_well_ml) else 0.0,
+                overage_percent=overage_percent if math.isfinite(overage_percent) else 0.0,
+                total_cells_needed=0.0,
+                total_final_volume_ml=0.0,
+                cell_suspension_ml=0.0,
+                fresh_media_ml=0.0,
+                feasible=False,
+                guidance="Invalid seeding parameters (non-finite, negative target, or non-positive well volume).",
+            )
+        has_viab = viability_percent is not None and math.isfinite(viability_percent)
+        clamped_viab = min(100.0, max(0.0, float(viability_percent))) if has_viab else 100.0
+        eff_conc = concentration_per_ml * (clamped_viab / 100.0 if (use_live_only and has_viab) else 1.0)
         overage_mult = 1.0 + max(0.0, overage_percent) / 100.0
         total_cells = target_cells_per_well * max(1, num_wells) * overage_mult
         total_vol = volume_per_well_ml * max(1, num_wells) * overage_mult
 
-        if eff_conc <= 0:
+        if not math.isfinite(eff_conc) or eff_conc <= 0:
             return SeedingPlan(
                 target_cells_per_well=target_cells_per_well,
                 num_wells=num_wells,
@@ -409,10 +634,11 @@ class CountingEngine:
 def pool_replicate_summaries(summaries: Sequence[CountSummary], sample_name: str = "Pooled") -> Dict[str, Any]:
     """Pool separate photos of one sample into a single result.
 
-    The concentration is the plain mean over all photos. MAD outliers (needs >= 4 photos) are flagged,
-    not dropped; the mean without them is reported alongside. ``cv_percent`` is the between-photo CV.
-    The 95% CI is the wider of Student's t on the between-photo SD and Poisson counting error, so photos
-    that disagree widen it and photos that agree by luck do not make it narrower than counting allows.
+    The concentration is weighted by counted volume (``counted_area_mm2 * chamber_depth_mm``), falling back
+    to equal weight when any photo has missing or non-positive volume. MAD outliers (starting at ``n >= 3``
+    photos) are flagged, never dropped; the mean without them is reported alongside. ``cv_percent`` is the
+    between-photo CV. The 95% CI is the wider of Student's t on the between-photo SD and Poisson counting
+    error, so photos that disagree widen it and photos that agree by luck do not beat counting noise.
     """
     if not summaries:
         raise ValueError("pool_replicate_summaries needs at least one CountSummary")
@@ -420,40 +646,79 @@ def pool_replicate_summaries(summaries: Sequence[CountSummary], sample_name: str
     concs = [s.concentration_per_ml for s in summaries]
     if not all(math.isfinite(c) and c >= 0 for c in concs):
         raise ValueError("All replicate concentrations must be finite and non-negative")
+
+    volumes: List[Optional[float]] = []
+    for s in summaries:
+        area = s.counted_area_mm2
+        depth = s.chamber_depth_mm
+        if (
+            area is not None
+            and depth is not None
+            and math.isfinite(area)
+            and math.isfinite(depth)
+            and area > 0
+            and depth > 0
+        ):
+            volumes.append(area * depth)
+        else:
+            volumes.append(None)
+    volumes_known = all(v is not None and v > 0 for v in volumes)
+    if volumes_known:
+        total_vol = sum(v for v in volumes if v is not None)
+        weights = [(v or 0.0) / total_vol for v in volumes]
+    else:
+        weights = [1.0 / n] * n
+
     # Concentration that one counted cell stands for, in each photo
-    per_cell = [
-        c / s.included_total if s.included_total > 0 and c > 0
-        else s.dilution_factor * 1000.0 / max(s.chamber_depth_mm * s.counted_area_mm2, 1e-12)
-        for c, s in zip(concs, summaries)
-    ]
-    if not all(math.isfinite(k) and k > 0 for k in per_cell):
-        raise ValueError("Replicate volume calibration is not finite")
-    inliers = CountingEngine.robust_inliers(concs, threshold=2.8, per_count=per_cell)
-    mean = sum(concs) / n
-    sd = math.sqrt(sum((c - mean) ** 2 for c in concs) / (n - 1)) if n > 1 else None
+    per_cell: List[float] = []
+    for c, s, vol in zip(concs, summaries, volumes):
+        if s.included_total > 0 and c > 0:
+            k = c / s.included_total
+        elif vol is not None and vol > 0 and math.isfinite(s.dilution_factor) and s.dilution_factor > 0:
+            k = s.dilution_factor * 1000.0 / vol
+        else:
+            k = 0.0
+        if not math.isfinite(k) or k < 0:
+            raise ValueError("Replicate volume calibration is not finite")
+        per_cell.append(k)
+
+    inliers = CountingEngine.robust_inliers(concs, threshold=2.8, per_count=per_cell, min_n=3)
+    mean = sum(c * w for c, w in zip(concs, weights))
+    plain_mean = sum(concs) / n
+    sd = math.sqrt(sum((c - plain_mean) ** 2 for c in concs) / (n - 1)) if n > 1 else None
     cv = 100.0 * sd / mean if sd is not None and mean > 0 else None
 
-    # Each photo's c = count * k, so Var(c) = c * k. Handles photos with unequal volume or dilution.
-    half_width = 1.96 * math.sqrt(sum(c * k for c, k in zip(concs, per_cell))) / n
+    # Each photo's c = count * k, so Var(c) = c * k and Var(sum(w_i * c_i)) = sum(w_i^2 * c_i * k_i).
+    var_poisson = sum((w * w) * c * k for w, c, k in zip(weights, concs, per_cell))
+    half_width = 1.96 * math.sqrt(max(var_poisson, 0.0))
     if sd is not None:
-        half_width = max(half_width, float(stdtrit(n - 1, 0.975)) * sd / math.sqrt(n))
+        eff_se = sd * math.sqrt(sum(w * w for w in weights))
+        half_width = max(half_width, float(stdtrit(n - 1, 0.975)) * eff_se)
     if mean > 0:
         ci_low, ci_high = max(0.0, mean - half_width), mean + half_width
-    else:
+    elif all(k > 0 for k in per_cell):
         # No cells in any photo: the photos add up to one larger empty volume
         ci_low, ci_high = 0.0, ZERO_COUNT_UPPER_95 / sum(1.0 / k for k in per_cell)
+    else:
+        ci_low, ci_high = 0.0, 0.0
     if not (math.isfinite(ci_low) and math.isfinite(ci_high)):
         raise ValueError("Pooled confidence interval is not finite")
 
     stained = [s for s in summaries if s.viability_available]
     live = sum(s.included_live for s in stained)
     dead = sum(s.included_dead for s in stained)
-    kept = [c for c, ok in zip(concs, inliers) if ok]
+    kept_pairs = [(c, w) for c, w, ok in zip(concs, weights, inliers) if ok]
+    kept_w_sum = sum(w for _, w in kept_pairs)
+    mean_without_outliers = (
+        sum(c * w for c, w in kept_pairs) / kept_w_sum if kept_w_sum > 0 else mean
+    )
     outliers = [i for i, ok in enumerate(inliers) if not ok]
 
     warnings: List[str] = []
     if outliers:
         warnings.append(f"Photo(s) {[i + 1 for i in outliers]} flagged as MAD outlier(s); check them before using the pooled mean.")
+    if n > 1 and not volumes_known:
+        warnings.append("Counted volume is unknown for some photos, so all photos have equal weight.")
     if stained and len(stained) < n:
         warnings.append(f"Viability uses only the {len(stained)} of {n} photos that have color.")
 
@@ -466,6 +731,7 @@ def pool_replicate_summaries(summaries: Sequence[CountSummary], sample_name: str
     return {
         "sample_name": sample_name,
         "photo_count": n,
+        "weighting": "volume" if volumes_known else "equal",
         "chamber_type": shared([s.chamber_type for s in summaries], "chamber type"),
         "grid_mode": shared([s.grid_mode for s in summaries], "grid mode"),
         "dilution_factor": shared([s.dilution_factor for s in summaries], "dilution factor"),
@@ -479,7 +745,7 @@ def pool_replicate_summaries(summaries: Sequence[CountSummary], sample_name: str
         "cv_percent": round(cv, 2) if cv is not None else None,
         "ci95_low": round(ci_low, 1),
         "ci95_high": round(ci_high, 1),
-        "concentration_per_ml_without_outliers": round(sum(kept) / len(kept), 1),
+        "concentration_per_ml_without_outliers": round(mean_without_outliers, 1),
         "outlier_photos": outliers,
         "per_photo": [
             {

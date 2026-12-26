@@ -17,30 +17,33 @@ extension AnalysisResult {
         return depth == summary.chamberType.depthMm ? name : name + String(format: ", depth set to %g mm", depth)
     }
 
-    /// "94.2%", or "N/A" when live and dead could not be told apart.
-    var viabilityText: String {
-        summary.viabilityAvailable ? String(format: "%.1f%%", summary.viabilityPercent) : "N/A"
+    /// Nil when live and dead could not be told apart, or when there are no cells.
+    var shownViabilityPercent: Double? { showsViability && summary.includedTotal > 0 ? summary.viabilityPercent : nil }
+
+    /// "94.2%", or "N/A" without a viability.
+    var viabilityText: String { shownViabilityPercent.map { String(format: "%.1f%%", $0) } ?? "N/A" }
+
+    /// "95% CI: 71 to 92%". Nil without a viability, and from 100 cells on, where the interval is narrow.
+    var viabilityIntervalText: String? {
+        guard showsViability, summary.includedTotal < 100, let low = summary.viabilityCI95Low, let high = summary.viabilityCI95High else {
+            return nil
+        }
+        return String(format: "95%% CI: %.0f to %.0f%%", low, high)
+    }
+
+    /// True when stained and unstained nuclei are counted together.
+    var countsNuclei: Bool { params.countsStainedAsTarget }
+
+    /// "72 (sharp)" on the scale of the engine contract: soft below 25, blurred below 10.
+    var focusText: String {
+        let codes = currentCodes
+        let word = codes.contains(.focusFail) ? "blurred" : codes.contains(.focusSoft) ? "soft" : "sharp"
+        return String(format: "%.0f (%@)", min(100, quality.focusScore), word) // very sharp photos score higher
     }
 
     /// "±12.3%", or "n/a" when no cells were counted.
     var cvText: String {
         summary.includedTotal > 0 ? String(format: "±%.1f%%", summary.poissonCVPercent) : "n/a"
-    }
-
-    /// Why the concentration must not be used as it is, or nil when it may be.
-    var alertText: String? {
-        var reasons: [String] = []
-        if calibration.scaleEstimated {
-            reasons.append("The scale is a guess, so the concentration can be off several-fold. "
-                + "Enter the px/µm in Settings and re-analyze"
-                + (calibration.gridMode == .freeFOV ? "." : ", or retake the photo with the grid lines in view."))
-        }
-        if quality.focusScore < params.minFocusScore {
-            reasons.append("The photo is out of focus. Refocus and retake it.")
-        } else if quality.status == .fail, reasons.isEmpty {
-            reasons.append("The photo failed quality control. Check the warnings and retake it.")
-        }
-        return calibration.scaleEstimated || quality.status == .fail ? reasons.joined(separator: " ") : nil
     }
 
     /// How the concentration was calculated, for the area that was actually counted.

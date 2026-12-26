@@ -119,11 +119,13 @@ public enum ImageBridge {
             cg.strokePath()
             cg.restoreGState()
 
+            let showsViability = analysis.showsViability
             for cell in analysis.cells {
                 let r = max(4.5, cell.radiusPx)
                 let rect = CGRect(x: cell.x - r, y: cell.y - r, width: r * 2, height: r * 2)
                 let color: UIColor = !cell.isIncluded
                     ? .systemGray
+                    : !showsViability ? .systemTeal
                     : (cell.isLive ? UIColor(red: 0.06, green: 0.72, blue: 0.50, alpha: 1) : UIColor(red: 0.95, green: 0.25, blue: 0.37, alpha: 1))
                 cg.setStrokeColor(color.cgColor)
                 cg.setLineWidth(lw)

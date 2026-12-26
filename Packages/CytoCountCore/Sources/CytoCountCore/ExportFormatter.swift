@@ -43,18 +43,21 @@ public enum ExportFormatter {
         return "'" + value
     }
 
-    /// Same columns and order as the Python and web engines.
+    /// Column names shared with the Python and web engines (`summary_csv_required_columns` in `contract/spec.json`).
+    /// The live, dead and total counts are the cells inside the counted squares.
     private static let summaryHeaders = [
         "timestamp_utc", "sample_name", "project", "operator", "chamber_type", "grid_mode",
-        "dilution_factor", "squares_counted", "counted_area_mm2", "is_partial_grid", "included_live", "included_dead", "included_total",
+        "dilution_factor", "squares_counted", "counted_area_mm2", "is_partial_grid", "live_count", "dead_count", "total_count",
         "viability_percent", "mean_per_large_square", "concentration_cells_per_ml",
         "ci95_low_cells_per_ml", "ci95_high_cells_per_ml", "poisson_cv_percent",
         "px_per_micron", "focus_score", "glare_ratio", "qc_status", "chamber_depth_mm", "notes",
+        "range_status", "range_reason", "unexplained_pct", "engine", "engine_version",
     ]
 
     private static func summaryFields(_ record: BulkExportRecord) -> [String] {
         let s = record.result.summary
         let q = record.result.quality
+        let showsViability = record.result.showsViability
         return [
             ISO8601DateFormatter().string(from: record.timestamp),
             plainText(record.sampleName),
@@ -66,10 +69,10 @@ public enum ExportFormatter {
             String(s.squaresCounted),
             String(format: "%.4f", s.countedAreaMm2),
             s.isPartialGrid ? "true" : "false",
-            s.viabilityAvailable ? String(s.includedLive) : "",
-            s.viabilityAvailable ? String(s.includedDead) : "",
+            showsViability ? String(s.includedLive) : "",
+            showsViability ? String(s.includedDead) : "",
             String(s.includedTotal),
-            s.viabilityAvailable ? String(format: "%.2f", s.viabilityPercent) : "",
+            showsViability ? String(format: "%.2f", s.viabilityPercent) : "",
             String(format: "%.2f", s.meanPerLargeSquare),
             String(format: "%.4e", s.concentrationPerML),
             String(format: "%.4e", s.concentrationCI95Low),
@@ -81,6 +84,11 @@ public enum ExportFormatter {
             q.status.rawValue,
             String(format: "%.4f", record.result.params.effectiveDepthMm),
             plainText(record.notes),
+            s.rangeStatus,
+            s.rangeReason,
+            s.unexplainedPct.map { String(format: "%.2f", $0) } ?? "",
+            CytoCountEngine.name,
+            CytoCountEngine.version,
         ]
     }
 
@@ -105,7 +113,7 @@ public enum ExportFormatter {
     public static func bulkSummaryCSV(records: [BulkExportRecord]) -> String {
         let header = summaryHeaders + ["viability_available"]
         let rows = records.map { record in
-            summaryFields(record) + [record.result.summary.viabilityAvailable ? "true" : "false"]
+            summaryFields(record) + [record.result.showsViability ? "true" : "false"]
         }
         return ([header] + rows)
             .map { $0.map(csvEscape).joined(separator: ",") + "\r\n" }

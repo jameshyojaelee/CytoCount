@@ -1,0 +1,1581 @@
+{
+  "schema_version": 1,
+  "description": "Inputs and exact results of the shared counting math. Values follow from the formulas given here, not from any engine.",
+  "comparison": {
+    "relative_tolerance": 1e-06,
+    "absolute_tolerance": 1e-09,
+    "reported_decimals": {
+      "viability_percent": 2,
+      "viability_ci95_low": 2,
+      "viability_ci95_high": 2,
+      "poisson_cv_percent": 2,
+      "mean_per_large_square": 2,
+      "counted_area_mm2": 4,
+      "concentration_per_ml": 1,
+      "concentration_ci95_low": 1,
+      "concentration_ci95_high": 1,
+      "between_photo_sd": 1,
+      "between_photo_cv_percent": 2,
+      "counting_half_width": 1,
+      "spread_half_width": 1,
+      "total_cells_needed": 0,
+      "total_final_volume_ml": 3,
+      "cell_suspension_ml": 4,
+      "fresh_media_ml": 4
+    },
+    "rule": "Unrounded values must agree within the tolerances. An engine that publishes a field rounded may also be off by half a unit of the listed decimal. Counts, flags and square indices must be equal. null means the value must be withheld (null, blank, or viability_available = false)."
+  },
+  "constants": {
+    "confidence_level": 0.95,
+    "z_two_sided_95": 1.959963984540054,
+    "zero_count_upper_95": 3.688879454113936,
+    "clip_coverage_min": 0.92,
+    "outlier_threshold": 2.8,
+    "outlier_min_squares": 4,
+    "outlier_min_photos": 3
+  },
+  "formulas": {
+    "poisson_ci": "low = chi2_inv(0.025, 2N) / 2 (0 when N = 0); high = chi2_inv(0.975, 2N + 2) / 2",
+    "viability_ci": "Wilson score interval: (p + z^2/2n -/+ z sqrt(p(1-p)/n + z^2/4n^2)) / (1 + z^2/n), with the unrounded z",
+    "concentration": "N * 1000 * dilution / (counted_area_mm2 * depth_mm); the interval scales the Poisson limits the same way",
+    "counted_area": "sum of the visible fractions of the counted squares, times the area of one square",
+    "mean_per_large_square": "N per visible square; per mm2 for free_fov and partial grids",
+    "pooled_mean": "sum(w_i * c_i), w_i = area_i * depth_i / sum(area * depth)",
+    "between_photo_sd": "sample SD (n - 1) of the c_i about their plain mean; the CV divides it by the pooled mean",
+    "counting_half_width": "1.96 * sqrt(sum((w_i * c_i)^2 / N_i)) over photos with cells",
+    "spread_half_width": "t_inv(0.975, n - 1) * SD * sqrt(sum(w_i^2)); 0 for one photo",
+    "pooled_ci": "a normal approximation, unlike the exact interval of a single photo: pooled mean -/+ the wider half width, never below 0. Without any cells: 0 to zero_count_upper_95 / sum(volume_i / (1000 * dilution_i))",
+    "outliers": "|v - median| > 2.8 * max(1.4826 * MAD, counting noise at the median)",
+    "border": "a square owns its top and left edges; its bottom and right edges belong to the next square or to none"
+  },
+  "poisson_ci": {
+    "cases": [
+      {"id": "n0", "n": 0, "low": 0.0, "high": 3.688879454113936},
+      {"id": "n1", "n": 1, "low": 0.025317807984289876, "high": 5.571643390938898},
+      {"id": "n2", "n": 2, "low": 0.24220927854396496, "high": 7.224687667723959},
+      {"id": "n5", "n": 5, "low": 1.6234863901184204, "high": 11.66833207932267},
+      {"id": "n15", "n": 15, "low": 8.395386132783312, "high": 24.740218871485855},
+      {"id": "n30", "n": 30, "low": 20.240874021420915, "high": 42.82686539480766},
+      {"id": "n100", "n": 100, "low": 81.36399125092314, "high": 121.62679379242638},
+      {"id": "n101", "n": 101, "low": 82.26615879303894, "high": 122.72415570583051},
+      {"id": "n250", "n": 250, "low": 219.9679956309373, "high": 282.98770504231607},
+      {"id": "n1000", "n": 1000, "low": 938.9730184076952, "high": 1063.952136016302}
+    ]
+  },
+  "viability_ci": {
+    "cases": [
+      {
+        "id": "live0_dead0",
+        "live": 0,
+        "dead": 0,
+        "viability_percent": null,
+        "low_percent": null,
+        "high_percent": null
+      },
+      {
+        "id": "live1_dead0",
+        "live": 1,
+        "dead": 0,
+        "viability_percent": 100.0,
+        "low_percent": 20.654931437723743,
+        "high_percent": 100.0
+      },
+      {
+        "id": "live0_dead1",
+        "live": 0,
+        "dead": 1,
+        "viability_percent": 0.0,
+        "low_percent": 0.0,
+        "high_percent": 79.34506856227625
+      },
+      {
+        "id": "live13_dead2",
+        "live": 13,
+        "dead": 2,
+        "viability_percent": 86.66666666666667,
+        "low_percent": 62.11801716767764,
+        "high_percent": 96.26387408969347
+      },
+      {
+        "id": "live15_dead0",
+        "live": 15,
+        "dead": 0,
+        "viability_percent": 100.0,
+        "low_percent": 79.61166989641514,
+        "high_percent": 100.0
+      },
+      {
+        "id": "live0_dead15",
+        "live": 0,
+        "dead": 15,
+        "viability_percent": 0.0,
+        "low_percent": 0.0,
+        "high_percent": 20.388330103584863
+      },
+      {
+        "id": "live50_dead50",
+        "live": 50,
+        "dead": 50,
+        "viability_percent": 50.0,
+        "low_percent": 40.383153036599566,
+        "high_percent": 59.61684696340044
+      },
+      {
+        "id": "live87_dead13",
+        "live": 87,
+        "dead": 13,
+        "viability_percent": 87.0,
+        "low_percent": 79.01964855992357,
+        "high_percent": 92.24283257275948
+      },
+      {
+        "id": "live100_dead0",
+        "live": 100,
+        "dead": 0,
+        "viability_percent": 100.0,
+        "low_percent": 96.30065017930143,
+        "high_percent": 100.0
+      },
+      {
+        "id": "live450_dead50",
+        "live": 450,
+        "dead": 50,
+        "viability_percent": 90.0,
+        "low_percent": 87.057809036806,
+        "high_percent": 92.33224372626984
+      }
+    ]
+  },
+  "border_inclusion": {
+    "cases": [
+      {
+        "id": "single_square",
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "points": [
+          {"x": 50.0, "y": 50.0, "square": 0},
+          {"x": 549.5, "y": 549.5, "square": 0},
+          {"x": 50.0, "y": 549.5, "square": 0},
+          {"x": 549.5, "y": 50.0, "square": 0},
+          {"x": 550.0, "y": 300.0, "square": null},
+          {"x": 300.0, "y": 550.0, "square": null},
+          {"x": 49.5, "y": 300.0, "square": null},
+          {"x": 300.0, "y": 49.5, "square": null},
+          {"x": 550.0, "y": 550.0, "square": null}
+        ]
+      },
+      {
+        "id": "full_grid",
+        "calibration": {
+          "grid_mode": "full_grid_3mm",
+          "px_per_micron": 0.25,
+          "origin_x": 25.0,
+          "origin_y": 25.0,
+          "grid_width_px": 750.0,
+          "grid_height_px": 750.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "points": [
+          {"x": 25.0, "y": 25.0, "square": 0},
+          {"x": 274.5, "y": 100.0, "square": 0},
+          {"x": 275.0, "y": 100.0, "square": 1},
+          {"x": 100.0, "y": 275.0, "square": 3},
+          {"x": 275.0, "y": 275.0, "square": 4},
+          {"x": 525.0, "y": 525.0, "square": 8},
+          {"x": 774.5, "y": 774.5, "square": 8},
+          {"x": 775.0, "y": 100.0, "square": null},
+          {"x": 100.0, "y": 775.0, "square": null},
+          {"x": 24.5, "y": 100.0, "square": null}
+        ]
+      },
+      {
+        "id": "center_5x5",
+        "calibration": {
+          "grid_mode": "center_5x5_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "points": [
+          {"x": 50.0, "y": 50.0, "square": 0},
+          {"x": 149.5, "y": 60.0, "square": 0},
+          {"x": 150.0, "y": 60.0, "square": 1},
+          {"x": 60.0, "y": 150.0, "square": 5},
+          {"x": 250.0, "y": 250.0, "square": 12},
+          {"x": 450.0, "y": 450.0, "square": 24},
+          {"x": 549.5, "y": 549.5, "square": 24},
+          {"x": 550.0, "y": 60.0, "square": null},
+          {"x": 60.0, "y": 550.0, "square": null}
+        ]
+      },
+      {
+        "id": "partial_grid",
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 1.0,
+          "origin_x": 0.0,
+          "origin_y": 0.0,
+          "grid_width_px": 1000.0,
+          "grid_height_px": 1000.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": true,
+          "sub_grid_rows": 2,
+          "sub_grid_cols": 3,
+          "sub_square_area_mm2": 0.0625,
+          "sub_square_origin_x": 0.0,
+          "sub_square_origin_y": 0.0,
+          "sub_square_step_x": 250.0,
+          "sub_square_step_y": 250.0,
+          "square_coverages": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        },
+        "points": [
+          {"x": 0.0, "y": 0.0, "square": 0},
+          {"x": 249.5, "y": 10.0, "square": 0},
+          {"x": 250.0, "y": 10.0, "square": 1},
+          {"x": 10.0, "y": 250.0, "square": 3},
+          {"x": 500.0, "y": 250.0, "square": 5},
+          {"x": 749.5, "y": 499.5, "square": 5},
+          {"x": 750.0, "y": 10.0, "square": null},
+          {"x": 10.0, "y": 500.0, "square": null}
+        ]
+      }
+    ]
+  },
+  "summarize": {
+    "note": "Each entry of cells stands for `repeat` cells at the same position.",
+    "cases": [
+      {
+        "id": "single_n0",
+        "covers": "No cells: zero with an exact upper limit",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [],
+        "expected": {
+          "live_count": 0,
+          "dead_count": 0,
+          "total_count": 0,
+          "included_live": 0,
+          "included_dead": 0,
+          "included_total": 0,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 1.0,
+          "mean_per_large_square": 0.0,
+          "concentration_per_ml": 0.0,
+          "concentration_ci95_low": 0.0,
+          "concentration_ci95_high": 73777.58908227872,
+          "poisson_cv_percent": 0.0,
+          "viability_available": true,
+          "viability_percent": null,
+          "viability_ci95_low": null,
+          "viability_ci95_high": null
+        }
+      },
+      {
+        "id": "single_n1",
+        "covers": "One cell",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [{"x": 300.0, "y": 300.0, "is_live": true, "repeat": 1}],
+        "expected": {
+          "live_count": 1,
+          "dead_count": 0,
+          "total_count": 1,
+          "included_live": 1,
+          "included_dead": 0,
+          "included_total": 1,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 1.0,
+          "mean_per_large_square": 1.0,
+          "concentration_per_ml": 20000.0,
+          "concentration_ci95_low": 506.35615968579754,
+          "concentration_ci95_high": 111432.86781877796,
+          "poisson_cv_percent": 100.0,
+          "viability_available": true,
+          "viability_percent": 100.0,
+          "viability_ci95_low": 20.654931437723743,
+          "viability_ci95_high": 100.0
+        }
+      },
+      {
+        "id": "single_n15",
+        "covers": "Few cells, wide viability interval",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 300.0, "y": 300.0, "is_live": true, "repeat": 13},
+          {"x": 300.0, "y": 300.0, "is_live": false, "repeat": 2}
+        ],
+        "expected": {
+          "live_count": 13,
+          "dead_count": 2,
+          "total_count": 15,
+          "included_live": 13,
+          "included_dead": 2,
+          "included_total": 15,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 1.0,
+          "mean_per_large_square": 15.0,
+          "concentration_per_ml": 300000.0,
+          "concentration_ci95_low": 167907.72265566624,
+          "concentration_ci95_high": 494804.3774297171,
+          "poisson_cv_percent": 25.81988897471611,
+          "viability_available": true,
+          "viability_percent": 86.66666666666667,
+          "viability_ci95_low": 62.11801716767764,
+          "viability_ci95_high": 96.26387408969347
+        }
+      },
+      {
+        "id": "single_n100",
+        "covers": "100 cells, two of them outside the square",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 300.0, "y": 300.0, "is_live": true, "repeat": 90},
+          {"x": 300.0, "y": 300.0, "is_live": false, "repeat": 10},
+          {"x": 20.0, "y": 300.0, "is_live": true, "repeat": 1},
+          {"x": 580.0, "y": 300.0, "is_live": false, "repeat": 1}
+        ],
+        "expected": {
+          "live_count": 91,
+          "dead_count": 11,
+          "total_count": 102,
+          "included_live": 90,
+          "included_dead": 10,
+          "included_total": 100,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 1.0,
+          "mean_per_large_square": 100.0,
+          "concentration_per_ml": 2000000.0,
+          "concentration_ci95_low": 1627279.8250184627,
+          "concentration_ci95_high": 2432535.8758485275,
+          "poisson_cv_percent": 10.0,
+          "viability_available": true,
+          "viability_percent": 90.0,
+          "viability_ci95_low": 82.56343384950866,
+          "viability_ci95_high": 94.47708629393249
+        }
+      },
+      {
+        "id": "grayscale_n20",
+        "covers": "No color, so viability is withheld",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": true,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [{"x": 300.0, "y": 300.0, "is_live": true, "repeat": 20}],
+        "expected": {
+          "live_count": 20,
+          "dead_count": 0,
+          "total_count": 20,
+          "included_live": 20,
+          "included_dead": 0,
+          "included_total": 20,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 1.0,
+          "mean_per_large_square": 20.0,
+          "concentration_per_ml": 400000.0,
+          "concentration_ci95_low": 244330.39170807888,
+          "concentration_ci95_high": 617767.5580534919,
+          "poisson_cv_percent": 22.360679774997894,
+          "viability_available": false,
+          "viability_percent": null,
+          "viability_ci95_low": null,
+          "viability_ci95_high": null
+        }
+      },
+      {
+        "id": "full_grid_default_corners",
+        "covers": "3x3 default corners, with empty and unselected squares",
+        "image_width": 800,
+        "image_height": 800,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "full_grid_3mm",
+          "px_per_micron": 0.25,
+          "origin_x": 25.0,
+          "origin_y": 25.0,
+          "grid_width_px": 750.0,
+          "grid_height_px": 750.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 150.0, "y": 150.0, "is_live": true, "repeat": 30},
+          {"x": 150.0, "y": 150.0, "is_live": false, "repeat": 4},
+          {"x": 400.0, "y": 150.0, "is_live": true, "repeat": 40},
+          {"x": 400.0, "y": 150.0, "is_live": false, "repeat": 1},
+          {"x": 650.0, "y": 150.0, "is_live": true, "repeat": 25},
+          {"x": 650.0, "y": 150.0, "is_live": false, "repeat": 5},
+          {"x": 150.0, "y": 650.0, "is_live": true, "repeat": 33},
+          {"x": 150.0, "y": 650.0, "is_live": false, "repeat": 3}
+        ],
+        "expected": {
+          "live_count": 128,
+          "dead_count": 13,
+          "total_count": 141,
+          "included_live": 88,
+          "included_dead": 12,
+          "included_total": 100,
+          "selected_squares": [0, 2, 6, 8],
+          "outlier_squares": [8],
+          "squares_counted": 4,
+          "counted_area_mm2": 4.0,
+          "mean_per_large_square": 25.0,
+          "concentration_per_ml": 500000.0,
+          "concentration_ci95_low": 406819.9562546157,
+          "concentration_ci95_high": 608133.9689621319,
+          "poisson_cv_percent": 10.0,
+          "viability_available": true,
+          "viability_percent": 88.0,
+          "viability_ci95_low": 80.18790057328857,
+          "viability_ci95_high": 93.0005935629805
+        }
+      },
+      {
+        "id": "full_grid_outlier_kept",
+        "covers": "An outlier square is flagged and still counted",
+        "image_width": 800,
+        "image_height": 800,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "full_grid_3mm",
+          "px_per_micron": 0.25,
+          "origin_x": 25.0,
+          "origin_y": 25.0,
+          "grid_width_px": 750.0,
+          "grid_height_px": 750.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 150.0, "y": 150.0, "is_live": true, "repeat": 45},
+          {"x": 150.0, "y": 150.0, "is_live": false, "repeat": 5},
+          {"x": 650.0, "y": 150.0, "is_live": true, "repeat": 46},
+          {"x": 650.0, "y": 150.0, "is_live": false, "repeat": 4},
+          {"x": 150.0, "y": 650.0, "is_live": true, "repeat": 44},
+          {"x": 150.0, "y": 650.0, "is_live": false, "repeat": 6},
+          {"x": 650.0, "y": 650.0, "is_live": true, "repeat": 400},
+          {"x": 650.0, "y": 650.0, "is_live": false, "repeat": 100}
+        ],
+        "expected": {
+          "live_count": 535,
+          "dead_count": 115,
+          "total_count": 650,
+          "included_live": 535,
+          "included_dead": 115,
+          "included_total": 650,
+          "selected_squares": [0, 2, 6, 8],
+          "outlier_squares": [8],
+          "squares_counted": 4,
+          "counted_area_mm2": 4.0,
+          "mean_per_large_square": 162.5,
+          "concentration_per_ml": 3250000.0,
+          "concentration_ci95_low": 3004921.5895887683,
+          "concentration_ci95_high": 3509741.0346627,
+          "poisson_cv_percent": 3.9223227027636804,
+          "viability_available": true,
+          "viability_percent": 82.3076923076923,
+          "viability_ci95_low": 79.18673568427168,
+          "viability_ci95_high": 85.0490196863859
+        }
+      },
+      {
+        "id": "clipped_default_skips_cut_corners",
+        "covers": "Default corners leave out squares cut off by the photo",
+        "image_width": 800,
+        "image_height": 800,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "full_grid_3mm",
+          "px_per_micron": 0.25,
+          "origin_x": -125.0,
+          "origin_y": 25.0,
+          "grid_width_px": 750.0,
+          "grid_height_px": 750.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false,
+          "square_coverages": [0.5, 1.0, 1.0, 0.5, 1.0, 1.0, 0.5, 1.0, 1.0]
+        },
+        "cells": [
+          {"x": 0.0, "y": 150.0, "is_live": true, "repeat": 12},
+          {"x": 0.0, "y": 150.0, "is_live": false, "repeat": 1},
+          {"x": 500.0, "y": 150.0, "is_live": true, "repeat": 24},
+          {"x": 500.0, "y": 150.0, "is_live": false, "repeat": 2},
+          {"x": 0.0, "y": 650.0, "is_live": true, "repeat": 10},
+          {"x": 0.0, "y": 650.0, "is_live": false, "repeat": 3},
+          {"x": 500.0, "y": 650.0, "is_live": true, "repeat": 26},
+          {"x": 500.0, "y": 650.0, "is_live": false, "repeat": 4}
+        ],
+        "expected": {
+          "live_count": 72,
+          "dead_count": 10,
+          "total_count": 82,
+          "included_live": 50,
+          "included_dead": 6,
+          "included_total": 56,
+          "selected_squares": [2, 8],
+          "outlier_squares": [],
+          "squares_counted": 2,
+          "counted_area_mm2": 2.0,
+          "mean_per_large_square": 28.0,
+          "concentration_per_ml": 560000.0,
+          "concentration_ci95_low": 423017.98182630213,
+          "concentration_ci95_high": 727206.5800758494,
+          "poisson_cv_percent": 13.363062095621219,
+          "viability_available": true,
+          "viability_percent": 89.28571428571429,
+          "viability_ci95_low": 78.53155482892853,
+          "viability_ci95_high": 94.99606442888293
+        }
+      },
+      {
+        "id": "clipped_hand_picked_is_weighted",
+        "covers": "Hand-picked clipped squares count for their visible area",
+        "image_width": 800,
+        "image_height": 800,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": [0, 1, 2],
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "full_grid_3mm",
+          "px_per_micron": 0.25,
+          "origin_x": -125.0,
+          "origin_y": 25.0,
+          "grid_width_px": 750.0,
+          "grid_height_px": 750.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false,
+          "square_coverages": [0.5, 1.0, 1.0, 0.5, 1.0, 1.0, 0.5, 1.0, 1.0]
+        },
+        "cells": [
+          {"x": 0.0, "y": 150.0, "is_live": true, "repeat": 12},
+          {"x": 0.0, "y": 150.0, "is_live": false, "repeat": 1},
+          {"x": 250.0, "y": 150.0, "is_live": true, "repeat": 24},
+          {"x": 250.0, "y": 150.0, "is_live": false, "repeat": 3},
+          {"x": 500.0, "y": 150.0, "is_live": true, "repeat": 24},
+          {"x": 500.0, "y": 150.0, "is_live": false, "repeat": 2}
+        ],
+        "expected": {
+          "live_count": 60,
+          "dead_count": 6,
+          "total_count": 66,
+          "included_live": 60,
+          "included_dead": 6,
+          "included_total": 66,
+          "selected_squares": [0, 1, 2],
+          "outlier_squares": [],
+          "squares_counted": 3,
+          "counted_area_mm2": 2.5,
+          "mean_per_large_square": 26.4,
+          "concentration_per_ml": 528000.0,
+          "concentration_ci95_low": 408355.1617491303,
+          "concentration_ci95_high": 671745.4595400544,
+          "poisson_cv_percent": 12.309149097933272,
+          "viability_available": true,
+          "viability_percent": 90.9090909090909,
+          "viability_ci95_low": 81.55127011503411,
+          "viability_ci95_high": 95.76670249294885
+        }
+      },
+      {
+        "id": "partial_grid_250um",
+        "covers": "Partial grid of 0.25 mm sub-squares; clipped ones are left out",
+        "image_width": 625,
+        "image_height": 500,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 1.0,
+          "origin_x": 0.0,
+          "origin_y": 0.0,
+          "grid_width_px": 1000.0,
+          "grid_height_px": 1000.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": true,
+          "sub_grid_rows": 2,
+          "sub_grid_cols": 3,
+          "sub_square_area_mm2": 0.0625,
+          "sub_square_origin_x": 0.0,
+          "sub_square_origin_y": 0.0,
+          "sub_square_step_x": 250.0,
+          "sub_square_step_y": 250.0,
+          "square_coverages": [1.0, 1.0, 0.5, 1.0, 1.0, 0.5]
+        },
+        "cells": [
+          {"x": 125.0, "y": 125.0, "is_live": true, "repeat": 6},
+          {"x": 125.0, "y": 125.0, "is_live": false, "repeat": 1},
+          {"x": 375.0, "y": 125.0, "is_live": true, "repeat": 4},
+          {"x": 625.0, "y": 125.0, "is_live": true, "repeat": 2},
+          {"x": 125.0, "y": 375.0, "is_live": true, "repeat": 5},
+          {"x": 125.0, "y": 375.0, "is_live": false, "repeat": 2},
+          {"x": 375.0, "y": 375.0, "is_live": true, "repeat": 7},
+          {"x": 375.0, "y": 375.0, "is_live": false, "repeat": 1}
+        ],
+        "expected": {
+          "live_count": 24,
+          "dead_count": 4,
+          "total_count": 28,
+          "included_live": 22,
+          "included_dead": 4,
+          "included_total": 26,
+          "selected_squares": [0, 1, 3, 4],
+          "outlier_squares": [],
+          "squares_counted": 4,
+          "counted_area_mm2": 0.25,
+          "mean_per_large_square": 104.0,
+          "concentration_per_ml": 2080000.0,
+          "concentration_ci95_low": 1358725.0572477072,
+          "concentration_ci95_high": 3047681.9266500017,
+          "poisson_cv_percent": 19.611613513818405,
+          "viability_available": true,
+          "viability_percent": 84.61538461538461,
+          "viability_ci95_low": 66.46880067178652,
+          "viability_ci95_high": 93.84996627642164
+        }
+      },
+      {
+        "id": "center_5x5_default",
+        "covers": "5x5 sub-squares of 0.2 mm: four corners and the center",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "center_5x5_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 100.0, "y": 100.0, "is_live": true, "repeat": 20},
+          {"x": 100.0, "y": 100.0, "is_live": false, "repeat": 2},
+          {"x": 500.0, "y": 100.0, "is_live": true, "repeat": 18},
+          {"x": 500.0, "y": 100.0, "is_live": false, "repeat": 1},
+          {"x": 300.0, "y": 200.0, "is_live": true, "repeat": 30},
+          {"x": 300.0, "y": 300.0, "is_live": true, "repeat": 22},
+          {"x": 300.0, "y": 300.0, "is_live": false, "repeat": 3},
+          {"x": 100.0, "y": 500.0, "is_live": true, "repeat": 19},
+          {"x": 100.0, "y": 500.0, "is_live": false, "repeat": 2},
+          {"x": 500.0, "y": 500.0, "is_live": true, "repeat": 21},
+          {"x": 500.0, "y": 500.0, "is_live": false, "repeat": 1}
+        ],
+        "expected": {
+          "live_count": 130,
+          "dead_count": 9,
+          "total_count": 139,
+          "included_live": 100,
+          "included_dead": 9,
+          "included_total": 109,
+          "selected_squares": [0, 4, 12, 20, 24],
+          "outlier_squares": [],
+          "squares_counted": 5,
+          "counted_area_mm2": 0.20000000000000004,
+          "mean_per_large_square": 21.8,
+          "concentration_per_ml": 10899999.999999998,
+          "concentration_ci95_low": 8950034.19456798,
+          "concentration_ci95_high": 13148644.157743517,
+          "poisson_cv_percent": 9.578262852211514,
+          "viability_available": true,
+          "viability_percent": 91.74311926605505,
+          "viability_ci95_low": 85.04878975927596,
+          "viability_ci95_high": 95.59532894588865
+        }
+      },
+      {
+        "id": "fuchs_rosenthal_depth",
+        "covers": "0.2 mm chamber",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "fuchs_rosenthal",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 300.0, "y": 300.0, "is_live": true, "repeat": 40},
+          {"x": 300.0, "y": 300.0, "is_live": false, "repeat": 8}
+        ],
+        "expected": {
+          "live_count": 40,
+          "dead_count": 8,
+          "total_count": 48,
+          "included_live": 40,
+          "included_dead": 8,
+          "included_total": 48,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 1.0,
+          "mean_per_large_square": 48.0,
+          "concentration_per_ml": 480000.0,
+          "concentration_ci95_low": 353914.1082348324,
+          "concentration_ci95_high": 636410.3618212726,
+          "poisson_cv_percent": 14.433756729740645,
+          "viability_available": true,
+          "viability_percent": 83.33333333333333,
+          "viability_ci95_low": 70.4221715987444,
+          "viability_ci95_high": 91.30448642351445
+        }
+      },
+      {
+        "id": "makler_undiluted",
+        "covers": "0.01 mm chamber without dilution",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "makler",
+          "dilution_factor": 1.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 300.0, "y": 300.0, "is_live": true, "repeat": 30},
+          {"x": 300.0, "y": 300.0, "is_live": false, "repeat": 6}
+        ],
+        "expected": {
+          "live_count": 30,
+          "dead_count": 6,
+          "total_count": 36,
+          "included_live": 30,
+          "included_dead": 6,
+          "included_total": 36,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 1.0,
+          "mean_per_large_square": 36.0,
+          "concentration_per_ml": 3600000.0,
+          "concentration_ci95_low": 2521395.7417315226,
+          "concentration_ci95_high": 4983917.448923619,
+          "poisson_cv_percent": 16.666666666666668,
+          "viability_available": true,
+          "viability_percent": 83.33333333333333,
+          "viability_ci95_low": 68.10920568872054,
+          "viability_ci95_high": 92.1295524049819
+        }
+      },
+      {
+        "id": "custom_depth",
+        "covers": "A measured depth replaces the nominal one",
+        "image_width": 600,
+        "image_height": 600,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "neubauer_improved",
+          "dilution_factor": 2.0,
+          "selected_squares": null,
+          "custom_depth_mm": 0.125
+        },
+        "calibration": {
+          "grid_mode": "single_square_1mm",
+          "px_per_micron": 0.5,
+          "origin_x": 50.0,
+          "origin_y": 50.0,
+          "grid_width_px": 500.0,
+          "grid_height_px": 500.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 300.0, "y": 300.0, "is_live": true, "repeat": 30},
+          {"x": 300.0, "y": 300.0, "is_live": false, "repeat": 6}
+        ],
+        "expected": {
+          "live_count": 30,
+          "dead_count": 6,
+          "total_count": 36,
+          "included_live": 30,
+          "included_dead": 6,
+          "included_total": 36,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 1.0,
+          "mean_per_large_square": 36.0,
+          "concentration_per_ml": 576000.0,
+          "concentration_ci95_low": 403423.31867704366,
+          "concentration_ci95_high": 797426.791827779,
+          "poisson_cv_percent": 16.666666666666668,
+          "viability_available": true,
+          "viability_percent": 83.33333333333333,
+          "viability_ci95_low": 68.10920568872054,
+          "viability_ci95_high": 92.1295524049819
+        }
+      },
+      {
+        "id": "countess_3_whole_field",
+        "covers": "Unruled slide: the whole photo is counted",
+        "image_width": 2592,
+        "image_height": 1944,
+        "is_grayscale": false,
+        "params": {
+          "chamber_type": "countess_3",
+          "dilution_factor": 1.0,
+          "selected_squares": null,
+          "custom_depth_mm": null
+        },
+        "calibration": {
+          "grid_mode": "free_fov",
+          "px_per_micron": 1.1481,
+          "origin_x": 0.0,
+          "origin_y": 0.0,
+          "grid_width_px": 2592.0,
+          "grid_height_px": 1944.0,
+          "rotation_deg": 0.0,
+          "is_partial_grid": false
+        },
+        "cells": [
+          {"x": 574.05, "y": 574.05, "is_live": true, "repeat": 180},
+          {"x": 574.05, "y": 574.05, "is_live": false, "repeat": 20}
+        ],
+        "expected": {
+          "live_count": 180,
+          "dead_count": 20,
+          "total_count": 200,
+          "included_live": 180,
+          "included_dead": 20,
+          "included_total": 200,
+          "selected_squares": [0],
+          "outlier_squares": [],
+          "squares_counted": 1,
+          "counted_area_mm2": 3.8227141480748683,
+          "mean_per_large_square": 52.31884787951531,
+          "concentration_per_ml": 523188.4787951531,
+          "concentration_ci95_low": 453188.1693762062,
+          "concentration_ci95_high": 600939.4706667739,
+          "poisson_cv_percent": 7.071067811865475,
+          "viability_available": true,
+          "viability_percent": 90.0,
+          "viability_ci95_low": 85.05941875672826,
+          "viability_ci95_high": 93.43295513309042
+        }
+      }
+    ]
+  },
+  "pooling": {
+    "cases": [
+      {
+        "id": "single_photo",
+        "covers": "One photo keeps its concentration; its interval uses the pooled rule, not the exact Poisson limits",
+        "photos": [
+          {
+            "included_live": 40,
+            "included_dead": 10,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1000000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 1,
+          "weights": [1.0],
+          "concentration_per_ml": 1000000.0,
+          "included_total": 50,
+          "between_photo_sd": null,
+          "between_photo_cv_percent": null,
+          "viability_live": 40,
+          "viability_dead": 10,
+          "viability_percent": 80.0,
+          "viability_ci95_low": 66.9628940677746,
+          "viability_ci95_high": 88.7562499842239,
+          "outlier_photos": [],
+          "counting_half_width": 277185.85822512663,
+          "spread_half_width": 0.0,
+          "concentration_ci95_low": 722814.1417748734,
+          "concentration_ci95_high": 1277185.8582251268
+        }
+      },
+      {
+        "id": "equal_volumes",
+        "covers": "Equal volumes give the plain mean",
+        "photos": [
+          {
+            "included_live": 45,
+            "included_dead": 5,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1000000.0
+          },
+          {
+            "included_live": 48,
+            "included_dead": 4,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1040000.0
+          },
+          {
+            "included_live": 43,
+            "included_dead": 7,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1000000.0
+          },
+          {
+            "included_live": 50,
+            "included_dead": 6,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1120000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 4,
+          "weights": [0.25, 0.25, 0.25, 0.25],
+          "concentration_per_ml": 1040000.0,
+          "included_total": 208,
+          "between_photo_sd": 56568.5424949238,
+          "between_photo_cv_percent": 5.439282932204211,
+          "viability_live": 186,
+          "viability_dead": 22,
+          "viability_percent": 89.42307692307692,
+          "viability_ci95_low": 84.50554510876923,
+          "viability_ci95_high": 92.91084019794836,
+          "outlier_photos": [],
+          "counting_half_width": 141337.6099981884,
+          "spread_half_width": 90013.17452912733,
+          "concentration_ci95_low": 898662.3900018116,
+          "concentration_ci95_high": 1181337.6099981884
+        }
+      },
+      {
+        "id": "unequal_volumes",
+        "covers": "A 4 mm2 photo weighs four times a 1 mm2 photo",
+        "photos": [
+          {
+            "included_live": 180,
+            "included_dead": 20,
+            "counted_area_mm2": 4.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1000000.0
+          },
+          {
+            "included_live": 60,
+            "included_dead": 10,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1400000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 2,
+          "weights": [0.8, 0.2],
+          "concentration_per_ml": 1080000.0,
+          "included_total": 270,
+          "between_photo_sd": 282842.71247461904,
+          "between_photo_cv_percent": 26.189140043946207,
+          "viability_live": 240,
+          "viability_dead": 30,
+          "viability_percent": 88.88888888888889,
+          "viability_ci95_low": 84.581378180114,
+          "viability_ci95_high": 92.10532985320236,
+          "outlier_photos": [],
+          "counting_half_width": 128824.34552521506,
+          "spread_half_width": 2963570.7433076072,
+          "concentration_ci95_low": 0.0,
+          "concentration_ci95_high": 4043570.7433076072
+        }
+      },
+      {
+        "id": "unequal_depths",
+        "covers": "Weights follow volume, not area",
+        "photos": [
+          {
+            "included_live": 90,
+            "included_dead": 10,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.2,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1000000.0
+          },
+          {
+            "included_live": 35,
+            "included_dead": 5,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 800000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 2,
+          "weights": [0.6666666666666666, 0.3333333333333333],
+          "concentration_per_ml": 933333.3333333333,
+          "included_total": 140,
+          "between_photo_sd": 141421.35623730952,
+          "between_photo_cv_percent": 15.152288168283164,
+          "viability_live": 125,
+          "viability_dead": 15,
+          "viability_percent": 89.28571428571429,
+          "viability_ci95_low": 83.07429595750217,
+          "viability_ci95_high": 93.3987882991868,
+          "outlier_photos": [],
+          "counting_half_width": 154606.8849983366,
+          "spread_half_width": 1339351.579424363,
+          "concentration_ci95_low": 0.0,
+          "concentration_ci95_high": 2272684.9127576966
+        }
+      },
+      {
+        "id": "mixed_dilutions",
+        "covers": "Concentrations are weighted after dilution is undone",
+        "photos": [
+          {
+            "included_live": 60,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1200000.0
+          },
+          {
+            "included_live": 30,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 4.0,
+            "viability_available": true,
+            "concentration_per_ml": 1200000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 2,
+          "weights": [0.5, 0.5],
+          "concentration_per_ml": 1200000.0,
+          "included_total": 90,
+          "between_photo_sd": 0.0,
+          "between_photo_cv_percent": 0.0,
+          "viability_live": 90,
+          "viability_dead": 0,
+          "viability_percent": 100.0,
+          "viability_ci95_low": 95.90643744356733,
+          "viability_ci95_high": 100.0,
+          "outlier_photos": [],
+          "counting_half_width": 262961.59415397525,
+          "spread_half_width": 0.0,
+          "concentration_ci95_low": 937038.4058460247,
+          "concentration_ci95_high": 1462961.5941539751
+        }
+      },
+      {
+        "id": "three_photos_one_outlier",
+        "covers": "Outliers are flagged from three photos up, and still counted",
+        "photos": [
+          {
+            "included_live": 50,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1000000.0
+          },
+          {
+            "included_live": 52,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1040000.0
+          },
+          {
+            "included_live": 200,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 4000000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 3,
+          "weights": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+          "concentration_per_ml": 2013333.3333333333,
+          "included_total": 302,
+          "between_photo_sd": 1720620.0432789726,
+          "between_photo_cv_percent": 85.46126042776353,
+          "viability_live": 302,
+          "viability_dead": 0,
+          "viability_percent": 100.0,
+          "viability_ci95_low": 98.74397054097682,
+          "viability_ci95_high": 100.0,
+          "outlier_photos": [2],
+          "counting_half_width": 227074.45670724145,
+          "spread_half_width": 4274257.137102781,
+          "concentration_ci95_low": 0.0,
+          "concentration_ci95_high": 6287590.470436114
+        }
+      },
+      {
+        "id": "three_photos_no_outlier",
+        "covers": "Counting noise alone is not an outlier",
+        "photos": [
+          {
+            "included_live": 50,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1000000.0
+          },
+          {
+            "included_live": 51,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1020000.0
+          },
+          {
+            "included_live": 60,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 1200000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 3,
+          "weights": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+          "concentration_per_ml": 1073333.3333333333,
+          "included_total": 161,
+          "between_photo_sd": 110151.41094572203,
+          "between_photo_cv_percent": 10.262553814818824,
+          "viability_live": 161,
+          "viability_dead": 0,
+          "viability_percent": 100.0,
+          "viability_ci95_low": 97.66960396481768,
+          "viability_ci95_high": 100.0,
+          "outlier_photos": [],
+          "counting_half_width": 165797.41319520707,
+          "spread_half_width": 273631.2739327762,
+          "concentration_ci95_low": 799702.0594005571,
+          "concentration_ci95_high": 1346964.6072661094
+        }
+      },
+      {
+        "id": "two_photos_never_flagged",
+        "covers": "Two photos cannot show which one is wrong",
+        "photos": [
+          {
+            "included_live": 10,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 200000.0
+          },
+          {
+            "included_live": 200,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 4000000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 2,
+          "weights": [0.5, 0.5],
+          "concentration_per_ml": 2100000.0,
+          "included_total": 210,
+          "between_photo_sd": 2687005.7685088804,
+          "between_photo_cv_percent": 127.95265564328001,
+          "viability_live": 210,
+          "viability_dead": 0,
+          "viability_percent": 100.0,
+          "viability_ci95_low": 98.20359492407168,
+          "viability_ci95_high": 100.0,
+          "outlier_photos": [],
+          "counting_half_width": 284030.984225313,
+          "spread_half_width": 24141788.998731922,
+          "concentration_ci95_low": 0.0,
+          "concentration_ci95_high": 26241788.998731922
+        }
+      },
+      {
+        "id": "all_blank",
+        "covers": "No cells anywhere: the volumes add up",
+        "photos": [
+          {
+            "included_live": 0,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 0.0
+          },
+          {
+            "included_live": 0,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 0.0
+          },
+          {
+            "included_live": 0,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 0.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 3,
+          "weights": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+          "concentration_per_ml": 0.0,
+          "included_total": 0,
+          "between_photo_sd": 0.0,
+          "between_photo_cv_percent": null,
+          "viability_live": 0,
+          "viability_dead": 0,
+          "viability_percent": null,
+          "viability_ci95_low": null,
+          "viability_ci95_high": null,
+          "outlier_photos": [],
+          "counting_half_width": 0.0,
+          "spread_half_width": 0.0,
+          "concentration_ci95_low": 0.0,
+          "concentration_ci95_high": 24592.529694092904
+        }
+      },
+      {
+        "id": "one_grayscale_photo",
+        "covers": "Viability uses only photos with color",
+        "photos": [
+          {
+            "included_live": 30,
+            "included_dead": 10,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": true,
+            "concentration_per_ml": 800000.0
+          },
+          {
+            "included_live": 42,
+            "included_dead": 0,
+            "counted_area_mm2": 1.0,
+            "chamber_depth_mm": 0.1,
+            "dilution_factor": 2.0,
+            "viability_available": false,
+            "concentration_per_ml": 840000.0
+          }
+        ],
+        "expected": {
+          "replicate_count": 2,
+          "weights": [0.5, 0.5],
+          "concentration_per_ml": 820000.0,
+          "included_total": 82,
+          "between_photo_sd": 28284.2712474619,
+          "between_photo_cv_percent": 3.449301371641695,
+          "viability_live": 30,
+          "viability_dead": 10,
+          "viability_percent": 75.0,
+          "viability_ci95_low": 59.80603857923198,
+          "viability_ci95_high": 85.81288136090369,
+          "outlier_photos": [],
+          "counting_half_width": 177485.54870749335,
+          "spread_half_width": 254124.09472349388,
+          "concentration_ci95_low": 565875.9052765061,
+          "concentration_ci95_high": 1074124.0947234938
+        }
+      }
+    ]
+  },
+  "seeding": {
+    "cases": [
+      {
+        "id": "feasible",
+        "input": {
+          "concentration_per_ml": 1000000.0,
+          "target_cells_per_well": 200000.0,
+          "num_wells": 6,
+          "volume_per_well_ml": 2.0,
+          "overage_percent": 10.0,
+          "viability_percent": 80.0,
+          "use_live_only": true
+        },
+        "expected": {
+          "total_cells_needed": 1320000.0,
+          "total_final_volume_ml": 13.200000000000001,
+          "cell_suspension_ml": 1.65,
+          "fresh_media_ml": 11.55,
+          "feasible": true
+        }
+      },
+      {
+        "id": "all_cells_not_only_live",
+        "input": {
+          "concentration_per_ml": 1000000.0,
+          "target_cells_per_well": 200000.0,
+          "num_wells": 6,
+          "volume_per_well_ml": 2.0,
+          "overage_percent": 10.0,
+          "viability_percent": 80.0,
+          "use_live_only": false
+        },
+        "expected": {
+          "total_cells_needed": 1320000.0,
+          "total_final_volume_ml": 13.200000000000001,
+          "cell_suspension_ml": 1.32,
+          "fresh_media_ml": 11.88,
+          "feasible": true
+        }
+      },
+      {
+        "id": "not_enough_cells",
+        "input": {
+          "concentration_per_ml": 50000.0,
+          "target_cells_per_well": 500000.0,
+          "num_wells": 6,
+          "volume_per_well_ml": 2.0,
+          "overage_percent": 10.0,
+          "viability_percent": 90.0,
+          "use_live_only": true
+        },
+        "expected": {
+          "total_cells_needed": 3300000.0000000005,
+          "total_final_volume_ml": 13.200000000000001,
+          "cell_suspension_ml": 73.33333333333334,
+          "fresh_media_ml": 0.0,
+          "feasible": false
+        }
+      },
+      {
+        "id": "no_cells",
+        "input": {
+          "concentration_per_ml": 0.0,
+          "target_cells_per_well": 100000.0,
+          "num_wells": 12,
+          "volume_per_well_ml": 1.0,
+          "overage_percent": 10.0,
+          "viability_percent": 0.0,
+          "use_live_only": true
+        },
+        "expected": {
+          "total_cells_needed": 1320000.0,
+          "total_final_volume_ml": 13.200000000000001,
+          "cell_suspension_ml": 0.0,
+          "fresh_media_ml": 13.200000000000001,
+          "feasible": false
+        }
+      },
+      {
+        "id": "tiny_transfer",
+        "input": {
+          "concentration_per_ml": 20000000.0,
+          "target_cells_per_well": 1000.0,
+          "num_wells": 24,
+          "volume_per_well_ml": 0.5,
+          "overage_percent": 5.0,
+          "viability_percent": 95.0,
+          "use_live_only": true
+        },
+        "expected": {
+          "total_cells_needed": 25200.000000000004,
+          "total_final_volume_ml": 12.600000000000001,
+          "cell_suspension_ml": 0.0013263157894736843,
+          "fresh_media_ml": 12.598673684210528,
+          "feasible": true
+        }
+      }
+    ]
+  }
+}

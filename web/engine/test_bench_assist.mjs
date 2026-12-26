@@ -14,6 +14,7 @@ import {
   deleteMicroscopeProfile,
   computeConstellationFingerprint,
   compareConstellations,
+  computeGuidedProgress,
 } from "./bench-assist.js";
 
 function assertNoEmDash(text, label) {
@@ -270,7 +271,7 @@ test("formatSpokenSummary formats brightfield, grayscale, pooled, and fluorescen
   assertNoEmDash(sanitized, "sanitized summary");
 });
 
-test("formatSpokenSummary refuses guessed concentration when scale_estimated or qc_status is fail", () => {
+test("formatSpokenSummary maps blocking warning codes cleanly and appends low count on low_severe", () => {
   const guessed = {
     concentration_per_ml: 1420000,
     viability_percent: 94.2,
@@ -278,6 +279,7 @@ test("formatSpokenSummary refuses guessed concentration when scale_estimated or 
     viability_available: true,
   };
 
+  // 1) SCALE_ESTIMATED (legacy calibration flag or explicit warning_codes)
   const estWithName = formatSpokenSummary({
     sampleName: "HEK P4 02",
     summary: guessed,
@@ -297,16 +299,115 @@ test("formatSpokenSummary refuses guessed concentration when scale_estimated or 
   assert.equal(estNoName, "Grid not found. Align scale before reading concentration.");
   assertNoEmDash(estNoName, "estimated scale no name");
 
-  const qcFail = formatSpokenSummary({
+  // 2) SCALE_AMBIGUOUS
+  const ambig = formatSpokenSummary({
+    sampleName: "HEK P4 02",
+    summary: guessed,
+    warning_codes: ["SCALE_AMBIGUOUS"],
+    qc_status: "fail",
+  });
+  assert.equal(ambig, "HEK P4 02. Scale uncertain. Check grid before reading concentration.");
+  assert.equal(ambig.includes("1.42"), false);
+  assertNoEmDash(ambig, "ambiguous scale summary");
+
+  // 3) FOCUS_FAIL (explicit warning code OR low focus_score with qc fail)
+  const focusFailCode = formatSpokenSummary({
     sampleName: "Blurry slide",
     summary: guessed,
     calibration: { scale_estimated: false },
     quality: { qc_status: "fail" },
+    warning_codes: ["FOCUS_FAIL"],
   });
-  assert.equal(qcFail, "Blurry slide. Grid not found. Align scale before reading concentration.");
-  assert.equal(qcFail.includes("1.42"), false);
-  assertNoEmDash(qcFail, "qc fail summary");
+  assert.equal(focusFailCode, "Blurry slide. Image blurry. Refocus and retake.");
+  assert.equal(focusFailCode.includes("Grid not found"), false);
+  assert.equal(focusFailCode.includes("1.42"), false);
+  assertNoEmDash(focusFailCode, "focus fail code summary");
 
+  const focusFailScore = formatSpokenSummary({
+    sampleName: "Blurry slide",
+    summary: guessed,
+    scale_estimated: false,
+    focus_score: 4.2,
+    qc_status: "fail",
+  });
+  assert.equal(focusFailScore, "Blurry slide. Image blurry. Refocus and retake.");
+  assertNoEmDash(focusFailScore, "focus fail score summary");
+
+  // 4) CROWDING_SATURATED (via warning_codes OR range_status === "saturated")
+  const crowdedCode = formatSpokenSummary({
+    sampleName: "Dense culture",
+    summary: guessed,
+    warning_codes: ["CROWDING_SATURATED"],
+    qc_status: "warn",
+  });
+  assert.equal(crowdedCode, "Dense culture. Cells not resolved. Dilute or refocus, then recount.");
+  assert.equal(crowdedCode.includes("1.42"), false);
+  assertNoEmDash(crowdedCode, "crowding saturated code summary");
+
+  const saturatedRange = formatSpokenSummary({
+    summary: { ...guessed, range_status: "saturated" },
+    quality: { qc_status: "pass" },
+  });
+  assert.equal(saturatedRange, "Cells not resolved. Dilute or refocus, then recount.");
+  assertNoEmDash(saturatedRange, "saturated range summary");
+
+  // 5) Priority order: SCALE_ESTIMATED > SCALE_AMBIGUOUS > FOCUS_FAIL > CROWDING_SATURATED
+  const priority1 = formatSpokenSummary({
+    summary: guessed,
+    warning_codes: ["CROWDING_SATURATED", "FOCUS_FAIL", "SCALE_AMBIGUOUS", "SCALE_ESTIMATED"],
+  });
+  assert.equal(priority1, "Grid not found. Align scale before reading concentration.");
+
+  const priority2 = formatSpokenSummary({
+    summary: guessed,
+    warning_codes: ["CROWDING_SATURATED", "FOCUS_FAIL", "SCALE_AMBIGUOUS"],
+  });
+  assert.equal(priority2, "Scale uncertain. Check grid before reading concentration.");
+
+  const priority3 = formatSpokenSummary({
+    summary: guessed,
+    warning_codes: ["CROWDING_SATURATED", "FOCUS_FAIL"],
+  });
+  assert.equal(priority3, "Image blurry. Refocus and retake.");
+
+  // 6) Generic qc_status === "fail" without scale_estimated must NOT claim "Grid not found"
+  const genericFail = formatSpokenSummary({
+    sampleName: "Slide A",
+    summary: guessed,
+    calibration: { scale_estimated: false },
+    quality: { qc_status: "fail" },
+  });
+  assert.equal(genericFail.includes("Grid not found"), false);
+  assert.equal(genericFail.includes("1.42"), false);
+  assertNoEmDash(genericFail, "generic fail summary");
+
+  // 7) range_status === "low_severe" appends "low count" right after concentration
+  const lowSevere = formatSpokenSummary({
+    sampleName: "Dilute sample",
+    summary: {
+      concentration_per_ml: 240000,
+      viability_percent: 88.0,
+      included_total: 12,
+      viability_available: true,
+      range_status: "low_severe",
+    },
+    quality: { qc_status: "pass" },
+  });
+  assert.equal(lowSevere, "Dilute sample. 240 thousand per mil, low count, 88 percent viable, 12 cells.");
+  assertNoEmDash(lowSevere, "low_severe brightfield summary");
+
+  const lowSevereTopLevel = formatSpokenSummary({
+    summary: {
+      concentration_per_ml: 180000,
+      included_total: 9,
+      viability_available: false,
+    },
+    range_status: "low_severe",
+  });
+  assert.equal(lowSevereTopLevel, "180 thousand per mil, low count, 9 cells.");
+  assertNoEmDash(lowSevereTopLevel, "low_severe top-level summary");
+
+  // 8) Normal passing capture remains backward-compatible
   const ok = formatSpokenSummary({
     sampleName: "HEK P4 02",
     summary: guessed,
@@ -889,6 +990,68 @@ test("duplicate detection end to end: analyzed photos sharing one grid position,
       });
     }
   }
+});
+
+test("computeGuidedProgress excludes duplicates, computes CV and extra squares, and formats bench prompts", () => {
+  // Empty / missing input
+  const empty = computeGuidedProgress([]);
+  assert.equal(empty.uniqueSquares, 0);
+  assert.equal(empty.uniqueCells, 0);
+  assert.equal(empty.currentCvPct, null);
+  assert.equal(empty.extraSquaresFor10PctCv, 4);
+  assert.equal(empty.isReady, false);
+  assertNoEmDash(empty.prompt, "empty guided prompt");
+
+  // 2 unique squares (62 cells) + 2 duplicates (one via isDuplicate, one via duplicate_of)
+  const partial = computeGuidedProgress([
+    { id: "sq1", included_total: 30 },
+    { id: "sq1_dup", included_total: 30, isDuplicate: true },
+    { id: "sq2", summary: { included_total: 32 } },
+    { id: "sq2_dup", summary: { included_total: 32 }, duplicate_of: "sq2" },
+  ]);
+  assert.equal(partial.totalEntries, 4);
+  assert.equal(partial.duplicateEntries, 2);
+  assert.equal(partial.uniqueSquares, 2);
+  assert.equal(partial.uniqueCells, 62);
+  assert.equal(partial.currentCvPct, 12.7);
+  // ceil((100 - 62) / max(1, 62 / 2)) = ceil(38 / 31) = 2
+  assert.equal(partial.extraSquaresFor10PctCv, 2);
+  assert.equal(partial.isReady, false);
+  assert.equal(
+    partial.prompt,
+    "Square 2 of 4 \u00b7 62 cells \u00b7 +/-13% counting error -> move to next corner"
+  );
+  assertNoEmDash(partial.prompt, "partial guided prompt");
+
+  // 4 unique squares with 184 cells -> Ready
+  const ready = computeGuidedProgress([
+    { included_total: 46 },
+    { included_total: 48 },
+    { included_total: 44 },
+    { included_total: 46 },
+    { included_total: 46, isDuplicate: true },
+  ]);
+  assert.equal(ready.uniqueSquares, 4);
+  assert.equal(ready.uniqueCells, 184);
+  assert.equal(ready.extraSquaresFor10PctCv, 0);
+  assert.equal(ready.isReady, true);
+  assert.equal(ready.prompt, "Ready \u00b7 4 squares \u00b7 184 cells");
+  assertNoEmDash(ready.prompt, "ready guided prompt");
+
+  // 4 unique squares but low cell count (48 cells) -> recommends extra squares for +/-10% CV
+  const lowAfter4 = computeGuidedProgress([
+    { included_total: 12 },
+    { included_total: 10 },
+    { included_total: 14 },
+    { included_total: 12 },
+  ]);
+  assert.equal(lowAfter4.uniqueSquares, 4);
+  assert.equal(lowAfter4.uniqueCells, 48);
+  assert.equal(lowAfter4.isReady, false);
+  // ceil((100 - 48) / max(1, 48 / 4)) = ceil(52 / 12) = 5
+  assert.equal(lowAfter4.extraSquaresFor10PctCv, 5);
+  assert.ok(lowAfter4.prompt.includes("count 5 more squares"));
+  assertNoEmDash(lowAfter4.prompt, "lowAfter4 guided prompt");
 });
 
 console.log(`\nAll ${passed} bench-assist tests passed.`);

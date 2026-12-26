@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -34,6 +35,7 @@ from cytocount.export import (
     export_summary_csv,
     render_annotated_image,
 )
+from cytocount.models import CountSummary
 from cytocount.storage import SampleStore
 from cytocount.synthetic import build_benchmark_suite
 
@@ -170,6 +172,61 @@ def _decode_b64_image(data_url: str) -> Image.Image:
         raise HTTPException(status_code=400, detail=f"Cannot read image: {exc}") from exc
 
 
+CELL_PROFILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "cell_line": {
+        "min_cell_diameter_um": 6.0,
+        "max_cell_diameter_um": 34.0,
+        "expected_diameter_um": 14.0,
+        "min_circularity": 0.42,
+        "min_solidity": 0.68,
+        "max_aspect_ratio": 2.1,
+        "stain_semantics": "trypan_live_dead",
+        "viability_applicable": True,
+    },
+    "pbmc_mixed": {
+        "min_cell_diameter_um": 4.0,
+        "max_cell_diameter_um": 24.0,
+        "expected_diameter_um": 7.5,
+        "min_circularity": 0.42,
+        "min_solidity": 0.68,
+        "max_aspect_ratio": 2.1,
+        "stain_semantics": "trypan_live_dead",
+        "viability_applicable": True,
+    },
+    "large_primary": {
+        "min_cell_diameter_um": 10.0,
+        "max_cell_diameter_um": 50.0,
+        "expected_diameter_um": 20.0,
+        "min_circularity": 0.30,
+        "min_solidity": 0.58,
+        "max_aspect_ratio": 2.8,
+        "stain_semantics": "trypan_live_dead",
+        "viability_applicable": True,
+    },
+    "small_yeast": {
+        "min_cell_diameter_um": 3.0,
+        "max_cell_diameter_um": 12.0,
+        "expected_diameter_um": 5.0,
+        "min_circularity": 0.42,
+        "min_solidity": 0.68,
+        "max_aspect_ratio": 2.1,
+        "stain_semantics": "trypan_live_dead",
+        "viability_applicable": True,
+    },
+    "nuclei": {
+        "min_cell_diameter_um": 4.0,
+        "max_cell_diameter_um": 16.0,
+        "expected_diameter_um": 8.0,
+        "min_circularity": 0.42,
+        "min_solidity": 0.68,
+        "max_aspect_ratio": 2.1,
+        "stain_semantics": "stained_is_target",
+        "viability_applicable": False,
+    },
+}
+VALID_STAIN_SEMANTICS = ("trypan_live_dead", "stained_is_target")
+
+
 def _parse_params(data: Any, **defaults: Any) -> DetectionParams:
     """Build DetectionParams from a dict or JSON text; bad values are the caller's error, not a 500."""
     try:
@@ -177,7 +234,41 @@ def _parse_params(data: Any, **defaults: Any) -> DetectionParams:
             data = json.loads(data)
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
-        return DetectionParams.from_dict({**defaults, **data})
+
+        merged: Dict[str, Any] = {**defaults, **data}
+
+        if "cell_profile" in merged and merged["cell_profile"] is not None:
+            profile = merged["cell_profile"]
+            if not isinstance(profile, str) or profile not in CELL_PROFILE_DEFAULTS:
+                raise ValueError(
+                    f"cell_profile must be one of {tuple(CELL_PROFILE_DEFAULTS)}, got {profile!r}"
+                )
+            # Apply profile defaults only for fields the caller did not explicitly provide
+            profile_base = CELL_PROFILE_DEFAULTS[profile]
+            merged = {**profile_base, **merged}
+
+        if "stain_semantics" in merged and merged["stain_semantics"] is not None:
+            sem = merged["stain_semantics"]
+            if not isinstance(sem, str) or sem not in VALID_STAIN_SEMANTICS:
+                raise ValueError(
+                    f"stain_semantics must be one of {VALID_STAIN_SEMANTICS}, got {sem!r}"
+                )
+
+        if "expected_diameter_um" in merged and merged["expected_diameter_um"] is not None:
+            val = merged["expected_diameter_um"]
+            if isinstance(val, bool):
+                raise ValueError(f"expected_diameter_um must be a positive number, got {val!r}")
+            fval = float(val)
+            if not math.isfinite(fval) or fval <= 0.0:
+                raise ValueError(f"expected_diameter_um must be a positive finite number, got {val!r}")
+            merged["expected_diameter_um"] = fval
+
+        if "viability_applicable" in merged and merged["viability_applicable"] is not None:
+            va = merged["viability_applicable"]
+            if not isinstance(va, bool):
+                raise ValueError(f"viability_applicable must be a boolean, got {va!r}")
+
+        return DetectionParams.from_dict(merged)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid parameters: {exc}") from exc
 
@@ -206,6 +297,9 @@ class RecomputeRequest(BaseModel):
     cells: List[Dict[str, Any]]
     calibration: Dict[str, Any]
     params: Dict[str, Any]
+    unexplained_pct: Optional[float] = None
+    occupied_pct: Optional[float] = None
+    viability_available: Optional[bool] = None
 
 
 class SeedingRequest(BaseModel):
@@ -261,12 +355,34 @@ def list_demos() -> List[Dict[str, Any]]:
 def analyze_demo(
     demo_name: str,
     params_json: Optional[str] = Form(default=None),
+    cell_profile: Optional[str] = Form(default=None),
+    expected_diameter_um: Optional[float] = Form(default=None),
+    stain_semantics: Optional[str] = Form(default=None),
+    viability_applicable: Optional[bool] = Form(default=None),
 ) -> Dict[str, Any]:
     scenarios = _get_demo_scenarios()
     if demo_name not in scenarios:
         raise HTTPException(status_code=404, detail=f"Demo '{demo_name}' not found")
     sc = scenarios[demo_name]
-    params = _parse_params(params_json or {}, grid_mode=sc.grid_mode.value)
+    raw_params: Any = params_json or {}
+    if isinstance(raw_params, str):
+        try:
+            raw_params = json.loads(raw_params)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid parameters: {exc}") from exc
+        if not isinstance(raw_params, dict):
+            raise HTTPException(status_code=400, detail="Invalid parameters: expected a JSON object")
+    else:
+        raw_params = dict(raw_params)
+    for k, v in (
+        ("cell_profile", cell_profile),
+        ("expected_diameter_um", expected_diameter_um),
+        ("stain_semantics", stain_semantics),
+        ("viability_applicable", viability_applicable),
+    ):
+        if v is not None:
+            raw_params[k] = v
+    params = _parse_params(raw_params, grid_mode=sc.grid_mode.value)
 
     res = CellDetector.analyze_image(sc.image, params=params, return_debug_layers=True)
     payload = res.to_api_dict()
@@ -288,13 +404,35 @@ def analyze_upload(
     file: UploadFile = File(...),
     params_json: Optional[str] = Form(default=None),
     corners_json: Optional[str] = Form(default=None),
+    cell_profile: Optional[str] = Form(default=None),
+    expected_diameter_um: Optional[float] = Form(default=None),
+    stain_semantics: Optional[str] = Form(default=None),
+    viability_applicable: Optional[bool] = Form(default=None),
 ) -> Dict[str, Any]:
     # Plain def: FastAPI runs it in a worker thread, so the CPU-heavy analysis does not block the event loop
     raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file uploaded")
     _check_image_limits(raw)
-    params = _parse_params(params_json or {})
+    raw_params: Any = params_json or {}
+    if isinstance(raw_params, str):
+        try:
+            raw_params = json.loads(raw_params)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid parameters: {exc}") from exc
+        if not isinstance(raw_params, dict):
+            raise HTTPException(status_code=400, detail="Invalid parameters: expected a JSON object")
+    else:
+        raw_params = dict(raw_params)
+    for k, v in (
+        ("cell_profile", cell_profile),
+        ("expected_diameter_um", expected_diameter_um),
+        ("stain_semantics", stain_semantics),
+        ("viability_applicable", viability_applicable),
+    ):
+        if v is not None:
+            raw_params[k] = v
+    params = _parse_params(raw_params)
     corners = _parse_corners(corners_json)
 
     try:
@@ -327,12 +465,26 @@ def recompute_counts(req: RecomputeRequest) -> Dict[str, Any]:
             DetectedCell(**{k: v for k, v in c.items() if k in DetectedCell.__dataclass_fields__})
             for c in req.cells
         ]
-        summary = CountingEngine.summarize(
-            cells=cells,
-            calibration=cal,
-            params=params,
-            image_size=(req.image_width, req.image_height),
-        )
+        for field_name in ("unexplained_pct", "occupied_pct"):
+            val = getattr(req, field_name)
+            if val is not None and not math.isfinite(float(val)):
+                raise ValueError(f"{field_name} must be finite")
+
+        def summarize(withheld: bool) -> CountSummary:
+            return CountingEngine.summarize(
+                cells=cells,
+                calibration=cal,
+                params=replace(params, viability_applicable=False) if withheld else params,
+                image_size=(req.image_width, req.image_height),
+                viability_available=True if withheld else req.viability_available,
+                unexplained_pct=req.unexplained_pct,
+                occupied_pct=req.occupied_pct,
+            )
+
+        # Viability that crowding, blur or small cells ruled out stays out. Only cells without color show a gray photo.
+        summary = summarize(req.viability_available is False and not CountingEngine._cells_are_colorless(cells))
+        if summary.viability_available and summary.range_status == "saturated":
+            summary = summarize(True)
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid recompute request: {exc}") from exc
     return {
@@ -409,6 +561,7 @@ def _content_disposition(filename: str) -> str:
     return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(clean, errors="replace")}'
 
 
+@app.post("/api/export/csv")
 @app.post("/api/export/summary.csv")
 def download_summary_csv(req: ExportRequest) -> Response:
     try:

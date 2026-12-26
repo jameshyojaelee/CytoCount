@@ -14,10 +14,12 @@ jobs:
       - uses: astral-sh/setup-uv@v4
       - name: Install dependencies
         run: uv venv && uv pip install -e ".[dev]"
+      - name: Validate contract spec, capabilities and math vectors
+        run: .venv/bin/pytest -v engine/tests/test_benchmark_gates.py -k "contract or math"
       - name: Run Python CV & API tests
         run: .venv/bin/pytest -v
-      - name: Run 8-scenario CV benchmark
-        run: PYTHONPATH=engine .venv/bin/python engine/benchmarks/run_benchmark.py
+      - name: Run 8-scenario CV benchmark against the baseline
+        run: PYTHONPATH=engine .venv/bin/python engine/benchmarks/run_benchmark.py --check contract/benchmark_baseline.json
       - name: Verify Web PWA JS engine & fluorescence modules
         run: |
           make test-js
@@ -32,6 +34,21 @@ jobs:
         run: cd Packages/CytoCountCore && swift run -c release CytoCountSelfTest
       - name: Run Swift unit tests
         run: cd Packages/CytoCountCore && swift test -c release
+      - name: Build and smoke-test CytoCountCLI
+        run: |
+          swift build -c release --package-path Packages/CytoCountCore --product CytoCountCLI
+          cli="$(swift build -c release --package-path Packages/CytoCountCore --show-bin-path)/CytoCountCLI"
+          "$cli" --math-vectors contract/math/math_vectors.json
+          "$cli" --image contract/images/02_standard_10x.png > cli.json
+          python3 -c "
+          import json
+          result = json.load(open('cli.json'))
+          fixtures = json.load(open('contract/images/manifest.json'))['fixtures']
+          truth = next(f for f in fixtures if f['id'] == '02_standard_10x')['ground_truth']['total']
+          total = result['summary']['total_count']
+          print('Swift CLI:', total, 'cells, truth', truth)
+          assert result['engine'] == 'swift' and abs(total - truth) <= 0.1 * truth
+          "
       - name: Validate privacy manifest
         run: plutil -lint Sources/CytoCount/PrivacyInfo.xcprivacy
       - name: Generate and build iOS CytoCount app

@@ -9,15 +9,14 @@ public final class CameraController: ObservableObject {
     @Published public var isReady = false
     @Published public var permissionDenied = false
     @Published public var torchOn = false
-    /// Laplacian variance of the live image, for judging focus while framing. Reads lower than the final
-    /// `QualityMetrics.focusScore`, which is measured after evening out the illumination.
-    @Published public var focusScore: Double = 0
-    /// Live score from which the image counts as sharp.
-    public static let sharpFocusScore = 12.0
+    /// Sharpness of the live image as a share of the best of the last seconds; nil until the focus has been moved.
+    /// See `LiveFocusGauge` for why this is not the focus score of a result.
+    @Published public var focusShare: Double?
     @Published public var statusText: String = "Preparing camera…"
 
     public var session: AVCaptureSession { worker.session }
     private let worker = CameraWorker()
+    private var focusGauge = LiveFocusGauge()
     private var captureCompletion: ((UIImage?) -> Void)?
 
     public init() {}
@@ -69,9 +68,15 @@ public final class CameraController: ObservableObject {
 
     private func configureAndStart() {
         permissionDenied = false
+        focusGauge = LiveFocusGauge()
+        focusShare = nil
         worker.start(
             onSharpness: { [weak self] score in
-                Task { @MainActor in self?.focusScore = score }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.focusGauge.add(score)
+                    self.focusShare = self.focusGauge.shareOfBest
+                }
             },
             completion: { [weak self] outcome in
                 Task { @MainActor in
@@ -220,12 +225,40 @@ extension CameraWorker: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 }
 
+/// Turns live sharpness readings into a gauge for turning the focus knob.
+///
+/// A live frame cannot be judged on the scale of `QualityMetrics.focusScore` (soft below 25, blurred below 10). That one is
+/// the sharpness of the counted cells, and a live reading is mostly that of the rulings, which can be sharp above blurred
+/// cells. So the gauge only compares each reading with the best one near it in time, and the photo is judged when analyzed.
+struct LiveFocusGauge {
+    /// Share of the best reading from which the focus is about as good as it gets.
+    static let nearBest = 0.9
+    /// Readings to look back on: ten seconds at four per second.
+    private static let memory = 40
+    /// The best reading says something only if the others were clearly lower.
+    private static let leastRange = 1.3
+    private var recent: [Double] = []
+
+    mutating func add(_ score: Double) {
+        guard score.isFinite else { return }
+        recent = (recent + [max(0, score)]).suffix(Self.memory)
+    }
+
+    /// Nil until the readings differ enough to tell a good focus from a bad one.
+    var shareOfBest: Double? {
+        guard let now = recent.last, let best = recent.max(), let least = recent.min(), best > 0, best >= Self.leastRange * least else {
+            return nil
+        }
+        return now / best
+    }
+}
+
 /// Focus measure for live frames: variance of the brightness Laplacian.
 final class LiveSharpnessMeter {
     /// No color management, so values stay on the same gamma-encoded scale the counting engine uses.
     private let context = CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
     private static let maxSide: CGFloat = 960
-    /// Matches the Laplacian scaling behind `QualityMetrics.focusScore`.
+    /// Only sets the unit, because readings are compared with each other alone.
     private static let laplacianScale = 200.0
 
     func score(_ image: CIImage) -> Double? {

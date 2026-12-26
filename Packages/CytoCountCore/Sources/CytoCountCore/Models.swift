@@ -152,6 +152,15 @@ public struct DetectionParams: Codable, Equatable, Sendable {
     public var minFocusScore: Double
     public var maxGlareRatio: Double
 
+    /// Kind of sample, by its key in the shared engine contract (`cell_profiles`).
+    public var cellProfile: String
+    /// Typical cell diameter of the sample in µm.
+    public var expectedDiameterUm: Double
+    /// What a stained cell means: dead for "trypan_live_dead", and what is counted for "stained_is_target".
+    public var stainSemantics: String
+    /// False for samples such as nuclei, where a stained cell is not a dead one. No viability is reported then.
+    public var viabilityApplicable: Bool
+
     public init(
         minCellDiameterUm: Double = 6.0,
         maxCellDiameterUm: Double = 34.0,
@@ -175,7 +184,11 @@ public struct DetectionParams: Codable, Equatable, Sendable {
         maxProcessingDim: Int = 1280,
         minFocusScore: Double = 25.0,
         maxGlareRatio: Double = 0.12,
-        customDepthMm: Double? = nil
+        customDepthMm: Double? = nil,
+        cellProfile: String = "cell_line",
+        expectedDiameterUm: Double = 14.0,
+        stainSemantics: String = "trypan_live_dead",
+        viabilityApplicable: Bool = true
     ) {
         self.minCellDiameterUm = minCellDiameterUm
         self.maxCellDiameterUm = maxCellDiameterUm
@@ -200,7 +213,18 @@ public struct DetectionParams: Codable, Equatable, Sendable {
         self.minFocusScore = minFocusScore
         self.maxGlareRatio = maxGlareRatio
         self.customDepthMm = customDepthMm
+        self.cellProfile = cellProfile
+        self.expectedDiameterUm = expectedDiameterUm
+        self.stainSemantics = stainSemantics
+        self.viabilityApplicable = viabilityApplicable
     }
+
+    /// True when stained and unstained objects are both what is counted, as with nuclei. No cell is called dead then.
+    public var countsStainedAsTarget: Bool { stainSemantics == Self.stainedIsTarget }
+    static let stainedIsTarget = "stained_is_target"
+
+    /// Whether live and dead mean anything for this sample.
+    public var reportsViability: Bool { viabilityApplicable && !countsStainedAsTarget }
 
     /// Chamber depth used for concentration: a valid `customDepthMm`, else the chamber's nominal depth.
     public var effectiveDepthMm: Double {
@@ -231,13 +255,15 @@ public struct DetectionParams: Codable, Equatable, Sendable {
         out.sensitivity = sensitivity.isFinite ? max(0, min(1, sensitivity)) : base.sensitivity
         if let scale = manualPxPerMicron, !(1e-6 ... 1e6).contains(scale) { out.manualPxPerMicron = nil }
         out.maxProcessingDim = maxProcessingDim > 0 ? max(64, maxProcessingDim) : base.maxProcessingDim
+        if !usableDiameterUm.contains(expectedDiameterUm) { out.expectedDiameterUm = base.expectedDiameterUm }
         return out
     }
 
-    /// Base working limit before the single-square eyepiece adjustment. A 3×3 grid spreads the same photo over nine times the area, so
-    /// its cells need more pixels to be resolved. A limit set below the default is respected.
+    /// Base working limit before the single-square eyepiece adjustment. A 3×3 grid spreads the same photo over nine times the area,
+    /// and small-cell profiles (PBMC, yeast, nuclei) need more pixels so 7-8 µm cells stay resolved. A limit set below the default is respected.
     public var effectiveMaxProcessingDim: Int {
-        gridMode == .fullGrid3mm && maxProcessingDim >= 1280 ? max(maxProcessingDim, 2048) : maxProcessingDim
+        guard maxProcessingDim >= 1280 else { return maxProcessingDim }
+        return (gridMode == .fullGrid3mm || expectedDiameterUm <= 9.0) ? max(maxProcessingDim, 2048) : maxProcessingDim
     }
 
     /// These parameters with the unruled-slide defaults filled in: a Countess 3 slide without an entered scale
@@ -253,9 +279,49 @@ public struct DetectionParams: Codable, Equatable, Sendable {
 
     public static let standard10x = DetectionParams()
     public static let full3x3 = DetectionParams(minCellDiameterUm: 8.0, maxCellDiameterUm: 36.0, gridMode: .fullGrid3mm)
-    public static let center5x5 = DetectionParams(gridMode: .center5x5Subsquares)
+    public static let center5x5 = DetectionParams(minCellDiameterUm: 4.0, maxCellDiameterUm: 24.0, gridMode: .center5x5Subsquares)
     public static let smallCells = DetectionParams(minCellDiameterUm: 4.0, maxCellDiameterUm: 18.0, sensitivity: 0.62)
     public static let largeCells = DetectionParams(minCellDiameterUm: 12.0, maxCellDiameterUm: 48.0, sensitivity: 0.50)
+}
+
+extension DetectionParams {
+    /// Settings saved before a field existed take the default for it.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let base = DetectionParams()
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) throws -> T {
+            try c.decodeIfPresent(T.self, forKey: key) ?? fallback
+        }
+        self.init(
+            minCellDiameterUm: try value(.minCellDiameterUm, base.minCellDiameterUm),
+            maxCellDiameterUm: try value(.maxCellDiameterUm, base.maxCellDiameterUm),
+            sensitivity: try value(.sensitivity, base.sensitivity),
+            minCircularity: try value(.minCircularity, base.minCircularity),
+            minSolidity: try value(.minSolidity, base.minSolidity),
+            maxAspectRatio: try value(.maxAspectRatio, base.maxAspectRatio),
+            splitClumps: try value(.splitClumps, base.splitClumps),
+            nmsIoUThreshold: try value(.nmsIoUThreshold, base.nmsIoUThreshold),
+            blueHueMin: try value(.blueHueMin, base.blueHueMin),
+            blueHueMax: try value(.blueHueMax, base.blueHueMax),
+            minBlueSaturation: try value(.minBlueSaturation, base.minBlueSaturation),
+            blueLabBThreshold: try value(.blueLabBThreshold, base.blueLabBThreshold),
+            blueExcessThreshold: try value(.blueExcessThreshold, base.blueExcessThreshold),
+            gridMode: try value(.gridMode, base.gridMode),
+            chamberType: try value(.chamberType, base.chamberType),
+            dilutionFactor: try value(.dilutionFactor, base.dilutionFactor),
+            enableGridSuppression: try value(.enableGridSuppression, base.enableGridSuppression),
+            manualPxPerMicron: try c.decodeIfPresent(Double.self, forKey: .manualPxPerMicron),
+            selectedSquares: try c.decodeIfPresent([Int].self, forKey: .selectedSquares),
+            maxProcessingDim: try value(.maxProcessingDim, base.maxProcessingDim),
+            minFocusScore: try value(.minFocusScore, base.minFocusScore),
+            maxGlareRatio: try value(.maxGlareRatio, base.maxGlareRatio),
+            customDepthMm: try c.decodeIfPresent(Double.self, forKey: .customDepthMm),
+            cellProfile: try value(.cellProfile, base.cellProfile),
+            expectedDiameterUm: try value(.expectedDiameterUm, base.expectedDiameterUm),
+            stainSemantics: try value(.stainSemantics, base.stainSemantics),
+            viabilityApplicable: try value(.viabilityApplicable, base.viabilityApplicable)
+        )
+    }
 }
 
 public struct DetectedCell: Identifiable, Codable, Equatable, Sendable {
@@ -372,6 +438,8 @@ public struct GridCalibration: Codable, Equatable, Sendable {
     public var squareCoverages: [Double]
     /// True when no ruling was found and no scale was entered, so `pxPerMicron` is only a guess.
     public var scaleEstimated: Bool
+    /// True when too few lines are in view to tell one ruling pitch from another, so `pxPerMicron` may be off.
+    public var scaleAmbiguous: Bool
 
     public init(
         pxPerMicron: Double,
@@ -397,7 +465,8 @@ public struct GridCalibration: Codable, Equatable, Sendable {
         subSquareStepX: Double = 0.0,
         subSquareStepY: Double = 0.0,
         squareCoverages: [Double] = [],
-        scaleEstimated: Bool = false
+        scaleEstimated: Bool = false,
+        scaleAmbiguous: Bool = false
     ) {
         self.pxPerMicron = pxPerMicron
         self.gridMode = gridMode
@@ -423,6 +492,7 @@ public struct GridCalibration: Codable, Equatable, Sendable {
         self.subSquareStepY = subSquareStepY
         self.squareCoverages = squareCoverages
         self.scaleEstimated = scaleEstimated
+        self.scaleAmbiguous = scaleAmbiguous
     }
 
     /// Center of the counting grid or, on a partial grid, of the lattice. The tilt turns the grid about this point.
@@ -478,7 +548,8 @@ extension GridCalibration {
             subSquareStepX: try c.decodeIfPresent(Double.self, forKey: .subSquareStepX) ?? 0.0,
             subSquareStepY: try c.decodeIfPresent(Double.self, forKey: .subSquareStepY) ?? 0.0,
             squareCoverages: try c.decodeIfPresent([Double].self, forKey: .squareCoverages) ?? [],
-            scaleEstimated: try c.decodeIfPresent(Bool.self, forKey: .scaleEstimated) ?? false
+            scaleEstimated: try c.decodeIfPresent(Bool.self, forKey: .scaleEstimated) ?? false,
+            scaleAmbiguous: try c.decodeIfPresent(Bool.self, forKey: .scaleAmbiguous) ?? false
         )
     }
 }
@@ -497,6 +568,8 @@ public struct QualityMetrics: Codable, Equatable, Sendable {
     public let fovCoverageRatio: Double
     public let warnings: [String]
     public let status: QCStatus
+    /// Codes of the shared engine contract for `warnings`: the ones of the count, then the ones of the photo.
+    public let warningCodes: [String]
 
     public init(
         focusScore: Double,
@@ -505,7 +578,8 @@ public struct QualityMetrics: Codable, Equatable, Sendable {
         eyepieceVignetteDetected: Bool,
         fovCoverageRatio: Double,
         warnings: [String],
-        status: QCStatus
+        status: QCStatus,
+        warningCodes: [String] = []
     ) {
         self.focusScore = focusScore
         self.glareRatio = glareRatio
@@ -514,6 +588,24 @@ public struct QualityMetrics: Codable, Equatable, Sendable {
         self.fovCoverageRatio = fovCoverageRatio
         self.warnings = warnings
         self.status = status
+        self.warningCodes = warningCodes
+    }
+}
+
+extension QualityMetrics {
+    /// Decodes metrics saved before `warningCodes` existed as having none.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            focusScore: try c.decode(Double.self, forKey: .focusScore),
+            glareRatio: try c.decode(Double.self, forKey: .glareRatio),
+            illuminationUniformity: try c.decode(Double.self, forKey: .illuminationUniformity),
+            eyepieceVignetteDetected: try c.decode(Bool.self, forKey: .eyepieceVignetteDetected),
+            fovCoverageRatio: try c.decode(Double.self, forKey: .fovCoverageRatio),
+            warnings: try c.decode([String].self, forKey: .warnings),
+            status: try c.decode(QCStatus.self, forKey: .status),
+            warningCodes: try c.decodeIfPresent([String].self, forKey: .warningCodes) ?? []
+        )
     }
 }
 
@@ -574,7 +666,8 @@ public struct CountSummary: Codable, Equatable, Sendable {
     public let perSquare: [SquareCount]
     public let densityStatus: String
     public let warnings: [String]
-    /// False when live/dead cannot be judged (e.g. a grayscale photo); `viabilityPercent` is then meaningless.
+    /// False when live/dead cannot be judged (a photo without color, unresolved or tiny cells) or means nothing for the
+    /// sample (nuclei); `viabilityPercent` is then meaningless.
     public var viabilityAvailable: Bool = true
     /// Area behind `concentrationPerML`: squares left out of the mean are not part of it.
     public var countedAreaMm2: Double = 1.0
@@ -582,6 +675,49 @@ public struct CountSummary: Codable, Equatable, Sendable {
     public var isPartialGrid: Bool = false
     /// Squares in `perSquare` cut off by the photo edge or eyepiece, counted or not.
     public var clippedSquares: Int = 0
+    /// Chamber depth behind `concentrationPerML`; nil in summaries saved before it was recorded.
+    public var chamberDepthMm: Double?
+    /// 95% Wilson score interval of `viabilityPercent`; nil without viability or without counted cells.
+    public var viabilityCI95Low: Double?
+    public var viabilityCI95High: Double?
+    /// Codes of the shared engine contract for what the count itself shows. Those of the photo (focus, glare and so
+    /// on) are in `QualityMetrics.warningCodes`, because a recount cannot see them.
+    public var warningCodes: [String] = []
+    /// Whether the count lies in the range that can be counted well: see `CountRange`.
+    public var rangeStatus: String = CountRange.none.rawValue
+    /// What `rangeStatus` is based on, in words; empty when there is nothing to say.
+    public var rangeReason: String = ""
+    /// Share of the counted area covered by the included cells, from their diameters.
+    public var packingFraction: Double = 0
+    /// Share of the field, in percent, with structure that no detected cell accounts for; nil when not measured.
+    public var unexplainedPct: Double?
+    /// Share of the field, in percent, with any structure; nil when not measured.
+    public var occupiedPct: Double?
+    /// Share of the field, from 0 to 1, under dark areas far larger than a cell; nil when not measured.
+    public var largeBlobFovFraction: Double?
+}
+
+/// What only the photo can tell about a count. It is kept with the result, so that a recount after an edit still knows it.
+public struct PhotoEvidence: Equatable, Sendable {
+    /// False when stain cannot be seen in the photo.
+    public var hasColor: Bool
+    /// Width in working pixels of a cell of the expected size; nil when not known.
+    public var cellWidthPx: Double?
+    /// These three are nil in a photo that is out of focus, because blur looks the same as crowding.
+    public var unexplainedPct: Double?
+    public var occupiedPct: Double?
+    public var largeBlobFovFraction: Double?
+
+    public init(
+        hasColor: Bool = true, cellWidthPx: Double? = nil, unexplainedPct: Double? = nil, occupiedPct: Double? = nil,
+        largeBlobFovFraction: Double? = nil
+    ) {
+        self.hasColor = hasColor
+        self.cellWidthPx = cellWidthPx
+        self.unexplainedPct = unexplainedPct
+        self.occupiedPct = occupiedPct
+        self.largeBlobFovFraction = largeBlobFovFraction
+    }
 }
 
 extension CountSummary {
@@ -612,7 +748,17 @@ extension CountSummary {
             viabilityAvailable: try c.decodeIfPresent(Bool.self, forKey: .viabilityAvailable) ?? true,
             countedAreaMm2: try c.decodeIfPresent(Double.self, forKey: .countedAreaMm2) ?? 1.0,
             isPartialGrid: try c.decodeIfPresent(Bool.self, forKey: .isPartialGrid) ?? false,
-            clippedSquares: try c.decodeIfPresent(Int.self, forKey: .clippedSquares) ?? 0
+            clippedSquares: try c.decodeIfPresent(Int.self, forKey: .clippedSquares) ?? 0,
+            chamberDepthMm: try c.decodeIfPresent(Double.self, forKey: .chamberDepthMm),
+            viabilityCI95Low: try c.decodeIfPresent(Double.self, forKey: .viabilityCI95Low),
+            viabilityCI95High: try c.decodeIfPresent(Double.self, forKey: .viabilityCI95High),
+            warningCodes: try c.decodeIfPresent([String].self, forKey: .warningCodes) ?? [],
+            rangeStatus: try c.decodeIfPresent(String.self, forKey: .rangeStatus) ?? CountRange.none.rawValue,
+            rangeReason: try c.decodeIfPresent(String.self, forKey: .rangeReason) ?? "",
+            packingFraction: try c.decodeIfPresent(Double.self, forKey: .packingFraction) ?? 0,
+            unexplainedPct: try c.decodeIfPresent(Double.self, forKey: .unexplainedPct),
+            occupiedPct: try c.decodeIfPresent(Double.self, forKey: .occupiedPct),
+            largeBlobFovFraction: try c.decodeIfPresent(Double.self, forKey: .largeBlobFovFraction)
         )
     }
 }
@@ -620,9 +766,10 @@ extension CountSummary {
 /// Several photos of the same sample pooled into one estimate.
 public struct PooledReplicateSummary: Codable, Equatable, Sendable {
     public let replicateCount: Int
-    /// Unweighted mean of the per-photo concentrations. Outliers are flagged, not removed.
+    /// Mean of the per-photo concentrations, weighted by counted volume (area × depth). All photos weigh the same if
+    /// the volume of any of them is unknown. Outliers are flagged, not removed.
     public let meanConcentrationPerML: Double
-    /// Between-photo sample SD (n − 1); nil with fewer than two photos.
+    /// Between-photo sample SD (n − 1) about the plain mean; nil with fewer than two photos.
     public let sdConcentrationPerML: Double?
     /// 100 × SD / mean; nil without an SD or when the mean is 0.
     public let cvPercent: Double?
@@ -637,8 +784,37 @@ public struct PooledReplicateSummary: Codable, Equatable, Sendable {
     public let viabilityPercent: Double?
     /// True when at least one photo has a usable live/dead call.
     public let viabilityAvailable: Bool
-    /// Positions in the input array flagged by the MAD test (needs at least four photos).
+    /// Positions in the input array flagged by the MAD test (needs at least three photos).
     public let outlierIndices: [Int]
+    /// False when all photos were given the same weight because the counted volume of one is unknown.
+    public var isVolumeWeighted: Bool = false
+    /// 95% Wilson score interval of `viabilityPercent`; nil together with it.
+    public var viabilityCI95Low: Double?
+    public var viabilityCI95High: Double?
+}
+
+extension PooledReplicateSummary {
+    /// Decodes pools saved before photos were weighted by volume.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            replicateCount: try c.decode(Int.self, forKey: .replicateCount),
+            meanConcentrationPerML: try c.decode(Double.self, forKey: .meanConcentrationPerML),
+            sdConcentrationPerML: try c.decodeIfPresent(Double.self, forKey: .sdConcentrationPerML),
+            cvPercent: try c.decodeIfPresent(Double.self, forKey: .cvPercent),
+            concentrationCI95Low: try c.decode(Double.self, forKey: .concentrationCI95Low),
+            concentrationCI95High: try c.decode(Double.self, forKey: .concentrationCI95High),
+            pooledLive: try c.decode(Int.self, forKey: .pooledLive),
+            pooledDead: try c.decode(Int.self, forKey: .pooledDead),
+            pooledTotal: try c.decode(Int.self, forKey: .pooledTotal),
+            viabilityPercent: try c.decodeIfPresent(Double.self, forKey: .viabilityPercent),
+            viabilityAvailable: try c.decode(Bool.self, forKey: .viabilityAvailable),
+            outlierIndices: try c.decode([Int].self, forKey: .outlierIndices),
+            isVolumeWeighted: try c.decodeIfPresent(Bool.self, forKey: .isVolumeWeighted) ?? false,
+            viabilityCI95Low: try c.decodeIfPresent(Double.self, forKey: .viabilityCI95Low),
+            viabilityCI95High: try c.decodeIfPresent(Double.self, forKey: .viabilityCI95High)
+        )
+    }
 }
 
 public struct SeedingPlan: Codable, Equatable, Sendable {
@@ -659,12 +835,21 @@ public struct AnalysisResult: Sendable {
     public let imageHeight: Int
     public var cells: [DetectedCell]
     public var calibration: GridCalibration
-    public let quality: QualityMetrics
+    public var quality: QualityMetrics
     public var summary: CountSummary
     public var params: DetectionParams
     public let timingsMs: [String: Double]
+    /// What the photo showed beyond the cells; see `recount`.
+    public var evidence = PhotoEvidence()
 
-    /// False when the photo has no color, so live and dead cells cannot be told apart.
+    /// Counts the cells again after an edit of the cells, the squares or the dilution.
+    public mutating func recount() {
+        summary = CountingEngine.summarize(
+            cells: &cells, calibration: calibration, params: params, imageSize: (imageWidth, imageHeight), evidence: evidence
+        )
+    }
+
+    /// False when live and dead cells cannot be told apart or mean nothing for this sample.
     public var viabilityAvailable: Bool { summary.viabilityAvailable }
     /// True when the scale is only a guess; see `GridCalibration.scaleEstimated`.
     public var scaleEstimated: Bool { calibration.scaleEstimated }

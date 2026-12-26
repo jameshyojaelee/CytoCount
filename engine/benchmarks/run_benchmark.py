@@ -3,13 +3,22 @@
 Two viability metrics are reported because they answer different questions. ViabAcc is the share of matched
 cells with the right live/dead label. ViabErr is the slide-level error, |measured - true viability| in
 percentage points, which also counts missed cells and false detections. Its mean over slides is the MAE.
+
+As a regression gate (exit code 1 if any scenario got worse than the baseline allows):
+
+    PYTHONPATH=engine .venv/bin/python engine/benchmarks/run_benchmark.py --check contract/benchmark_baseline.json
+
+After a reviewed, intended change of the engine, record the new scores with --write-baseline and the same path.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
+import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -17,8 +26,26 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+import cytocount
 from cytocount import CellDetector, DetectionParams
 from cytocount.synthetic import GroundTruthCell, SyntheticScenario, build_benchmark_suite
+
+DEFAULT_OUT = Path(__file__).resolve().parent / "results"
+
+# What --check accepts, relative to the baseline. These live here so that a new baseline cannot loosen them.
+MAX_F1_DROP = 0.02
+MAX_COUNT_CHANGE_REL = 0.05
+MAX_COUNT_CHANGE_CELLS = 2       # used where 5 % is less than this many cells
+MAX_VIAB_ACC_DROP = 0.05         # share of matched cells with the right live/dead label
+MAX_VIAB_ERR_RISE_PP = 2.0
+MAX_SCALE_ERR_RISE_PCT = 1.0     # 1 % of scale is 2 % of counted area
+_EPS = 1e-9
+# Baseline key -> key in the benchmark summary
+BASELINE_FIELDS = {
+    "gt_count": "gt_count", "count": "pred_count", "precision": "precision", "recall": "recall", "f1": "f1",
+    "blank_fp": "blank_fp", "viability_cell_acc": "viability_cell_acc", "slide_viab_err": "viability_mae_pp",
+    "scale_err_pct": "scale_err_pct",
+}
 
 
 def match_detections(
@@ -63,9 +90,8 @@ def match_detections(
     return tp, fp, fn, viab_correct, clump_tp, clump_total, n_pr
 
 
-def run_benchmark(output_dir: Path) -> Dict:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    scenarios = build_benchmark_suite()
+def evaluate(scenarios: Sequence[SyntheticScenario]) -> Tuple[Dict, List]:
+    """Run the engine on every scenario. Returns the summary and what the visual plate needs."""
     rows = []
     visual_items = []
 
@@ -107,6 +133,7 @@ def run_benchmark(output_dir: Path) -> Dict:
             "tp": tp,
             "fp": fp,
             "fn": fn,
+            "blank_fp": n_pr if n_gt == 0 else None,
             "precision": round(prec, 4),
             "recall": round(rec, 4),
             "f1": round(f1, 4),
@@ -144,13 +171,102 @@ def run_benchmark(output_dir: Path) -> Dict:
         f"Slide-level Viab MAE={summary['mean_viability_mae_pp']:.1f} pp | ClumpRec={summary['mean_clump_recall']*100:.1f}% | "
         f"ScaleErr={summary['mean_scale_err_pct']:.1f}% | AvgTime={summary['mean_time_ms']:.0f}ms"
     )
+    return summary, visual_items
+
+
+def run_benchmark(output_dir: Path) -> Dict:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    summary, visual_items = evaluate(build_benchmark_suite())
 
     with open(output_dir / "benchmark_results.json", "w") as f:
         json.dump(summary, f, indent=2)
 
     _save_visual_plate(visual_items, output_dir / "benchmark_plate.png")
-    _save_metrics_chart(rows, output_dir / "benchmark_metrics.png")
+    _save_metrics_chart(summary["scenarios"], output_dir / "benchmark_metrics.png")
     return summary
+
+
+# --------------------------------------------------------------------------- regression gate
+
+def make_baseline(summary: Dict) -> Dict[str, Any]:
+    digest = hashlib.sha256()
+    for f in sorted(Path(cytocount.__file__).parent.glob("*.py")):
+        digest.update(f.name.encode() + f.read_bytes())
+    return {
+        "schema_version": 1,
+        "description": "Scores of the 8 synthetic scenarios that run_benchmark.py --check compares against. "
+                       "Written by run_benchmark.py --write-baseline; do not edit by hand.",
+        "engine_version": cytocount.__version__,
+        "engine_sha256": digest.hexdigest(),
+        "scenarios": {r["name"]: {key: r[source] for key, source in BASELINE_FIELDS.items()} for r in summary["scenarios"]},
+    }
+
+
+def load_baseline(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Scenarios of a baseline file. Raises ValueError if anything the gate needs is absent."""
+    try:
+        scenarios = json.loads(path.read_text(encoding="utf-8"))["scenarios"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"cannot read baseline {path}: {type(exc).__name__}: {exc}") from None
+    if not isinstance(scenarios, dict) or not scenarios:
+        raise ValueError(f"baseline {path} has no scenarios")
+    for name, entry in scenarios.items():
+        absent = [k for k in BASELINE_FIELDS if not isinstance(entry, dict) or k not in entry]
+        if absent:
+            raise ValueError(f"baseline {path}: {name} lacks {', '.join(absent)}")
+    return scenarios
+
+
+def gate_failures(summary: Dict, baseline: Dict[str, Dict[str, Any]]) -> List[str]:
+    """One line per broken limit; empty if the run is acceptable.
+
+    Every test is written as "not (good)", so that a NaN fails it.
+    """
+    current = {r["name"]: r for r in summary["scenarios"]}
+    failures = [f"{name}: in the baseline but not in this run" for name in baseline if name not in current]
+    failures += [f"{name}: not in the baseline, so nothing would check it" for name in current if name not in baseline]
+
+    for name, base in baseline.items():
+        row = current.get(name)
+        if row is None:
+            continue
+
+        def fail(metric: str, value: str, expected: str, limit: str) -> None:
+            failures.append(f"{name}: {metric} {value}, baseline {expected} ({limit})")
+
+        if row["gt_count"] != base["gt_count"]:
+            fail("true cell count", str(row["gt_count"]), str(base["gt_count"]), "the scenario itself changed")
+        count, base_count = row["pred_count"], base["count"]
+        if row["gt_count"] == 0 and count > 0:
+            fail("blank false positives", str(count), str(base_count), "a blank slide must have 0 cells")
+        if not row["f1"] >= base["f1"] - MAX_F1_DROP - _EPS:
+            fail("F1", f"{100 * row['f1']:.1f}%", f"{100 * base['f1']:.1f}%", f"may drop {100 * MAX_F1_DROP:.1f} pp")
+        allowed = max(MAX_COUNT_CHANGE_REL * base_count, MAX_COUNT_CHANGE_CELLS)
+        if not abs(count - base_count) <= allowed + _EPS:
+            fail("count", str(count), str(base_count), f"may change by {allowed:.1f} cells")
+        if not row["viability_cell_acc"] >= base["viability_cell_acc"] - MAX_VIAB_ACC_DROP - _EPS:
+            fail("live/dead accuracy", f"{100 * row['viability_cell_acc']:.1f}%", f"{100 * base['viability_cell_acc']:.1f}%",
+                 f"may drop {100 * MAX_VIAB_ACC_DROP:.1f} pp")
+        if not row["viability_mae_pp"] <= base["slide_viab_err"] + MAX_VIAB_ERR_RISE_PP + _EPS:
+            fail("slide viability error", f"{row['viability_mae_pp']:.1f} pp", f"{base['slide_viab_err']:.1f} pp",
+                 f"may rise {MAX_VIAB_ERR_RISE_PP:.1f} pp")
+        if not row["scale_err_pct"] <= base["scale_err_pct"] + MAX_SCALE_ERR_RISE_PCT + _EPS:
+            fail("scale error", f"{row['scale_err_pct']:.2f}%", f"{base['scale_err_pct']:.2f}%",
+                 f"may rise {MAX_SCALE_ERR_RISE_PCT:.1f} percentage points")
+    return failures
+
+
+def check_benchmark(summary: Dict, baseline: Dict[str, Dict[str, Any]]) -> int:
+    """Print the verdict and return the exit code: 0 if every scenario is within its limits, else 1."""
+    failures = gate_failures(summary, baseline)
+    if not failures:
+        print(f"\nBENCHMARK GATE: PASS ({len(baseline)} scenarios within limits)")
+        return 0
+    print(f"\nBENCHMARK GATE: FAIL ({len(failures)} problem(s))", file=sys.stderr)
+    for line in failures:
+        print(f"  - {line}", file=sys.stderr)
+    print("If the change is intended and reviewed, record it with --write-baseline.", file=sys.stderr)
+    return 1
 
 
 def _save_visual_plate(items, out_path: Path) -> None:
@@ -222,5 +338,26 @@ def _save_metrics_chart(rows: List[Dict], out_path: Path) -> None:
     plt.close(fig)
 
 
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUT)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", type=Path, metavar="BASELINE", help="exit with 1 if any scenario is worse than this file allows")
+    mode.add_argument("--write-baseline", type=Path, metavar="BASELINE", help="record this run as the new baseline")
+    args = parser.parse_args(argv)
+    baseline = None
+    if args.check:
+        try:
+            baseline = load_baseline(args.check)  # before the slow part
+        except ValueError as exc:
+            print(f"BENCHMARK GATE: FAIL\n  - {exc}", file=sys.stderr)
+            return 1
+    summary = run_benchmark(args.output_dir)
+    if args.write_baseline:
+        args.write_baseline.write_text(json.dumps(make_baseline(summary), indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote {args.write_baseline}")
+    return check_benchmark(summary, baseline) if baseline is not None else 0
+
+
 if __name__ == "__main__":
-    run_benchmark(Path(__file__).parent / "results")
+    sys.exit(main())

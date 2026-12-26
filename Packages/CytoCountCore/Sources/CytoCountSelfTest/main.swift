@@ -68,6 +68,11 @@ private func exportResult(_ summary: CountSummary, params: DetectionParams = .ce
     )
     var result = CellDetector.analyze(image: blank, params: params)
     result.summary = summary
+    // The flat image is out of focus, which would hide the viability
+    result.quality = QualityMetrics(
+        focusScore: 80, glareRatio: 0, illuminationUniformity: 1, eyepieceVignetteDetected: false, fovCoverageRatio: 1,
+        warnings: [], status: .pass, warningCodes: []
+    )
     return result
 }
 
@@ -337,7 +342,7 @@ do {
     )
     // Three photos with SD 5e5: mean +/- 4.303 x 5e5 / sqrt(3), wider than the counting error of 180 cells
     check(
-        near(three.concentrationCI95Low, 3e6 - 4.303 * 5e5 / 3.0.squareRoot()) && near(three.concentrationCI95High, 3e6 + 4.303 * 5e5 / 3.0.squareRoot()),
+        near(three.concentrationCI95Low, 3e6 - 4.30265272974946 * 5e5 / 3.0.squareRoot()) && near(three.concentrationCI95High, 3e6 + 4.30265272974946 * 5e5 / 3.0.squareRoot()),
         "The 95% interval follows the spread between photos"
     )
     check(
@@ -387,11 +392,11 @@ do {
         "Commas, quotes and line breaks are escaped"
     )
     check(
-        csv.contains(",9,1,10,90.00,") && csv.contains(",0.1000,,true\r\n"),
+        csv.contains(",9,1,10,90.00,") && csv.contains(",0.1000,,low_severe,") && csv.contains(",swift,\(CytoCountEngine.version),true\r\n"),
         "Color record has viability and nominal depth"
     )
     check(
-        csv.contains(",false,,,10,,") && csv.hasSuffix(",0.0500,,false\r\n"),
+        csv.contains(",false,,,10,,") && csv.contains(",0.0500,,low_severe,") && csv.hasSuffix(",swift,\(CytoCountEngine.version),false\r\n"),
         "Grayscale record has blank live, dead and viability, and custom depth"
     )
     check(
@@ -419,8 +424,9 @@ do {
             CountingEngine.mapToSquare(xPx: c.x, yPx: c.y, calibration: cal).map(counted.contains) ?? false
         }.count
         let trueConcentration = Double(truth) / (Double(expected) * 0.0625) * 1e4 * 2
-        var again = res.cells
-        let recount = CountingEngine.summarize(cells: &again, calibration: cal, params: res.params, imageSize: (w, h))
+        var again = res
+        again.recount()
+        let recount = again.summary
         check(
             cal.isPartialGrid && s.isPartialGrid && abs(cal.pxPerMicron / whole.pxPerMicron - 1) < 0.01,
             "\(w)x\(h) crop: partial grid with the right scale"

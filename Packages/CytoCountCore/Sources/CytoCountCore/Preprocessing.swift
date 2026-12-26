@@ -14,6 +14,7 @@ public struct PreprocessedFrame: Sendable {
     public let flatLuma: [Float]
     public let illumination: [Float]
     public let fovMask: [Bool]
+    /// Detail in the whole view, sensor noise included. The score of a result comes from its cells: see `CellFocus`.
     public let focusScore: Double
     public let glareRatio: Double
     public let illuminationUniformity: Double
@@ -27,9 +28,8 @@ public struct PreprocessedFrame: Sendable {
 }
 
 public enum ImagePreprocessor {
-    private static let focusBlur: Float = 1.5
-    /// Brings a sharp slide with only a few cells just above the default limit of 25.
-    private static let focusGain = 100.0
+    private static let detailBlur: Float = 1.5
+    private static let detailGain = 100.0
 
     /// Probe at thumbnail size before choosing the working resolution. Never enlarge the input buffer.
     static func workingDimension(_ image: RGBImageBuffer, params: DetectionParams) -> Int {
@@ -263,17 +263,37 @@ public enum ImagePreprocessor {
         return (illum, flatR, flatG, flatB, flatLuma, uniformity)
     }
 
-    /// Variance of the Laplacian that comes from edges and not from noise.
+    /// Variance of the Laplacian inside a mask, at least `margin` pixels from its edge.
+    static func computeFocusScore(flatLuma: [Float], fovMask: [Bool], width w: Int, height h: Int, margin: Int = 3) -> Double {
+        guard w >= 5, h >= 5 else { return 0 }
+        let inner = FloatImageOps.erodeMask(fovMask, width: w, height: h, iterations: margin)
+        var sum = 0.0, sumSq = 0.0, n = 0.0
+        for y in 2 ..< (h - 2) {
+            for x in 2 ..< (w - 2) where inner[y * w + x] {
+                let i = y * w + x
+                let lap = Double(flatLuma[i - w] + flatLuma[i + w] + flatLuma[i - 1] + flatLuma[i + 1] - 4 * flatLuma[i]) * 200
+                sum += lap
+                sumSq += lap * lap
+                n += 1
+            }
+        }
+        guard n > 1 else { return 0 }
+        let mean = sum / n
+        return (max(0, sumSq / n - mean * mean) * 100).rounded() / 100
+    }
+
+    /// Detail inside a mask that comes from edges and not from noise, to tell an empty view from one with something in it.
+    /// Its scale is not that of the focus score.
     ///
-    /// Sensor noise alone would make a noisy photo score as sharp however far it is out of focus. A light blur removes
-    /// most of it. The rest is the same everywhere, unlike edges, so its variance shows in the median and is subtracted.
-    static func computeFocusScore(flatLuma: [Float], fovMask: [Bool], width w: Int, height h: Int) -> Double {
+    /// Sensor noise alone would look like detail. A light blur removes most of it. The rest is the same everywhere,
+    /// unlike edges, so its variance shows in the median and is subtracted.
+    static func detail(flatLuma: [Float], mask: [Bool], width w: Int, height h: Int) -> Double {
         guard w >= 5, h >= 5 else { return 0 }
         // Plain glass where the mask is off, so that nothing outside of it bleeds in.
         let flatLuma = FloatImageOps.gaussianBlur(
-            zip(flatLuma, fovMask).map { $1 ? $0 : 1 }, width: w, height: h, sigma: focusBlur
+            zip(flatLuma, mask).map { $1 ? $0 : 1 }, width: w, height: h, sigma: detailBlur
         )
-        let inner = FloatImageOps.erodeMask(fovMask, width: w, height: h, iterations: 3)
+        let inner = FloatImageOps.erodeMask(mask, width: w, height: h, iterations: 3)
         var sum = 0.0
         var sumSq = 0.0
         var n = 0
@@ -295,7 +315,7 @@ public enum ImagePreprocessor {
         guard n > 1 else { return 0 }
         let mean = sum / Double(n)
         let noise = 1.4826 * Double(FloatImageOps.median(sizes))
-        let variance = max(0.0, sumSq / Double(n) - mean * mean - noise * noise) * focusGain
+        let variance = max(0.0, sumSq / Double(n) - mean * mean - noise * noise) * detailGain
         return (variance * 100.0).rounded() / 100.0
     }
 

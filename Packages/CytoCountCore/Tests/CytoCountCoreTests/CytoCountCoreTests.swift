@@ -60,6 +60,11 @@ private func exportResult(_ summary: CountSummary, params: DetectionParams = .ce
     )
     var result = CellDetector.analyze(image: blank, params: params)
     result.summary = summary
+    // The flat image is out of focus, which would hide the viability
+    result.quality = QualityMetrics(
+        focusScore: 80, glareRatio: 0, illuminationUniformity: 1, eyepieceVignetteDetected: false, fovCoverageRatio: 1,
+        warnings: [], status: .pass, warningCodes: []
+    )
     return result
 }
 
@@ -342,7 +347,7 @@ final class CytoCountCoreTests: XCTestCase {
         )
         // Three photos with SD 5e5: mean +/- 4.303 x 5e5 / sqrt(3), wider than the counting error of 180 cells
         XCTAssertTrue(
-            near(three.concentrationCI95Low, 3e6 - 4.303 * 5e5 / 3.0.squareRoot()) && near(three.concentrationCI95High, 3e6 + 4.303 * 5e5 / 3.0.squareRoot()),
+            near(three.concentrationCI95Low, 3e6 - 4.30265272974946 * 5e5 / 3.0.squareRoot()) && near(three.concentrationCI95High, 3e6 + 4.30265272974946 * 5e5 / 3.0.squareRoot()),
             "The 95% interval follows the spread between photos"
         )
         XCTAssertTrue(
@@ -392,11 +397,11 @@ final class CytoCountCoreTests: XCTestCase {
             "Commas, quotes and line breaks are escaped"
         )
         XCTAssertTrue(
-            csv.contains(",9,1,10,90.00,") && csv.contains(",0.1000,,true\r\n"),
+            csv.contains(",9,1,10,90.00,") && csv.contains(",0.1000,,low_severe,") && csv.contains(",swift,\(CytoCountEngine.version),true\r\n"),
             "Color record has viability and nominal depth"
         )
         XCTAssertTrue(
-            csv.contains(",false,,,10,,") && csv.hasSuffix(",0.0500,,false\r\n"),
+            csv.contains(",false,,,10,,") && csv.contains(",0.0500,,low_severe,") && csv.hasSuffix(",swift,\(CytoCountEngine.version),false\r\n"),
             "Grayscale record has blank live, dead and viability, and custom depth"
         )
         XCTAssertTrue(
@@ -424,8 +429,9 @@ final class CytoCountCoreTests: XCTestCase {
                 CountingEngine.mapToSquare(xPx: c.x, yPx: c.y, calibration: cal).map(counted.contains) ?? false
             }.count
             let trueConcentration = Double(truth) / (Double(expected) * 0.0625) * 1e4 * 2
-            var again = res.cells
-            let recount = CountingEngine.summarize(cells: &again, calibration: cal, params: res.params, imageSize: (w, h))
+            var again = res
+            again.recount()
+            let recount = again.summary
             XCTAssertTrue(
                 cal.isPartialGrid && s.isPartialGrid && abs(cal.pxPerMicron / whole.pxPerMicron - 1) < 0.01,
                 "\(w)x\(h) crop: partial grid with the right scale"
@@ -660,6 +666,7 @@ final class CytoCountCoreTests: XCTestCase {
             }
             var params = DetectionParams.standard10x
             params.minFocusScore = 0
+            params.expectedDiameterUm = 16 // at 14 µm, the cells of this small photo would get a warning of their own
             return CellDetector.buildQuality(
                 prep: prep, params: params, grid: grid, cells: cells, countWarnings: []
             ).status
@@ -696,6 +703,88 @@ final class CytoCountCoreTests: XCTestCase {
     func testAuditFocusNoise() { audit(.focusNoise) }
     func testAuditSmallCells() { audit(.smallCells) }
     func testAuditInvalidInput() { audit(.invalidInput) }
+    func testAuditExactIntervals() { audit(.exactIntervals) }
+    func testAuditVolumePooling() { audit(.volumePooling) }
+    func testAuditCountRange() { audit(.countRange) }
+    func testAuditStainThresholds() { audit(.stainThresholds) }
+    func testAuditFocusScale() { audit(.focusScale) }
+    func testAuditZoomedPhoto() { audit(.zoomedPhoto) }
+
+    // MARK: Engine contract
+
+    /// The 5x5 preset has the size range of the web app, and settings nobody sets keep their meaning
+    func testPresetsAndProfile() {
+        XCTAssertTrue(DetectionParams.center5x5.minCellDiameterUm == 4 && DetectionParams.center5x5.maxCellDiameterUm == 24)
+        let params = DetectionParams()
+        XCTAssertTrue(params.cellProfile == "cell_line" && params.expectedDiameterUm == 14)
+        XCTAssertTrue(params.stainSemantics == "trypan_live_dead" && params.viabilityApplicable)
+    }
+
+    /// Color thresholds loosen detection only when both are at least as loose as the defaults
+    func testStainLimits() {
+        func limits(_ labB: Double, _ excess: Double) -> [Double] {
+            let l = CellDetector.stainLimits(for: DetectionParams(blueLabBThreshold: labB, blueExcessThreshold: excess))
+            return [l.blueLabBThreshold, l.blueExcessThreshold]
+        }
+        XCTAssertTrue(limits(-12, 0.035) == [-4.5, 0.035])
+        XCTAssertTrue(limits(-2, 0.02) == [-2, 0.02])
+        XCTAssertTrue(limits(-2, 0.035) == [-2, 0.035])
+        XCTAssertTrue(limits(-2, 0.1) == [-4.5, 0.035])
+        XCTAssertTrue(limits(-2, 0) == [-4.5, 0.035])
+        XCTAssertTrue(limits(.nan, 0.035) == [-4.5, 0.035])
+    }
+
+    /// The hits of a photo set how small and how faint a cell may be, within fixed bounds
+    func testPhotoLookBounds() {
+        let n = 400, flat = [Float](repeating: 1, count: 400 * 400)
+        let image = RGBImageBuffer(width: n, height: n, r: flat, g: flat, b: flat)
+        let prep = ImagePreprocessor.preprocess(image)
+        func look(_ count: Int, contrast: Double) -> PhotoLook {
+            let hits = (0 ..< count).map {
+                DetectedCell(
+                    id: $0, x: 20 + Double($0 % 18) * 20, y: 20 + Double($0 / 18) * 20, radiusPx: 5, diameterUm: 12, areaPx: 78,
+                    circularity: 1, solidity: 1, isLive: true, confidence: 1, coreContrast: contrast
+                )
+            }
+            return PhotoLook(hits: hits, luma: flat, prep: prep, maxR: 20, minDiameter: 6, expectedDiameter: 12)
+        }
+        let floor = 0.85 * 6 / (2 * 0.683)
+        XCTAssertTrue(near(look(19, contrast: 0.9).smallest, floor, 1e-9) && look(19, contrast: 0.9).faintest == 0)
+        // Without enough cells that stand alone, a cell is taken to be as wide as expected: 0.62 of 12 px across.
+        XCTAssertTrue(look(30, contrast: 0.9).typical == 6 && near(look(30, contrast: 0.9).smallest, max(floor, 0.62 * 6), 1e-9))
+        XCTAssertTrue(look(30, contrast: 0.9).faintest == 0.14, "0.4 of a contrast of 0.9 is capped")
+        XCTAssertTrue(near(look(30, contrast: 0.2).faintest, 0.08, 1e-9))
+    }
+
+    /// Close up, plain light lies between the bright middle of a live cell and its dark rim. The cell is still whole, and
+    /// a speck as bright as its middle is not a cell.
+    func testPhotoLookOutline() {
+        let n = 400, flat = [Float](repeating: 1, count: 400 * 400)
+        let prep = ImagePreprocessor.preprocess(RGBImageBuffer(width: n, height: n, r: flat, g: flat, b: flat))
+        var luma = flat
+        let hits = (0 ..< 36).map { i in
+            DetectedCell(
+                id: i, x: 40 + Double(i % 6) * 60, y: 40 + Double(i / 6) * 60, radiusPx: i % 4 == 0 ? 3 : 7, diameterUm: 12, areaPx: 154,
+                circularity: 1, solidity: 1, isLive: true, confidence: 1, coreContrast: 0.4
+            )
+        }
+        let isSpeck = hits.map { $0.id % 4 == 0 }
+        for (hit, speck) in zip(hits, isSpeck) {
+            for y in Int(hit.y) - 14 ... Int(hit.y) + 14 {
+                for x in Int(hit.x) - 14 ... Int(hit.x) + 14 {
+                    let d = hypot(Double(x) - hit.x, Double(y) - hit.y)
+                    if d <= (speck ? 2.5 : 4) { luma[y * n + x] = 1.4 } else if !speck, d >= 7, d <= 10 { luma[y * n + x] = 0.7 }
+                }
+            }
+        }
+        // Whatever the smallest diameter asked for
+        for minDiameter in [5.7, 8.6, 11.5] {
+            let look = PhotoLook(hits: hits, luma: luma, prep: prep, maxR: 24, minDiameter: minDiameter, expectedDiameter: 13)
+            XCTAssertTrue(
+                zip(hits, isSpeck).allSatisfy { look.isWholeCell($0) != $1 }, "Minimum \(minDiameter): typical outline \(look.typical)"
+            )
+        }
+    }
 
     private func audit(_ scenario: AuditScenario) {
         for (passed, message) in scenario.run(size: 0.7) { XCTAssertTrue(passed, message) }

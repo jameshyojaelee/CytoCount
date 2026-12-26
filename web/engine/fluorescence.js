@@ -26,6 +26,60 @@ const MIN_NOISE = 0.5;        // half a camera count: rounding hides anything sm
 const CROWDED_COVERAGE = 0.75; // above this share of covered pixels, cell-free pixels are too few to trust
 const OVERLAP_REACH = 1.3;    // cell radii within which two cells share core pixels
 const SCALE_WARNING = "Image scale unknown; cell size and concentration are estimated. Set scale in Settings.";
+const Z_95 = 1.959963984540054; // exact two-sided 95% standard normal quantile
+
+/** Exact Wilson score 95% CI for a percentage in [0, 100], or { low: null, high: null } when total === 0. */
+export function wilsonPercentCi95(positive, total, z = Z_95) {
+  if (!Number.isFinite(total) || total <= 0) return { low: null, high: null };
+  const p = Math.min(1, Math.max(0, positive / total));
+  const z2 = z * z;
+  const denom = 1 + z2 / total;
+  const center = (p + z2 / (2 * total)) / denom;
+  const margin = (z / denom) * Math.sqrt((p * (1 - p)) / total + z2 / (4 * total * total));
+  return {
+    low: round(Math.max(0, (center - margin) * 100), 2),
+    high: round(Math.min(100, (center + margin) * 100), 2),
+  };
+}
+
+/** Extract brightfield crowding / dynamic-range diagnostics so they are never silently dropped on paired captures. */
+function extractBrightfieldDiagnostics(bfSummary, bfQuality, fallbackSummary) {
+  const src = bfSummary || fallbackSummary || {};
+  const rangeStatus = src.range_status ?? null;
+  const rangeReason = typeof src.range_reason === "string" ? src.range_reason : "";
+  const unexplainedPct =
+    src.unexplained_pct !== null && src.unexplained_pct !== undefined && Number.isFinite(Number(src.unexplained_pct))
+      ? Number(src.unexplained_pct)
+      : null;
+  const codeSet = new Set();
+  for (const list of [bfSummary?.warning_codes, bfQuality?.warning_codes, fallbackSummary?.warning_codes]) {
+    if (Array.isArray(list)) {
+      for (const code of list) if (typeof code === "string" && code) codeSet.add(code);
+    }
+  }
+  if (rangeStatus === "saturated") codeSet.add("CROWDING_SATURATED");
+  else if (rangeStatus === "crowded") codeSet.add("CROWDING_CAUTION");
+  return {
+    range_status: rangeStatus,
+    range_reason: rangeReason,
+    unexplained_pct: unexplainedPct,
+    warning_codes: [...codeSet],
+  };
+}
+
+function appendBrightfieldCrowdingWarning(warnings, diag) {
+  const isSaturated = diag.warning_codes.includes("CROWDING_SATURATED") || diag.range_status === "saturated";
+  const isCrowded = !isSaturated && (diag.warning_codes.includes("CROWDING_CAUTION") || diag.range_status === "crowded");
+  if (isSaturated) {
+    const msg =
+      diag.range_reason ||
+      "Brightfield sample is overcrowded / saturated; some cells may be missed. Dilute sample before recounting.";
+    if (!warnings.includes(msg)) warnings.push(msg);
+  } else if (isCrowded) {
+    const msg = diag.range_reason || "Brightfield sample is crowded; consider higher dilution.";
+    if (!warnings.includes(msg)) warnings.push(msg);
+  }
+}
 
 export function defaultFluorescenceParams(overrides = {}) {
   return defaultParams({
@@ -367,11 +421,17 @@ export function gateCells(cells, thresholds, concentrationPerMl = 0, { labeledOn
     combos[bits]++;
     for (let k = 0; k < keys.length; k++) if (bits & (1 << k)) sums[k] += c.fl[keys[k]];
   }
-  const share = (n) => ({
-    positive: n,
-    percent: total ? round((100 * n) / total, 2) : 0,
-    concentration_per_ml: total ? round((concentrationPerMl * n) / total, 1) : 0,
-  });
+  const share = (n) => {
+    const ci = wilsonPercentCi95(n, total);
+    return {
+      positive: n,
+      total_cells: total,
+      percent: total ? round((100 * n) / total, 2) : 0,
+      percent_ci95_low: ci.low,
+      percent_ci95_high: ci.high,
+      concentration_per_ml: total ? round((concentrationPerMl * n) / total, 1) : 0,
+    };
+  };
   const countWith = (want) => {
     let n = 0;
     for (let b = 0; b < nCombos; b++) if ((b & want) === want) n += combos[b];
@@ -388,7 +448,7 @@ export function gateCells(cells, thresholds, concentrationPerMl = 0, { labeledOn
     if (members.length >= 2) coexpression.push({ keys: members, label: members.map((m) => `${m}+`).join(""), ...share(countWith(b)) });
   }
   coexpression.sort((a, b) => a.keys.length - b.keys.length);
-  return { total, channels, coexpression, negative: share(combos[0]) };
+  return { total, total_cells: total, channels, coexpression, negative: share(combos[0]) };
 }
 
 /** 32-bin histogram of per-cell intensity. The top bin also holds the brightest ~1%. */
@@ -456,7 +516,37 @@ export function analyzeFluorescenceChannels(bfCells, channels, params = {}) {
     };
   }
   const gate = gateCells(bfCells, thresholds, p.concentration_per_ml || 0);
-  return { cells: bfCells, signals, thresholds, info, warnings, ...gate, elapsed_ms: round(performance.now() - t0, 1) };
+  const bfSummary = params.brightfield_summary || params.brightfield?.summary || null;
+  const bfQuality = params.brightfield?.quality || null;
+  const hasExplicitBfDiag =
+    bfSummary !== null ||
+    params.range_status !== undefined ||
+    params.range_reason !== undefined ||
+    params.unexplained_pct !== undefined ||
+    params.warning_codes !== undefined;
+  const bfDiag = hasExplicitBfDiag
+    ? extractBrightfieldDiagnostics(
+        bfSummary || {
+          range_status: params.range_status,
+          range_reason: params.range_reason,
+          unexplained_pct: params.unexplained_pct,
+          warning_codes: params.warning_codes,
+        },
+        bfQuality,
+        null
+      )
+    : null;
+  if (bfDiag) appendBrightfieldCrowdingWarning(warnings, bfDiag);
+  return {
+    cells: bfCells,
+    signals,
+    thresholds,
+    info,
+    warnings,
+    ...(bfDiag || {}),
+    ...gate,
+    elapsed_ms: round(performance.now() - t0, 1),
+  };
 }
 
 // ---------- Fluorescence-only detection ----------
@@ -607,16 +697,40 @@ export function runFluorescenceJob({ bf, channels, width, height, params }) {
   let scaleKnown = p.px_per_micron > 0;
   const guess = width / 2258;
   let base, detections, dense = [];
+  let bfSourceSummary = null;
+  let bfSourceQuality = null;
   if (bf) {
-    const useGrid = p.grid_mode !== "free_fov";
-    base = analyzeRGBA(bf.rgba, width, height, {
-      ...p,
-      manual_px_per_micron: scaleKnown ? p.px_per_micron : useGrid ? null : guess,
-      enable_grid_suppression: useGrid,
-    }, false);
-    if (useGrid && base.calibration.auto_detected) scaleKnown = true;
-    // Clump splitting can leave rim fragments smaller than the minimum cell size; they are not cells.
-    base.cells = base.cells.filter((c) => c.diameter_um >= 0.85 * p.min_cell_diameter_um);
+    const suppliedAnalysis = bf.analysis || (!bf.rgba && bf.cells && bf.calibration ? bf : null);
+    if (bf.rgba) {
+      const useGrid = p.grid_mode !== "free_fov";
+      base = analyzeRGBA(bf.rgba, width, height, {
+        ...p,
+        manual_px_per_micron: scaleKnown ? p.px_per_micron : useGrid ? null : guess,
+        enable_grid_suppression: useGrid,
+      }, false);
+      if (useGrid && base.calibration.auto_detected) scaleKnown = true;
+      bfSourceSummary = bf.summary || bf.analysis?.summary || base.summary || null;
+      bfSourceQuality = bf.quality || bf.analysis?.quality || base.quality || null;
+      // Clump splitting can leave rim fragments smaller than the minimum cell size; they are not cells.
+      base.cells = base.cells.filter((c) => c.diameter_um >= 0.85 * p.min_cell_diameter_um);
+    } else if (suppliedAnalysis) {
+      base = {
+        image_width: suppliedAnalysis.image_width || width,
+        image_height: suppliedAnalysis.image_height || height,
+        cells: suppliedAnalysis.cells.map((c) => ({ ...c })),
+        calibration: { ...suppliedAnalysis.calibration },
+        quality: suppliedAnalysis.quality ? { ...suppliedAnalysis.quality } : { focus_score: 0, glare_ratio: 0, illumination_uniformity: 1, warnings: [], qc_status: "pass" },
+        summary: suppliedAnalysis.summary ? { ...suppliedAnalysis.summary } : null,
+        timings_ms: { ...(suppliedAnalysis.timings_ms || {}) },
+      };
+      if (base.calibration.px_per_micron > 0 && (base.calibration.auto_detected || p.px_per_micron > 0)) {
+        scaleKnown = true;
+      }
+      bfSourceSummary = bf.summary || suppliedAnalysis.summary || null;
+      bfSourceQuality = bf.quality || suppliedAnalysis.quality || null;
+    } else {
+      throw new Error("Brightfield input must provide rgba or a pre-computed brightfield analysis");
+    }
   } else {
     const ppm = p.px_per_micron || guess;
     const found = channels.map((ch) => analyzeFluorescenceOnly(ch.data, width, height, { ...p, px_per_micron: ppm }));
@@ -650,7 +764,7 @@ export function runFluorescenceJob({ bf, channels, width, height, params }) {
     base.summary = summarizeCounts(base.cells, base.calibration, p, width, height);
   }
 
-  const warnings = scaleKnown ? fl.warnings : [SCALE_WARNING, ...fl.warnings];
+  const warnings = scaleKnown ? [...fl.warnings] : [SCALE_WARNING, ...fl.warnings];
   const nShared = bf ? 0 : flagSharedCores(base.cells, detections);
   if (nShared) warnings.push(`${nShared} cells overlap a cell of another color. They share pixels, so they can look double positive.`);
   for (const ch of channels) {
@@ -659,6 +773,24 @@ export function runFluorescenceJob({ bf, channels, width, height, params }) {
   }
   for (const key of dense) warnings.push(`${key}: cells are too dense to separate without brightfield, so some may be missed. Dilute the sample or add a brightfield image.`);
   if (!bf) warnings.push("No brightfield: unlabeled cells are not counted, so percentages are of labeled cells only.");
+
+  let diag;
+  if (bf) {
+    diag = extractBrightfieldDiagnostics(bfSourceSummary, bfSourceQuality, base.summary);
+    appendBrightfieldCrowdingWarning(warnings, diag);
+  } else {
+    diag = extractBrightfieldDiagnostics(null, null, base.summary);
+    if (dense.length > 0) {
+      diag.range_status = "saturated";
+      diag.range_reason = `${dense.join(", ")}: cells are too dense to separate without brightfield.`;
+      if (!diag.warning_codes.includes("CROWDING_SATURATED")) diag.warning_codes.push("CROWDING_SATURATED");
+    }
+  }
+  if (diag.range_status !== null) base.summary.range_status = diag.range_status;
+  if (diag.range_reason || base.summary.range_reason === undefined) base.summary.range_reason = diag.range_reason;
+  if (diag.unexplained_pct !== null || base.summary.unexplained_pct === undefined) base.summary.unexplained_pct = diag.unexplained_pct;
+  base.summary.warning_codes = [...diag.warning_codes];
+
   base.summary.fluorescence = {
     has_brightfield: !!bf,
     scale_known: scaleKnown,
@@ -666,9 +798,14 @@ export function runFluorescenceJob({ bf, channels, width, height, params }) {
     thresholds: fl.thresholds,
     info: fl.info,
     total: fl.total,
+    total_cells: fl.total,
     by_channel: fl.channels,
     coexpression: fl.coexpression,
     negative: fl.negative,
+    range_status: diag.range_status,
+    range_reason: diag.range_reason,
+    unexplained_pct: diag.unexplained_pct,
+    warning_codes: [...diag.warning_codes],
     warnings,
   };
   refreshFluorescence(base.summary, base.cells, { histograms: !bf });
@@ -682,18 +819,29 @@ export function runFluorescenceJob({ bf, channels, width, height, params }) {
  * Without brightfield only labeled cells count, so the totals follow the active thresholds. The totals of
  * all detected cells are kept on the summary, because this runs again on every slider step.
  */
+function poissonGarwood95(n) {
+  const z = 1.959963984540054;
+  if (n <= 0) return [0, 3.6888794541139363];
+  const low = n * Math.pow(1 - 1 / (9 * n) - z / (3 * Math.sqrt(n)), 3);
+  const k = n + 1;
+  const high = k * Math.pow(1 - 1 / (9 * k) + z / (3 * Math.sqrt(k)), 3);
+  return [Math.max(0, low), high];
+}
+
 function countLabeled(summary, n) {
-  const all = summary.detected_totals ??= {
-    count: summary.included_total, concentration: summary.concentration_per_ml, mean: summary.mean_per_large_square,
-  };
-  const share = all.count ? n / all.count : 0;
-  const conc = all.concentration * share;
-  const margin = n ? (1.96 * conc) / Math.sqrt(n) : 0;
+  const area = Number(summary.counted_area_mm2) || 0;
+  const depth = Number(summary.chamber_depth_mm) || 0;
+  const dilution = Number(summary.dilution_factor) || 1;
+  const sq = Math.max(1, Number(summary.squares_counted) || 1);
+  const perMlPerCell = area > 0 && depth > 0 ? (1000 * dilution) / (area * depth) : 0;
+  const conc = n * perMlPerCell;
+  const [ciLowN, ciHighN] = poissonGarwood95(n);
   Object.assign(summary, {
-    included_live: n, included_total: n,
-    concentration_per_ml: round(conc, 1), mean_per_large_square: round(all.mean * share, 2),
+    included_live: n, included_dead: 0, included_total: n,
+    concentration_per_ml: round(conc, 1), mean_per_large_square: round(n / sq, 2),
     poisson_cv_percent: n ? round(100 / Math.sqrt(n), 2) : 0,
-    concentration_ci95_low: round(Math.max(0, conc - margin), 1), concentration_ci95_high: round(conc + margin, 1),
+    concentration_ci95_low: round(ciLowN * perMlPerCell, 1),
+    concentration_ci95_high: round(ciHighN * perMlPerCell, 1),
   });
 }
 
@@ -709,6 +857,7 @@ export function refreshFluorescence(summary, cells, { histograms = false } = {})
     summary.warnings = [];
   }
   f.total = g.total;
+  f.total_cells = g.total;
   f.by_channel = g.channels;
   f.coexpression = g.coexpression;
   f.negative = g.negative;

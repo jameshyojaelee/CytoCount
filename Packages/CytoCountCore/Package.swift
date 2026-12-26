@@ -16,6 +16,10 @@ let package = Package(
             name: "CytoCountSelfTest",
             targets: ["CytoCountSelfTest"]
         ),
+        .executable(
+            name: "CytoCountCLI",
+            targets: ["CytoCountCLI"]
+        ),
     ],
     targets: [
         .target(
@@ -26,6 +30,12 @@ let package = Package(
             name: "CytoCountSelfTest",
             dependencies: ["CytoCountCore", "CytoCountAudit"],
             path: "Sources/CytoCountSelfTest"
+        ),
+        // Analyzes one image and prints the result as JSON, for comparison with the other engines
+        .executableTarget(
+            name: "CytoCountCLI",
+            dependencies: ["CytoCountCore"],
+            path: "Sources/CytoCountCLI"
         ),
         // Checks shared by the self-test and the unit tests
         .target(

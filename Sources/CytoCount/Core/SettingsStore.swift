@@ -15,6 +15,13 @@ public final class SettingsStore: ObservableObject {
     @AppStorage("cytocount.gridMode") public var gridModeRaw: String = GridMode.singleSquare1mm.rawValue {
         didSet { objectWillChange.send() }
     }
+    @AppStorage("cytocount.cellProfile") public var cellProfileRaw: String = CellProfile.cellLine.rawValue {
+        didSet {
+            // The size limits can be adjusted afterwards. The field of view is a separate choice and stays.
+            if cellProfileRaw != oldValue { useSizeLimitsOfProfile() }
+            objectWillChange.send()
+        }
+    }
     @AppStorage("cytocount.dilutionFactor") public var dilutionFactor: Double = 2.0 {
         didSet { objectWillChange.send() }
     }
@@ -61,6 +68,17 @@ public final class SettingsStore: ObservableObject {
         set { gridModeRaw = newValue.rawValue }
     }
 
+    /// Kind of sample, which sets the usual cell size and what a stained cell means.
+    public var cellProfile: CellProfile {
+        get { CellProfile(rawValue: cellProfileRaw) ?? .cellLine }
+        set { cellProfileRaw = newValue.rawValue }
+    }
+
+    private func useSizeLimitsOfProfile() {
+        minCellDiameterUm = cellProfile.minCellDiameterUm
+        maxCellDiameterUm = cellProfile.maxCellDiameterUm
+    }
+
     /// Image scale in pixels of the original photo per µm; nil detects it from the grid lines.
     public var manualPxPerMicron: Double? {
         get { pxPerMicronRaw > 0 ? pxPerMicronRaw : nil }
@@ -75,9 +93,7 @@ public final class SettingsStore: ObservableObject {
 
     /// - Parameter selectedSquares: Squares to count; nil uses the default squares of the current grid mode.
     public func makeDetectionParams(selectedSquares: [Int]? = nil) -> DetectionParams {
-        DetectionParams(
-            minCellDiameterUm: minCellDiameterUm,
-            maxCellDiameterUm: maxCellDiameterUm,
+        var params = DetectionParams(
             sensitivity: sensitivity,
             splitClumps: splitClumps,
             blueLabBThreshold: blueLabBThreshold,
@@ -89,20 +105,19 @@ public final class SettingsStore: ObservableObject {
             selectedSquares: selectedSquares,
             customDepthMm: customDepthMm
         )
-    }
-
-    /// Applies the cell size range and sensitivity of a preset. The chamber is never changed; the grid mode
-    /// is changed only when the preset is offered as a field-of-view choice (`includingGridMode`).
-    public func applyPreset(_ preset: DetectionParams, includingGridMode: Bool = false) {
-        minCellDiameterUm = preset.minCellDiameterUm
-        maxCellDiameterUm = preset.maxCellDiameterUm
-        sensitivity = preset.sensitivity
-        if includingGridMode { gridMode = preset.gridMode }
+        params.apply(cellProfile)
+        // The size limits of the profile, unless they were adjusted
+        params.minCellDiameterUm = minCellDiameterUm
+        params.maxCellDiameterUm = maxCellDiameterUm
+        return params
     }
 
     public func resetDefaults() {
         let defaults = DetectionParams.standard10x
-        applyPreset(defaults, includingGridMode: true)
+        cellProfile = .cellLine
+        useSizeLimitsOfProfile()
+        sensitivity = defaults.sensitivity
+        gridMode = defaults.gridMode
         chamberType = defaults.chamberType
         splitClumps = defaults.splitClumps
         enableGridSuppression = defaults.enableGridSuppression

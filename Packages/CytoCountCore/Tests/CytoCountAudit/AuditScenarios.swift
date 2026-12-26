@@ -9,6 +9,8 @@ public enum AuditScenario: String, CaseIterable {
     case eyepiece, chamberScales, countessDefaults, partialCenterGrid, grayscale, tiltedGrid, tiltedBlank, wideGridRecall
     case estimatedScale, squareStatistics, pooledInterval, colorFringe, tinyImages, imageLoading, csv, savedFiles
     case eyepieceRuling, chamberMixup, focusNoise, smallCells, invalidInput
+    case exactIntervals, volumePooling, countRange, stainThresholds, focusScale, zoomedPhoto
+    case denseSlide
 
     /// `size` scales the photos. Unoptimized builds are slow, so the unit tests use smaller ones than the self-test.
     public func run(size: Double = 1) -> [AuditCheck] {
@@ -34,6 +36,13 @@ public enum AuditScenario: String, CaseIterable {
         case .focusNoise: return Self.checkFocusNoise()
         case .smallCells: return Self.checkSmallCells()
         case .invalidInput: return Self.checkInvalidInput()
+        case .exactIntervals: return Self.checkExactIntervals()
+        case .volumePooling: return Self.checkVolumePooling()
+        case .countRange: return Self.checkCountRange()
+        case .stainThresholds: return Self.checkStainThresholds(size)
+        case .focusScale: return Self.checkFocusScale(size)
+        case .zoomedPhoto: return Self.checkZoomedPhoto()
+        case .denseSlide: return Self.checkDenseSlide()
         }
     }
 
@@ -678,7 +687,7 @@ public enum AuditScenario: String, CaseIterable {
             (
                 near(wild.concentrationPerML, 650.0 / 4 * 1e4, 1e-9) && near(wild.viabilityPercent, 100 * 150 / 650, 1e-3)
                     && near(wild.poissonCVPercent, 100 / 650.0.squareRoot(), 1e-2)
-                    && near(wild.concentrationCI95High, wild.concentrationPerML * (1 + 1.96 / 650.0.squareRoot()), 1e-6),
+                    && near(wild.concentrationCI95High, 701.9482069 / 4 * 1e4, 1e-6),
                 "Concentration, viability, CV and interval use the same 650 cells"
             ),
             (!calm.perSquare.contains(where: \.isOutlier), "[50, 51, 52, 56]: no outlier"),
@@ -697,12 +706,12 @@ public enum AuditScenario: String, CaseIterable {
 
     private static func checkPooledInterval() -> [AuditCheck] {
         func photo(_ n: Int) -> CountSummary { wideSummary([0: (n, 0), 2: (n, 0), 6: (n, 0), 8: (n, 0)]) }
-        // 50, 100 and 150 cells per mm²: SD 5e5, so ± 4.303 × 5e5 / √3 around 1e6.
+        // 50, 100 and 150 cells per mm²: SD 5e5, so ± 4.3027 × 5e5 / √3 around 1e6.
         let uneven = CountingEngine.poolReplicates([photo(50), photo(100), photo(150)])
         let same = CountingEngine.poolReplicates([photo(100), photo(100), photo(100)])
         let zero = CountingEngine.poolReplicates([photo(0), photo(0)])
         let mixed = CountingEngine.poolReplicates([photo(100), photo(100), photo(100), photo(300)])
-        let half = 4.303 * 5e5 / 3.0.squareRoot()
+        let half = 4.30265272974946 * 5e5 / 3.0.squareRoot()
         return [
             (
                 uneven.concentrationCI95Low == 0 && near(uneven.concentrationCI95High, 1e6 + half, 1e-6),
@@ -725,20 +734,33 @@ public enum AuditScenario: String, CaseIterable {
     private static func checkCSV() -> [AuditCheck] {
         let expected = [
             "timestamp_utc", "sample_name", "project", "operator", "chamber_type", "grid_mode", "dilution_factor",
-            "squares_counted", "counted_area_mm2", "is_partial_grid", "included_live", "included_dead", "included_total",
+            "squares_counted", "counted_area_mm2", "is_partial_grid", "live_count", "dead_count", "total_count",
             "viability_percent", "mean_per_large_square", "concentration_cells_per_ml", "ci95_low_cells_per_ml",
             "ci95_high_cells_per_ml", "poisson_cv_percent", "px_per_micron", "focus_score", "glare_ratio", "qc_status",
-            "chamber_depth_mm", "notes",
+            "chamber_depth_mm", "notes", "range_status", "range_reason", "unexplained_pct", "engine", "engine_version",
         ]
         let flat = [Float](repeating: 0.8, count: 4096)
         var result = CellDetector.analyze(image: RGBImageBuffer(width: 64, height: 64, r: flat, g: flat, b: flat))
         result.summary = wideSummary([0: (3, 1)])
+        // The flat image is out of focus, which hides the viability
+        let blurred = ExportFormatter.bulkSummaryCSV(records: [BulkExportRecord(result: result, sampleName: "B")])
+        result.quality = QualityMetrics(
+            focusScore: 80, glareRatio: 0, illuminationUniformity: 1, eyepieceVignetteDetected: false, fovCoverageRatio: 1,
+            warnings: [], status: .pass, warningCodes: []
+        )
         let csv = ExportFormatter.summaryCSV(
             result: result, sampleName: "=SUM(A1:A9)", project: "+x", operatorName: "@me", notes: "-5"
         )
-        let rows = csv.split(separator: "\n").map { $0.split(separator: ",", omittingEmptySubsequences: false).map(String.init) }
+        // Commas inside quotes belong to the text
+        func fields(_ line: Substring) -> [String] {
+            line.split(separator: "\"", omittingEmptySubsequences: false).enumerated()
+                .map { $0.offset % 2 == 0 ? $0.element.replacingOccurrences(of: ",", with: "\u{1}") : String($0.element) }.joined()
+                .components(separatedBy: "\u{1}")
+        }
+        let rows = csv.split(separator: "\n").map(fields)
         let bulk = ExportFormatter.bulkSummaryCSV(records: [BulkExportRecord(result: result, sampleName: "\tA", notes: "ok")])
-        let bulkRows = bulk.components(separatedBy: "\r\n").map { $0.components(separatedBy: ",") }
+        let bulkRows = bulk.components(separatedBy: "\r\n").map { fields(Substring($0)) }
+        let blurredRow = blurred.components(separatedBy: "\r\n").dropFirst().first.map { fields(Substring($0)) } ?? []
         guard rows.count == 2, rows[1].count == expected.count else { return [(false, "Summary CSV: \(rows.map(\.count)) columns")] }
         func value(_ name: String) -> String { rows[1][expected.firstIndex(of: name)!] }
         return [
@@ -748,12 +770,20 @@ public enum AuditScenario: String, CaseIterable {
                 "Text that looks like a formula is quoted, numbers are not"
             ),
             (
-                value("is_partial_grid") == "false" && value("chamber_depth_mm") == "0.1000" && value("included_live") == "3",
+                value("is_partial_grid") == "false" && value("chamber_depth_mm") == "0.1000" && value("live_count") == "3"
+                    && value("range_status") == "low_severe" && value("unexplained_pct").isEmpty && value("engine") == "swift"
+                    && value("engine_version") == CytoCountEngine.version,
                 "New columns hold the right values"
             ),
             (
                 bulkRows[0] == expected + ["viability_available"] && bulkRows[1].count == expected.count + 1 && bulkRows[1][1] == "'\tA",
                 "Bulk CSV has the same columns without repeats"
+            ),
+            (
+                blurredRow.count == expected.count + 1 && blurredRow.last == "false" && blurredRow[expected.firstIndex(of: "live_count")!].isEmpty
+                    && blurredRow[expected.firstIndex(of: "viability_percent")!].isEmpty
+                    && blurredRow[expected.firstIndex(of: "total_count")!] == "4",
+                "A blurred photo exports its count without a viability"
             ),
         ]
     }
@@ -771,10 +801,289 @@ public enum AuditScenario: String, CaseIterable {
         )
         var cell = cells(1, x: 1, y: 1)[0]
         cell.outerRadiusPx = 9
+        let summary = wideSummary([0: (9, 1)])
+        let newKeys = [
+            "chamberDepthMm", "viabilityCI95Low", "viabilityCI95High", "warningCodes", "rangeStatus", "rangeReason", "packingFraction",
+        ]
+        let old = reload(summary, without: newKeys)
+        let params = DetectionParams(minCellDiameterUm: 7, cellProfile: "nuclei", expectedDiameterUm: 8, viabilityApplicable: false)
+        let oldParams = reload(params, without: ["cellProfile", "expectedDiameterUm", "stainSemantics", "viabilityApplicable"])
+        let quality = QualityMetrics(
+            focusScore: 30, glareRatio: 0, illuminationUniformity: 1, eyepieceVignetteDetected: false, fovCoverageRatio: 1,
+            warnings: [], status: .pass, warningCodes: ["LOW_COUNT"]
+        )
+        let pool = CountingEngine.poolReplicates([summary, summary])
         return [
+            (
+                reload(summary, without: []) == summary && reload(params, without: []) == params
+                    && reload(quality, without: []) == quality && reload(pool, without: []) == pool,
+                "Fields added in 2.8 survive a save"
+            ),
+            (
+                old?.rangeStatus == "none" && old?.warningCodes == [] && old?.chamberDepthMm == nil && old?.viabilityCI95Low == nil,
+                "Summaries from before 2.8 load"
+            ),
+            (
+                oldParams?.minCellDiameterUm == 7 && oldParams?.cellProfile == "cell_line" && oldParams?.expectedDiameterUm == 14
+                    && oldParams?.stainSemantics == "trypan_live_dead" && oldParams?.viabilityApplicable == true,
+                "Settings from before 2.8 load"
+            ),
+            (
+                reload(quality, without: ["warningCodes"])?.warningCodes == []
+                    && reload(pool, without: ["isVolumeWeighted"])?.isVolumeWeighted == false,
+                "Photo quality and pools from before 2.8 load"
+            ),
             (reload(cal, without: []) == cal && reload(cell, without: []) == cell, "New fields survive a save"),
             (reload(cal, without: ["scaleEstimated"])?.scaleEstimated == false, "Older calibrations load"),
             (reload(cell, without: ["outerRadiusPx"]).map { $0.outerRadiusPx == nil } == true, "Older cells load"),
+        ]
+    }
+
+    // MARK: Engine contract
+
+    private static func checkExactIntervals() -> [AuditCheck] {
+        // Limits from the chi-square distribution, computed with SciPy
+        let poisson: [(Int, Double, Double)] = [
+            (0, 0, 3.688879454113936), (1, 0.025317807984289876, 5.571643390938898), (15, 8.395386132783312, 24.740218871485855),
+            (100, 81.36399125092314, 121.62679379242638), (1000, 938.9730184076952, 1063.952136016302),
+        ]
+        let off = poisson.filter { n, low, high in
+            let limits = CountStatistics.poissonInterval95(count: n)
+            return abs(limits.low - low) > 1e-6 * max(low, 1e-3) || abs(limits.high - high) > 1e-6 * high
+        }
+        let uppers = (0 ... 400).map { CountStatistics.poissonInterval95(count: $0).high }
+        let wilson = CountStatistics.wilsonInterval95(successes: 13, total: 15)
+        let few = wideSummary([0: (13, 2)], picked: [0]), none = wideSummary([:])
+        var gray = cells(20, x: 500, y: 500)
+        let cal = GridCalibration(
+            pxPerMicron: 1, gridMode: .singleSquare1mm, originX: 0, originY: 0, gridWidthPx: 1000, gridHeightPx: 1000,
+            autoDetected: true
+        )
+        let colorless = CountingEngine.summarize(
+            cells: &gray, calibration: cal, params: DetectionParams(), imageSize: (1000, 1000), viabilityAvailable: false
+        )
+        return [
+            (off.isEmpty, "Exact Poisson limits for 0 to 1000 cells"),
+            (zip(uppers, uppers.dropFirst()).allSatisfy { $0 < $1 }, "The upper limit rises with every cell counted"),
+            (
+                abs((wilson?.low ?? 0) - 62.11801716767764) < 1e-9 && abs((wilson?.high ?? 0) - 96.26387408969347) < 1e-9
+                    && CountStatistics.wilsonInterval95(successes: 0, total: 0) == nil,
+                "Wilson interval of 13 live cells out of 15"
+            ),
+            (
+                few.viabilityCI95Low == 62.12 && few.viabilityCI95High == 96.26 && near(few.concentrationCI95Low, 83953.9, 1e-5)
+                    && near(few.concentrationCI95High, 247402.2, 1e-5),
+                "A summary carries both intervals"
+            ),
+            (
+                none.viabilityCI95Low == nil && none.viabilityCI95High == nil && colorless.viabilityCI95Low == nil
+                    && colorless.warningCodes == ["LOW_COUNT", "VIABILITY_UNAVAILABLE"],
+                "No viability interval without cells or without color"
+            ),
+        ]
+    }
+
+    private static func checkVolumePooling() -> [AuditCheck] {
+        func photo(_ n: Int, area: Double, depth: Double = 0.1) -> CountSummary {
+            let cal = GridCalibration(
+                pxPerMicron: 1 / area.squareRoot(), gridMode: .freeFOV, originX: 0, originY: 0, gridWidthPx: 1000,
+                gridHeightPx: 1000, autoDetected: true
+            )
+            var list = cells(n, x: 500, y: 500)
+            return CountingEngine.summarize(
+                cells: &list, calibration: cal, params: DetectionParams(gridMode: .freeFOV, dilutionFactor: 1, customDepthMm: depth),
+                imageSize: (1000, 1000)
+            )
+        }
+        // 100 cells in 0.1 µL and 90 in 0.3 µL: 190 cells in 0.4 µL. The plain mean of 1e6 and 3e5 would be 6.5e5.
+        let areas = CountingEngine.poolReplicates([photo(100, area: 1), photo(90, area: 3)])
+        let depths = CountingEngine.poolReplicates([photo(100, area: 1), photo(90, area: 1, depth: 0.3)])
+        var unknown = photo(90, area: 3)
+        unknown.chamberDepthMm = nil
+        let equal = CountingEngine.poolReplicates([photo(100, area: 1), unknown])
+        let three = CountingEngine.poolReplicates([photo(50, area: 1), photo(52, area: 1), photo(200, area: 1)])
+        let two = CountingEngine.poolReplicates([photo(10, area: 1), photo(200, area: 1)])
+        return [
+            (
+                near(areas.meanConcentrationPerML, 4.75e5, 1e-6) && near(depths.meanConcentrationPerML, 4.75e5, 1e-6) && areas.isVolumeWeighted,
+                "Photos are weighted by area and depth (\(areas.meanConcentrationPerML))"
+            ),
+            (
+                near(equal.meanConcentrationPerML, 6.5e5, 1e-6) && !equal.isVolumeWeighted,
+                "With an unknown volume all photos weigh the same"
+            ),
+            (three.outlierIndices == [2] && two.outlierIndices.isEmpty, "Outliers are flagged from three photos up"),
+        ]
+    }
+
+    private static func checkCountRange() -> [AuditCheck] {
+        func field(
+            _ n: Int, diameter: Double = 12, unexplained: Double? = nil, occupied: Double? = nil, blobs: Double? = nil
+        ) -> CountSummary {
+            let cal = GridCalibration(
+                pxPerMicron: 1, gridMode: .singleSquare1mm, originX: 0, originY: 0, gridWidthPx: 1000, gridHeightPx: 1000,
+                autoDetected: true
+            )
+            var list = cells(n, x: 500, y: 500)
+            for i in list.indices { list[i].diameterUm = diameter }
+            return CountingEngine.summarize(
+                cells: &list, calibration: cal, params: DetectionParams(), imageSize: (1000, 1000), unexplainedPct: unexplained,
+                occupiedPct: occupied, largeBlobFovFraction: blobs
+            )
+        }
+        let statuses = [0, 1, 29, 30, 99, 100].map { field($0).rangeStatus }
+        // 20 µm cells cover 314 µm² each: 477 of them 15% and 796 of them 25% of a square millimeter.
+        let packed = [470, 480, 790, 800].map { field($0, diameter: 20) }
+        let merged = field(4, unexplained: 60), blank = field(0, unexplained: 60)
+        return [
+            (statuses == ["none", "low_severe", "low_severe", "low_caution", "low_caution", "optimal"], "Limits at 30 and 100 cells"),
+            (
+                packed.map(\.rangeStatus) == ["optimal", "crowded", "crowded", "saturated"]
+                    && near(packed[3].packingFraction, 800 * 314.159265e-6, 1e-5)
+                    && packed.map { $0.warningCodes.contains("PACKING_HIGH") } == [false, true, true, true]
+                    && packed.allSatisfy(\.viabilityAvailable),
+                "Limits at 15% and 25% of the area covered"
+            ),
+            (
+                [merged, blank].allSatisfy {
+                    $0.rangeStatus == "saturated" && $0.warningCodes == ["CROWDING_SATURATED", "VIABILITY_UNAVAILABLE"]
+                        && $0.viabilityCI95Low == nil && !$0.warnings.contains { $0.contains("Low cell density") || $0.contains("no color") }
+                },
+                "Few cells or none on a slide too dense to resolve are not called a low count or a blank, and give no viability"
+            ),
+            (
+                [0.049, 0.05].map { field(0, blobs: $0).rangeStatus } == ["none", "saturated"]
+                    && !field(150, blobs: 0.05).viabilityAvailable,
+                "Large dark areas over 5% of the view hide cells"
+            ),
+            (
+                [4.9, 5, 9.9, 10].map { field(150, unexplained: $0).rangeStatus } == ["optimal", "crowded", "crowded", "saturated"]
+                    && field(150, occupied: 45).rangeStatus == "crowded" && field(150, occupied: 90).rangeStatus == "crowded",
+                "Limits for unexplained and for occupied area"
+            ),
+        ]
+    }
+
+    private static func checkStainThresholds(_ size: Double) -> [AuditCheck] {
+        let ruling = DrawnSlide.ruling(250, 4)
+        // Dead cells next to live ones, where a dark hit with the wrong label would be taken for a piece of the rim
+        var slide = DrawnSlide(linesX: ruling, linesY: ruling)
+        slide.cells = spread(25, x0: 0, y0: 0, side: 1000).flatMap { cell in
+            [cell, DrawnSlide.Cell(x: cell.x + 15.5, y: cell.y, isLive: false)]
+        }
+        let image = slide.resized(size).image()
+        func analyze(_ labB: Double, _ excess: Double) -> [DetectedCell] {
+            CellDetector.analyze(image: image, params: DetectionParams(blueLabBThreshold: labB, blueExcessThreshold: excess)).cells
+        }
+        func places(_ cells: [DetectedCell]) -> [[Double]] { cells.map { [$0.x, $0.y, $0.radiusPx] } }
+        let usual = analyze(-4.5, 0.035), strict = [analyze(-12, 0.035), analyze(-20, 0.2), analyze(-60, 0.9)]
+        let dead = ([usual] + strict).map { $0.filter { !$0.isLive }.count }
+        return [
+            (strict.allSatisfy { places($0) == places(usual) }, "Stricter stain settings keep all \(usual.count) cells in place"),
+            (dead[0] >= 23 && dead[3] == 0 && zip(dead, dead.dropFirst()).allSatisfy { $0 >= $1 }, "They only turn dead cells into live ones: \(dead)"),
+        ]
+    }
+
+    /// The middle of a slide, photographed so close that the rim of a live cell stands clear of its bright middle
+    private static func checkZoomedPhoto() -> [AuditCheck] {
+        let width = 2800, side = 1280, offset = (width - side) / 2
+        let slide = SyntheticMicrograph.generate(
+            width: width, height: width, numLive: 150, numDead: 50, clumpPairs: 0, eyepieceVignette: false, seed: 11
+        )
+        func cut(_ v: [Float]) -> [Float] {
+            (offset ..< offset + side).flatMap { v[($0 * width + offset) ..< ($0 * width + offset + side)] }
+        }
+        let image = RGBImageBuffer(width: side, height: side, r: cut(slide.buffer.r), g: cut(slide.buffer.g), b: cut(slide.buffer.b))
+        let inside = 0 ..< Double(side), near = 8 * slide.pxPerMicron
+        let truth = slide.groundTruth.map { (x: $0.x - Double(offset), y: $0.y - Double(offset)) }
+            .filter { inside.contains($0.x) && inside.contains($0.y) }
+        return [(4.0, 24.0), (6.0, 34.0), (8.0, 36.0)].map { low, high in
+            let found = CellDetector.analyze(
+                image: image,
+                params: DetectionParams(minCellDiameterUm: low, maxCellDiameterUm: high, manualPxPerMicron: slide.pxPerMicron)
+            ).cells
+            let missed = truth.filter { t in !found.contains { hypot($0.x - t.x, $0.y - t.y) < near } }.count
+            let extra = found.filter { c in !truth.contains { hypot($0.x - c.x, $0.y - c.y) < near } }.count
+            return (
+                missed * 20 <= truth.count && extra * 50 <= truth.count,
+                "Close up with limits of \(low) to \(high) µm: \(missed) of \(truth.count) cells missed, \(extra) false ones"
+            )
+        }
+    }
+
+    /// Cells of 14 µm at random places where they touch at most, `perMm2` of them, one in five stained.
+    private static func denseField(_ perMm2: Int, pxPerUm: Double, isRuled: Bool) -> DrawnSlide {
+        let margin = isRuled ? 80.0 : 0, side = Int((1000 + 2 * margin) * pxPerUm)
+        var slide = DrawnSlide(width: side, height: side, pxPerUm: pxPerUm, anchor: (margin * pxPerUm, margin * pxPerUm))
+        slide.noise = 0.004
+        if isRuled { (slide.linesX, slide.linesY) = (DrawnSlide.ruling(250, 4), DrawnSlide.ruling(250, 4)) }
+        var state: UInt64 = 11
+        func random() -> Double {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Double(state >> 40) / Double(1 << 24) * 1000
+        }
+        // Each cell is only compared with those in its own and the neighboring tiles of 20 µm.
+        var tiles = [[(x: Double, y: Double)]](repeating: [], count: 52 * 52)
+        while slide.cells.count < perMm2 {
+            let x = random(), y = random(), column = Int(x / 20) + 1, row = Int(y / 20) + 1
+            let isTaken = (row - 1 ... row + 1).contains { r in
+                (column - 1 ... column + 1).contains { c in tiles[r * 52 + c].contains { hypot($0.x - x, $0.y - y) < 13.6 } }
+            }
+            if isTaken { continue }
+            tiles[row * 52 + column].append((x, y))
+            slide.cells.append(.init(x: x, y: y, radiusUm: 7, isLive: slide.cells.count % 5 != 0))
+        }
+        return slide
+    }
+
+    /// A slide full of cells must be called too dense, and never blank or a thin sample.
+    private static func checkDenseSlide() -> [AuditCheck] {
+        [(2000, 0.52, true), (3000, 0.52, true), (3000, 0.72, true), (3000, 1.0, false)].map { perMm2, scale, isRuled in
+            let slide = denseField(perMm2, pxPerUm: scale, isRuled: isRuled)
+            let result = CellDetector.analyze(image: slide.image(), params: DetectionParams(
+                gridMode: isRuled ? .singleSquare1mm : .freeFOV, manualPxPerMicron: scale
+            ))
+            let s = result.summary
+            return (
+                s.rangeStatus == "saturated" && s.warningCodes.contains("CROWDING_SATURATED") && result.quality.status != .pass
+                    && s.includedTotal * 2 > slide.cells.count,
+                "\(perMm2) cells/mm² at \(scale) px/µm: \(s.includedTotal) of \(slide.cells.count) found, \(s.rangeStatus), "
+                    + "packing \(s.packingFraction), unexplained \(s.unexplainedPct ?? -1)%, occupied \(s.occupiedPct ?? -1)%, "
+                    + "large areas \(s.largeBlobFovFraction ?? -1)"
+            )
+        }
+    }
+
+    private static func checkFocusScale(_ size: Double) -> [AuditCheck] {
+        let ruling = DrawnSlide.ruling(250, 4)
+        func quality(blur: Float, cells: [DrawnSlide.Cell]) -> QualityMetrics {
+            let slide = DrawnSlide(linesX: ruling, linesY: ruling, cells: cells, noise: 0.01).resized(size)
+            var image = slide.image()
+            if blur > 0 {
+                func soft(_ v: [Float]) -> [Float] {
+                    FloatImageOps.gaussianBlur(v, width: image.width, height: image.height, sigma: blur * Float(size))
+                }
+                (image.r, image.g, image.b) = (soft(image.r), soft(image.g), soft(image.b))
+            }
+            return CellDetector.analyze(image: image, params: DetectionParams(manualPxPerMicron: slide.pxPerUm)).quality
+        }
+        let many = spread(49, x0: 0, y0: 0, side: 1000), few = spread(16, x0: 0, y0: 0, side: 1000)
+        let scores = [Float(0), 1.5, 3, 6].map { quality(blur: $0, cells: many) }
+        let sparse = quality(blur: 0, cells: few)
+        return [
+            (
+                scores[0].focusScore >= 25 && scores[0].focusScore < 200 && !scores[0].warningCodes.contains("FOCUS_SOFT"),
+                "A sharp slide scores \(scores[0].focusScore)"
+            ),
+            (
+                zip(scores, scores.dropFirst()).allSatisfy { $0.focusScore > $1.focusScore } && scores[3].focusScore < 10
+                    && scores[3].status == .fail && scores[3].warningCodes.contains("FOCUS_FAIL"),
+                "The score falls with blur and fails below 10: \(scores.map(\.focusScore))"
+            ),
+            (
+                near(sparse.focusScore, scores[0].focusScore, 0.2),
+                "The number of cells does not matter: \(sparse.focusScore) for 16, \(scores[0].focusScore) for 49"
+            ),
         ]
     }
 }

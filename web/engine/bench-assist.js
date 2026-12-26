@@ -103,13 +103,100 @@ export function formatConcentrationSpeech(concPerMl) {
   return `${Math.max(1, Math.round(v))} per mil`;
 }
 
+const VOICE_VERDICT_MESSAGES = Object.freeze({
+  SCALE_ESTIMATED: "Grid not found. Align scale before reading concentration.",
+  SCALE_AMBIGUOUS: "Scale uncertain. Check grid before reading concentration.",
+  FOCUS_FAIL: "Image blurry. Refocus and retake.",
+  CROWDING_SATURATED: "Cells not resolved. Dilute or refocus, then recount.",
+  QC_FAIL_GENERIC: "Quality check failed. Check focus and grid before reading concentration.",
+});
+
+const VOICE_VERDICT_PRIORITY = [
+  "SCALE_ESTIMATED",
+  "SCALE_AMBIGUOUS",
+  "FOCUS_FAIL",
+  "CROWDING_SATURATED",
+];
+
+function collectVoiceWarningCodes({ warning_codes, summary, quality, calibration, scale_estimated, range_status, focus_score, qc_status }) {
+  const codes = new Set();
+  const addList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item === "string" && item.trim()) {
+        codes.add(item.trim().toUpperCase());
+      }
+    }
+  };
+
+  addList(warning_codes);
+  addList(summary?.warning_codes);
+  addList(quality?.warning_codes);
+  addList(calibration?.warning_codes);
+
+  const scaleEstimated = Boolean(
+    scale_estimated === true ||
+    calibration?.scale_estimated === true ||
+    summary?.scale_estimated === true
+  );
+  if (scaleEstimated) {
+    codes.add("SCALE_ESTIMATED");
+  }
+
+  const resolvedRange = range_status ?? summary?.range_status ?? null;
+  if (resolvedRange === "saturated") {
+    codes.add("CROWDING_SATURATED");
+  }
+
+  const resolvedQc = qc_status ?? quality?.qc_status ?? summary?.qc_status ?? null;
+  const resolvedFocus = focus_score ?? quality?.focus_score ?? summary?.focus_score;
+  if (resolvedQc === "fail" && resolvedFocus !== undefined && resolvedFocus !== null && Number.isFinite(Number(resolvedFocus)) && Number(resolvedFocus) < 25) {
+    codes.add("FOCUS_FAIL");
+  }
+
+  // Fallback inference from textual warnings when structured codes were not passed
+  const textWarnings = [
+    ...(Array.isArray(quality?.warnings) ? quality.warnings : []),
+    ...(Array.isArray(summary?.warnings) ? summary.warnings : []),
+    ...(Array.isArray(calibration?.warnings) ? calibration.warnings : []),
+  ];
+  for (const w of textWarnings) {
+    if (typeof w !== "string") continue;
+    const low = w.toLowerCase();
+    if (low.includes("grid lines not detected") || low.includes("scale is estimated")) {
+      codes.add("SCALE_ESTIMATED");
+    } else if (low.includes("ruling spacing is ambiguous") || low.includes("scale ambiguous")) {
+      codes.add("SCALE_AMBIGUOUS");
+    } else if (resolvedQc === "fail" && (low.includes("low focus") || low.includes("soft focus") || low.includes("blurry"))) {
+      codes.add("FOCUS_FAIL");
+    } else if (low.includes("saturated") || low.includes("not resolved") || low.includes("overcrowded")) {
+      codes.add("CROWDING_SATURATED");
+    }
+  }
+
+  return { codes, resolvedRange, resolvedQc };
+}
+
 /**
  * Format a concise, calm bench-ready spoken summary for brightfield, pooled replicates,
  * or fluorescence counts. Zero em dashes, zero robotic jargon.
- * When a brightfield capture has an estimated scale or failed QC, refuses to speak
- * the guessed concentration as a confirmed result.
+ * Maps canonical blocking warning codes (SCALE_ESTIMATED, SCALE_AMBIGUOUS, FOCUS_FAIL,
+ * CROWDING_SATURATED) to specific corrective guidance instead of speaking guessed or
+ * invalid concentrations. Appends "low count" after concentration when range_status is
+ * "low_severe".
  */
-export function formatSpokenSummary({ sampleName, summary, poolSummary, calibration, quality } = {}) {
+export function formatSpokenSummary({
+  sampleName,
+  summary,
+  poolSummary,
+  calibration,
+  quality,
+  warning_codes,
+  range_status,
+  scale_estimated,
+  focus_score,
+  qc_status,
+} = {}) {
   const cleanName = sanitizeSpokenText(sampleName).replace(/\.+$/, "");
   const namePrefix = cleanName ? `${cleanName}.` : "";
 
@@ -126,12 +213,17 @@ export function formatSpokenSummary({ sampleName, summary, poolSummary, calibrat
     }
 
     const concPhrase = formatConcentrationSpeech(meanConc);
+    const poolLowSevere = (range_status ?? poolSummary.range_status) === "low_severe";
     const hasViability = poolSummary.viability_available !== false && Number.isFinite(Number(poolSummary.viability_percent));
-    const tail = hasViability
-      ? `Pool mean ${concPhrase}, ${Math.round(Number(poolSummary.viability_percent))} percent viable.`
-      : `Pool mean ${concPhrase}.`;
+    const poolClauses = [`Pool mean ${concPhrase}`];
+    if (poolLowSevere) {
+      poolClauses.push("low count");
+    }
+    if (hasViability) {
+      poolClauses.push(`${Math.round(Number(poolSummary.viability_percent))} percent viable`);
+    }
 
-    return [prefix, tail].filter(Boolean).join(" ");
+    return [prefix, `${poolClauses.join(", ")}.`].filter(Boolean).join(" ");
   }
 
   if (!summary || typeof summary !== "object") {
@@ -174,11 +266,25 @@ export function formatSpokenSummary({ sampleName, summary, poolSummary, calibrat
     return parts.filter(Boolean).join(" ");
   }
 
-  // Never speak a guessed or QC-failed brightfield concentration as a confirmed reading.
-  const scaleEstimated = Boolean(calibration?.scale_estimated === true || summary.scale_estimated === true);
-  const qcFailed = quality?.qc_status === "fail" || summary.qc_status === "fail";
-  if (scaleEstimated || qcFailed) {
-    return [namePrefix, "Grid not found. Align scale before reading concentration."].filter(Boolean).join(" ");
+  // Refuse to speak a guessed, blurry, ambiguous-scale, or saturated brightfield concentration.
+  const { codes, resolvedRange, resolvedQc } = collectVoiceWarningCodes({
+    warning_codes,
+    summary,
+    quality,
+    calibration,
+    scale_estimated,
+    range_status,
+    focus_score,
+    qc_status,
+  });
+
+  for (const code of VOICE_VERDICT_PRIORITY) {
+    if (codes.has(code)) {
+      return [namePrefix, VOICE_VERDICT_MESSAGES[code]].filter(Boolean).join(" ");
+    }
+  }
+  if (resolvedQc === "fail") {
+    return [namePrefix, VOICE_VERDICT_MESSAGES.QC_FAIL_GENERIC].filter(Boolean).join(" ");
   }
 
   // Standard brightfield readout
@@ -189,6 +295,7 @@ export function formatSpokenSummary({ sampleName, summary, poolSummary, calibrat
     ((summary.live_count ?? 0) + (summary.dead_count ?? 0))
   );
   const hasViability = summary.viability_available !== false && Number.isFinite(Number(summary.viability_percent));
+  const isLowSevere = resolvedRange === "low_severe";
 
   if ((!Number.isFinite(conc) || conc <= 0) && (!Number.isFinite(cellCount) || cellCount <= 0)) {
     return [namePrefix, "Zero cells."].filter(Boolean).join(" ");
@@ -196,6 +303,9 @@ export function formatSpokenSummary({ sampleName, summary, poolSummary, calibrat
 
   if (!Number.isFinite(conc) || conc <= 0) {
     const clauses = [formatCellCount(cellCount)];
+    if (isLowSevere) {
+      clauses.push("low count");
+    }
     if (hasViability) {
       clauses.push(`${Math.round(Number(summary.viability_percent))} percent viable`);
     }
@@ -203,6 +313,9 @@ export function formatSpokenSummary({ sampleName, summary, poolSummary, calibrat
   }
 
   const clauses = [formatConcentrationSpeech(conc)];
+  if (isLowSevere) {
+    clauses.push("low count");
+  }
   if (hasViability) {
     clauses.push(`${Math.round(Number(summary.viability_percent))} percent viable`);
   }
@@ -969,4 +1082,108 @@ export function compareConstellations(fpA, fpB) {
   const minFraction = clamp(2 * chance, MIN_MATCHED_FRACTION, 0.75);
   result.isDuplicate = result.matched >= MIN_MATCHED && result.score >= minFraction;
   return result;
+}
+
+// ---------- 4. Guided Multi-Square Bench Progress ----------
+
+function isDuplicateEntry(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.isDuplicate === true || entry.is_duplicate === true) return true;
+  if (entry.duplicate_of !== undefined && entry.duplicate_of !== null && entry.duplicate_of !== "") {
+    return true;
+  }
+  return false;
+}
+
+function entryCellCount(entry) {
+  if (!entry || typeof entry !== "object") return 0;
+  const raw =
+    entry.included_total ??
+    entry.summary?.included_total ??
+    entry.total_count ??
+    entry.summary?.total_count ??
+    entry.cells_counted ??
+    entry.count ??
+    (Array.isArray(entry.cells) ? entry.cells.length : 0);
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function entrySquareCount(entry) {
+  if (!entry || typeof entry !== "object") return 1;
+  const raw = entry.squares_counted ?? entry.summary?.squares_counted;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.round(n) : 1;
+}
+
+/**
+ * Compute guided multi-square capture progress for bench counting.
+ * Excludes entries flagged as duplicates (`isDuplicate` / `duplicate_of`), computes
+ * Poisson counting error CV% (`100 / sqrt(uniqueCells)`), estimates extra squares
+ * needed to reach `targetCells` (100 cells = +/-10% counting CV), and formats a
+ * crisp zero-em-dash bench prompt.
+ */
+export function computeGuidedProgress(entries, { targetSquares = 4, targetCells = 100 } = {}) {
+  const list = Array.isArray(entries) ? entries : [];
+  const safeTargetSquares = Math.max(1, Math.round(Number(targetSquares) || 4));
+  const safeTargetCells = Math.max(1, Math.round(Number(targetCells) || 100));
+
+  let uniqueSquares = 0;
+  let uniqueCells = 0;
+  let duplicateEntries = 0;
+
+  for (const entry of list) {
+    if (isDuplicateEntry(entry)) {
+      duplicateEntries++;
+      continue;
+    }
+    uniqueSquares += entrySquareCount(entry);
+    uniqueCells += entryCellCount(entry);
+  }
+
+  const currentCvPct = uniqueCells > 0 ? roundTo(100 / Math.sqrt(uniqueCells), 1) : null;
+  const extraSquaresFor10PctCv = uniqueCells > 0
+    ? Math.max(
+        0,
+        Math.ceil((safeTargetCells - uniqueCells) / Math.max(1, uniqueCells / Math.max(1, uniqueSquares)))
+      )
+    : safeTargetSquares;
+
+  const remainingSquares = Math.max(0, safeTargetSquares - uniqueSquares);
+  const isReady = uniqueSquares >= safeTargetSquares && uniqueCells >= safeTargetCells;
+
+  let prompt;
+  if (isReady) {
+    const sqWord = uniqueSquares === 1 ? "square" : "squares";
+    prompt = `Ready \u00b7 ${uniqueSquares} ${sqWord} \u00b7 ${formatCellCount(uniqueCells)}`;
+  } else if (uniqueSquares === 0) {
+    prompt = `Square 0 of ${safeTargetSquares} \u00b7 0 cells -> capture corner 1`;
+  } else if (uniqueSquares < safeTargetSquares) {
+    if (uniqueCells > 0) {
+      const cvRounded = Math.round(100 / Math.sqrt(uniqueCells));
+      prompt = `Square ${uniqueSquares} of ${safeTargetSquares} \u00b7 ${formatCellCount(uniqueCells)} \u00b7 +/-${cvRounded}% counting error -> move to next corner`;
+    } else {
+      prompt = `Square ${uniqueSquares} of ${safeTargetSquares} \u00b7 0 cells -> move to next corner`;
+    }
+  } else if (uniqueCells > 0) {
+    const cvRounded = Math.round(100 / Math.sqrt(uniqueCells));
+    const moreWord = extraSquaresFor10PctCv === 1 ? "square" : "squares";
+    prompt = `Square ${uniqueSquares} of ${safeTargetSquares} \u00b7 ${formatCellCount(uniqueCells)} \u00b7 +/-${cvRounded}% counting error -> count ${extraSquaresFor10PctCv} more ${moreWord}`;
+  } else {
+    prompt = `Square ${uniqueSquares} of ${safeTargetSquares} \u00b7 0 cells -> low count, check dilution or capture more squares`;
+  }
+
+  return {
+    totalEntries: list.length,
+    duplicateEntries,
+    uniqueSquares,
+    uniqueCells,
+    targetSquares: safeTargetSquares,
+    targetCells: safeTargetCells,
+    remainingSquares,
+    currentCvPct,
+    extraSquaresFor10PctCv,
+    isReady,
+    prompt,
+  };
 }

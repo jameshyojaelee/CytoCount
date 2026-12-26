@@ -1,11 +1,11 @@
 name: Deploy CytoCount Web App (GitHub Pages)
 
+# Deploys the commit that CI has just passed on main, never one that failed or is still being tested.
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - "web/**"
-      - ".github/workflows/pages.yml"
+  workflow_run:
+    workflows: ["CytoCount CI"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -15,10 +15,13 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  # A failed CI run also starts this workflow; it must not cancel a deploy that is under way
+  cancel-in-progress: false
 
 jobs:
   deploy:
+    # "push" keeps out pull requests from a fork whose branch is also called main
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -26,6 +29,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

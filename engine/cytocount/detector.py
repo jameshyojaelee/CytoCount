@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -12,10 +13,12 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 from skimage.segmentation import watershed
 
-from .counting import CountingEngine
+from .counting import LARGE_BLOB_SATURATED_FOV, UNEXPLAINED_SATURATED_PCT, CountingEngine
 from .grid import GridAnalysis, GridDetector
 from .models import (
     AnalysisResult,
+    ChamberType,
+    CountSummary,
     DetectionParams,
     DetectedCell,
     GridMode,
@@ -24,6 +27,7 @@ from .models import (
     QualityMetrics,
     RULING_ARTIFACT_WARNING,
     SMALL_CELL_WARNING,
+    WARNING_CODES,
 )
 from .preprocessing import (
     ImagePreprocessor,
@@ -60,6 +64,7 @@ BODY_BLUR_UM = 4.0
 BODY_CORE_UM = 5.5               # disc inside a cell ...
 BODY_UM = 8.0                    # ... disc around one ...
 BODY_RING_UM = (11.0, 15.5)      # ... and the background next to it
+BODY_SCALE_RANGE = (0.65, 1.8)   # all of these grow with the expected cell diameter, within these limits
 BODY_PEAK_MIN = 0.075            # blurred deviation of the faintest stained cells
 LIVE_PEAK_MIN = 0.095
 LIVE_RANGE = 0.16                # bright part minus dark rim of a live cell; dirt out of focus is smooth
@@ -77,10 +82,18 @@ PALE_BLUE_SHARE = 0.35           # ... and they are blue rather than just dim: e
 PALE_TEXTURE_MAX = 0.04          # ... and smooth, unless the stain is at least PALE_CLEAR
 PALE_CLEAR = 0.045
 FULL_CONTRAST_PX = 7.5           # cells smaller than this (working px) lose contrast to blur, down to half of it
-SMALL_CELL_UM = 11.0             # single hits between the rulings count as small cells if they typically measure less than this
+SMALL_CELL_UM = 11.0             # hits beside the whole cells can be a second population of cells smaller than this ...
+SMALL_CELL_CONTRAST = 0.6        # ... if they are this strong relative to the hits inside whole cells; halos are not ...
+SMALL_CELL_CONTRAST_MIN = 0.15   # ... and in any case this strong
 SMALL_CELLS_MIN = 20             # ... and there are at least this many
-SMALL_CELLS_RATIO = 2.5          # ... and this many times more than whole cells
+SMALL_CELLS_RATIO = 1.0          # ... and as many as whole cells, unless cells this small are expected ...
+SMALL_CELLS_RATIO_FREE = 2.5     # ... or this many times more without a grid, where halos alone reach 1.4
+FOOTPRINT_REACH = 1.25           # a whole cell accounts for everything within this many of its radii
+FRAGMENT_MIN_CELLS = 8           # without a grid, hits are fragments of cells if there are at least this many whole cells ...
+FRAGMENT_SHARE = 0.13            # ... and more than this share of them holds several hits, or as many weak hits lie beside
+MAX_HIT_FILL = 0.4               # ... them as there are cells. On a carpet that covers this much, close hits are neighbors
 SEPARATE_UM = 8.0                # hits at least this far apart, and ...
+SEPARATE_FREE_UM = 11.0          # ... (further in a view without a grid, where the rim of one cell is resolved on all sides) ...
 SEPARATE_RADII = 0.8             # ... at least this fraction of the sum of their radii, can be two cells
 CLUMP_ASPECT = 1.35              # a single cell is rounder than this
 CLEAN_HIT_RATIO = 1.3            # hits per whole cell up to which every hit is taken as a cell of its own
@@ -101,14 +114,31 @@ LARGE_AREA_MARGIN_UM = 15.0      # ... how far around them nothing is counted,
 LARGE_AREA_CELLS = 10.0          # ... and the size: larger than this many of the largest cells
 ON_RULING_SHARE = 0.35           # share of the counted cells on rulings from which they may be ruling artifacts
 ON_RULING_MIN_CELLS = 12
-MIN_FOCUS_CELLS = 8              # mask rulings for focus whenever at least this many cells are present
+MIN_INVERTED_CELLS = 8           # dark cells with a bright halo from which the photo counts as inverted ...
+INVERTED_SHARE = 0.15            # ... if they are more than this share of all cells
+MIN_UNIFORMITY = 0.65            # illumination below this is reported as uneven
+FOCUS_FAIL_SHARE = 0.4           # a focus score below this share of the soft limit fails: 10 of 25
+
+# Crowding, measured without counting: how much of the view shows something, and how much of that no cell explains
+TILE_UM = 5.0
+TILE_CONTRAST = 0.07             # a tile shows something if its mean is this far off the background, or its texture ...
+TILE_NOISE = 5.0                 # ... (standard deviation) is this strong, and at least this many times the noise
+TILE_RIM_UM = 25.0               # an eyepiece view fades out toward its rim, which looks like contrast
+TILE_BACKGROUND = 6.0            # tiles over which the background of smooth glass is averaged
+TILE_REACH = 1.25                # a cell explains everything within this many of its outer radii
+TILE_SHARE = 0.25                # ... that is, the tiles it covers by at least this share
 
 # Small cells: below about 7 working px the bright core of a live cell blurs away, but stain stays visible
 HIGH_RES_DIM = 2048
 MIN_WORKING_DIAMETER_PX = 6.5    # if the smallest accepted cell is below this, work at up to HIGH_RES_DIM ...
 TUNED_PX_PER_UM = 0.57           # ... but no finer than the Countess tuning scale: 1.6x finer added 15% ghosts there
-SMALL_CELL_PX = 7.0
+SMALL_CELL_PX = 6.5              # expected cell diameter (working px) below which live cells may look dead ...
+MIN_VIABILITY_PX = 5.5           # ... and below which viability is not reported at all
+SMALL_NUCLEI_WARNING = "Nuclei are very small at this magnification (<6.5 px); some may be missed. Use a higher magnification."
 TYPICAL_CELL_UM = 12.0           # expected size when nothing was detected
+
+MAX_SPREAD_TO_NOISE = 1.5        # uneven light and a few cells spread a view of bare noise by up to about this much
+MIN_NOISE = 0.012                # noise of the flat-fielded brightness is never taken as less than this
 
 # Images without usable color
 GRAY_SPREAD = 4.0 / 255.0        # 99th percentile of max - min over the raw channels
@@ -161,6 +191,7 @@ class CellDetector:
             grid=grid,
             params=p,
             return_debug_layers=return_debug_layers,
+            img=img,
         )
         timings["cell_detection"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -172,39 +203,42 @@ class CellDetector:
                 # Drop the camera tint, so a later recount from these cells also finds no color
                 cell.is_live = True
                 cell.hue = cell.saturation = cell.lab_a = cell.lab_b = 0.0
-        summary = CountingEngine.summarize(
-            cells=cells,
-            calibration=grid.calibration,
-            params=p,
-            image_size=prep.original_size,
-            viability_available=has_color,
-        )
-        if p.grid_mode != GridMode.FREE_FOV:
-            on_rulings = CellDetector._share_on_rulings(cells, prep, grid)
-            if on_rulings:
-                summary.warnings.append(
-                    f"{RULING_ARTIFACT_WARNING} ({on_rulings * 100:.0f}%); they may be pieces of the ruling and not cells. "
-                    "Check the marked photo."
-                )
-            if grid.large_areas:
-                summary.warnings.append(
-                    f"{LARGE_AREA_WARNING}: {grid.large_areas} found (dye precipitate, debris or a dense clump). "
-                    "Cells there are not counted; check the photo."
-                )
-            # On a nearly empty slide only the rulings show whether the photo is sharp
-            if sum(c.is_included for c in cells) >= MIN_FOCUS_CELLS and grid.grid_mask.any():
-                prep.focus_score = ImagePreprocessor._focus_score(prep.flat_luma, prep.fov_mask, grid.grid_mask)
-            if grid.inverted_cells >= MIN_FOCUS_CELLS and grid.inverted_cells > 0.15 * len(cells):
-                summary.warnings.append(INVERTED_CELL_WARNING)
-        included_diameters = [c.diameter_um for c in cells if c.is_included]
-        cell_um = (
-            float(np.median(included_diameters))
-            if included_diameters
-            else math.sqrt(p.min_cell_diameter_um * p.max_cell_diameter_um)
-        )
-        if cell_um * grid.calibration.px_per_micron * prep.scale_factor < SMALL_CELL_PX:
-            summary.warnings.append(SMALL_CELL_WARNING)
-        quality = CellDetector._build_quality(prep, p, summary.warnings)
+        nuclei = p.stain_semantics == "stained_is_target"
+        if nuclei:
+            for cell in cells:
+                cell.is_live = True  # stained or not, every nucleus is a target; its color stays on record
+        cell_px = p.expected_diameter_um * grid.calibration.px_per_micron * prep.scale_factor
+        # Focus comes first: blur alone also leaves much of the view unexplained
+        CountingEngine.summarize(cells, grid.calibration, p, prep.original_size, has_color)  # marks the counted cells
+        prep.focus_score = CellDetector._focus(prep, grid, cells)
+        in_focus = prep.focus_score >= p.min_focus_score * FOCUS_FAIL_SHARE
+        occupied_pct, unexplained_pct = getattr(grid, "foreground_pct", (None, None)) if in_focus else (None, None)
+
+        def summarize(viability_applicable: bool) -> CountSummary:
+            return CountingEngine.summarize(
+                cells=cells,
+                calibration=grid.calibration,
+                params=p if viability_applicable else replace(p, viability_applicable=False),
+                image_size=prep.original_size,
+                viability_available=has_color or nuclei,  # missing color says nothing about nuclei
+                unexplained_pct=unexplained_pct,
+                occupied_pct=occupied_pct,
+            )
+
+        summary = summarize(p.viability_applicable and not nuclei)
+        if summary.viability_available:
+            withheld = None
+            if not in_focus:
+                withheld = "the photo is too far out of focus to tell live from dead cells. Refocus and take it again."
+            elif summary.range_status == "saturated":
+                withheld = "the slide is too crowded to tell live from dead cells. Dilute the sample and recount."
+            elif cell_px < MIN_VIABILITY_PX:
+                withheld = f"cells are only {cell_px:.1f} px wide at this magnification. Use 10x or higher."
+            if withheld:
+                summary = summarize(False)
+                summary.warnings.append(f"Viability withheld: {withheld}")
+        CellDetector._add_detection_warnings(summary, prep, grid, cells, p, cell_px)
+        quality = CellDetector._build_quality(prep, p, summary)
         timings["counting"] = round((time.perf_counter() - t0) * 1000.0, 2)
         timings["total"] = round((time.perf_counter() - t_start) * 1000.0, 2)
 
@@ -219,6 +253,40 @@ class CellDetector:
             timings_ms=timings,
             debug_layers=debug_layers if return_debug_layers else {},
         )
+
+    @staticmethod
+    def _add_detection_warnings(
+        summary: CountSummary,
+        prep: PreprocessedImage,
+        grid: GridAnalysis,
+        cells: List[DetectedCell],
+        params: DetectionParams,
+        cell_px: float,
+    ) -> None:
+        """Doubts about the detections themselves, as text for the user and as codes shared by all engines."""
+
+        def warn(code: str, text: str) -> None:
+            summary.warnings.append(text)
+            if code not in summary.warning_codes:
+                summary.warning_codes.append(code)
+
+        if params.grid_mode != GridMode.FREE_FOV:
+            on_rulings = CellDetector._share_on_rulings(cells, prep, grid)
+            if on_rulings:
+                warn(WARNING_CODES.RULING_ARTIFACTS, (
+                    f"{RULING_ARTIFACT_WARNING} ({on_rulings * 100:.0f}%); they may be pieces of the ruling and not cells. "
+                    "Check the marked photo."
+                ))
+            if grid.large_areas:
+                warn(WARNING_CODES.LARGE_AREA_IGNORED, (
+                    f"{LARGE_AREA_WARNING}: {grid.large_areas} found (dye precipitate, debris or a dense clump). "
+                    "Cells there are not counted; check the photo."
+                ))
+        if grid.inverted_cells >= MIN_INVERTED_CELLS and grid.inverted_cells > INVERTED_SHARE * len(cells):
+            warn(WARNING_CODES.INVERTED_PHASE, INVERTED_CELL_WARNING)
+        if cell_px < SMALL_CELL_PX:
+            is_nuclei = params.stain_semantics == "stained_is_target"
+            warn(WARNING_CODES.SMALL_CELL_RES, SMALL_NUCLEI_WARNING if is_nuclei else SMALL_CELL_WARNING)
 
     @staticmethod
     def _prepare(
@@ -264,6 +332,7 @@ class CellDetector:
         grid: GridAnalysis,
         params: DetectionParams,
         return_debug_layers: bool = False,
+        img: Optional[Image.Image] = None,
     ) -> Tuple[List[DetectedCell], Dict[str, np.ndarray]]:
         h, w = prep.flat_luma.shape
         px_per_um_work = grid.calibration.px_per_micron * prep.scale_factor
@@ -305,13 +374,15 @@ class CellDetector:
         blue_lab_strength = np.nan_to_num(np.clip((-lab_b - 2.0) / 28.0, 0.0, 1.0))
         blue_signal = np.clip(blue_excess * 2.2 + 0.55 * blue_lab_strength, 0.0, 1.0)
 
-        # Estimate background noise robustly inside FOV
+        # The spread of all values also grows with the number of cells, and would raise the thresholds of a crowded slide
+        # until hardly any cell is left. So it counts only as far as the noise of single pixels can explain it.
         fov_vals = luma[prep.fov_mask]
         if fov_vals.size < 64:
             return [], {}
         bg_med = float(np.median(fov_vals))
-        bg_mad = float(np.median(np.abs(fov_vals - bg_med)) * 1.4826)
-        noise_sigma = max(0.012, bg_mad)
+        spread = float(np.median(np.abs(fov_vals - bg_med)) * 1.4826)
+        pixel_noise = ImagePreprocessor.noise_level(prep.flat_luma, prep.fov_mask & ~grid.grid_mask)
+        noise_sigma = max(MIN_NOISE, min(spread, MAX_SPREAD_TO_NOISE * pixel_noise))
 
         # Pixel noise of the signed blue excess, for judging stain that is no darker than the background
         excess_vals = signed_excess[prep.fov_mask]
@@ -380,10 +451,9 @@ class CellDetector:
         peak_min_dist = min(max(2, int(round(min_r * 1.0))), max(2, min(h, w) // 12))
         peak_footprint = peak_min_dist * 2 + 1
 
-        if params.grid_mode != GridMode.FREE_FOV:
-            grid.inverted_cells = CellDetector._count_inverted_cells(
-                dark_max_resp, dark_best_sigma, luma, inner_fov, bg_med, min_r, max_r, peak_footprint, 0.06 * sens_scale
-            )
+        grid.inverted_cells = CellDetector._count_inverted_cells(
+            dark_max_resp, dark_best_sigma, luma, inner_fov, bg_med, min_r, max_r, peak_footprint, 0.06 * sens_scale
+        )
 
         # (A) Bright-core live peaks: must actually be brighter than background (rejects dark-fiber sidelobes!)
         live_core_min = bg_med + max(0.036 * sens_scale, noise_sigma * 1.7)
@@ -440,6 +510,8 @@ class CellDetector:
                 signed_excess=signed_excess,
                 excess_noise=excess_noise,
                 min_r=min_r,
+                max_r=max_r,
+                bg_med=bg_med,
                 dead_calls=dead_calls,
             )
             if cell is not None:
@@ -585,6 +657,8 @@ class CellDetector:
                 signed_excess=signed_excess,
                 excess_noise=excess_noise,
                 min_r=min_r,
+                max_r=max_r,
+                bg_med=bg_med,
                 dead_calls=dead_calls,
             )
             if cell is not None:
@@ -595,31 +669,42 @@ class CellDetector:
         validated_live = CellDetector._drop_gaps(validated_live, validated_dark, lab_b, prep.scale_factor)
         validated = validated_live + CellDetector._drop_rim_fragments(validated_dark, validated_live, lab_b, prep.scale_factor)
 
-        if grid.rulings is not None and params.grid_mode != GridMode.FREE_FOV:
-            whole = CellDetector._whole_cells(
-                validated, luma, signed_excess, (hsv_h, hsv_s, hsv_v), (lab_l, lab_a, lab_b), prep, grid, params, dead_calls
+        if params.grid_mode != GridMode.FREE_FOV:
+            judge_whole = grid.rulings is not None
+        else:  # gray captures are sharp and even, and keep every hit
+            judge_whole = params.chamber_type != ChamberType.COUNTESS_3 and (
+                img is None or CellDetector._shows_stain_color(img, prep, validated)
             )
+        if judge_whole:
+            def find_whole(size_ratio: float) -> List[DetectedCell]:
+                return CellDetector._whole_cells(
+                    validated, luma, signed_excess, (hsv_h, hsv_s, hsv_v), (lab_l, lab_a, lab_b), prep, grid, params,
+                    dead_calls, size_ratio,
+                )
+
+            size_ratio = CellDetector._body_scale(params)
+            whole = find_whole(size_ratio)
+            if size_ratio < 1.0:
+                # Samples of small cells hold larger ones too (monocytes among lymphocytes), which the smaller discs miss
+                large = [c for c in find_whole(1.0) if c.diameter_um >= SMALL_CELL_UM]
+                beside = CellDetector._beside_cells(whole, large)[1]
+                whole = large + [c for c, free in zip(whole, beside) if free]
             # On clean optics nearly every hit already is one whole cell, measured more finely than its blurred peak.
             # Many more hits than cells mean textured cells, lines or dirt, and then only whole cells count.
-            clear = CellDetector._drop_ruling_beads(validated, luma, prep, grid)
+            clear = CellDetector._drop_ruling_beads(validated, luma, prep, grid, params)
             distinct = CellDetector._nms_circles(clear, iou_threshold=params.nms_iou_threshold)
-            straight = not any(trace.is_bent for trace in grid.rulings.traces)
-            if straight and not CellDetector._hits_crowd_cells(distinct, whole, prep, grid):
-                validated = clear if not CellDetector._mostly_on_rulings(clear, prep, grid) else whole
+            if params.grid_mode == GridMode.FREE_FOV:
+                keep_hits = not CellDetector._hits_are_fragments(distinct, whole, prep, grid)
             else:
-                validated = whole
-                # Lymphocytes and other small cells mostly blur away in the search for cells of the usual size
-                between = [c for c in distinct if not CellDetector._mostly_on_rulings([c], prep, grid)]
-                # Only the counting box decides: the letters engraved beside a grid give many small hits too
-                small_um, whole_um = (
-                    [c.diameter_um for c in group if CountingEngine.map_to_square(c.x, c.y, grid.calibration) is not None]
-                    for group in (between, whole)
-                )
-                many = len(small_um) >= max(SMALL_CELLS_MIN, SMALL_CELLS_RATIO * len(whole_um))
-                if many and np.median(small_um) < SMALL_CELL_UM:
-                    validated = between
-        if params.grid_mode != GridMode.FREE_FOV:
-            foreign, grid.large_areas = CellDetector._foreign_objects(luma, signed_excess, prep, grid, params)
+                straight = not any(trace.is_bent for trace in grid.rulings.traces)
+                keep_hits = straight and not CellDetector._hits_crowd_cells(distinct, whole, prep, grid)
+            if keep_hits and not CellDetector._mostly_on_rulings(clear, prep, grid):
+                validated = clear
+            else:
+                validated = whole + CellDetector._small_cells_between(distinct, whole, prep, grid, params)
+        foreign, large_areas = CellDetector._foreign_objects(luma, signed_excess, prep, grid, params)
+        if params.grid_mode != GridMode.FREE_FOV:  # without a grid they only add to the crowding below
+            grid.large_areas = large_areas
             if foreign.any():
                 gap = ndimage.distance_transform_edt(~foreign)
                 validated = [
@@ -629,6 +714,8 @@ class CellDetector:
 
         # Circle-overlap Non-Maximum Suppression (deduplicate bright/dark double-hits)
         kept = CellDetector._nms_circles(validated, iou_threshold=params.nms_iou_threshold)
+
+        grid.foreground_pct = CellDetector._foreground_pct(luma, bg_med, noise_sigma, kept, foreign, prep, grid)
 
         # Cells are final: only now apply the user's stain thresholds, so changing them never adds or removes a cell
         for cell in kept:
@@ -673,6 +760,8 @@ class CellDetector:
         excess_noise: float,
         min_r: float,
         dead_calls: List[bool],
+        max_r: float = 1e6,
+        bg_med: float = 1.0,
     ) -> Optional[DetectedCell]:
         h, w = luma.shape
         hsv_h, hsv_s, hsv_v = hsv
@@ -761,7 +850,19 @@ class CellDetector:
                 if np.any(sm) and float(np.min(patch_luma[sm])) < sector_thresh:
                     dark_sectors += 1
             if dark_sectors < 6:
-                return None
+                # A wide live cell (e.g. a 15 um monocyte under a mixed profile) can peak on its bright
+                # interior while its closed dark Becke ring sits at 1.32-1.85 * r_w, clearly darker than glass.
+                if r_w < min_r * 0.85 or core_luma < bg_med + max(0.06, noise_sigma * 2.5):
+                    return None
+                wide_ring = (dist >= max(1.2, r_w * 0.72)) & (dist <= min(max_r * 1.15, max(2.6, r_w * 1.85)))
+                wide_thresh = min(sector_thresh, bg_med - max(0.04, noise_sigma * 1.8))
+                wide_dark = 0
+                for s in range(8):
+                    sm = wide_ring & (sector_idx == s)
+                    if np.any(sm) and float(np.min(patch_luma[sm])) < wide_thresh:
+                        wide_dark += 1
+                if wide_dark < 7:
+                    return None
         else:
             # Dark / dead channel
             stands_out_by_luma = -core_contrast >= max(0.09 * sens_scale, noise_sigma * 3.2)
@@ -1033,16 +1134,17 @@ class CellDetector:
 
     @staticmethod
     def _drop_ruling_beads(
-        hits: List[DetectedCell], luma: np.ndarray, prep: PreprocessedImage, grid: GridAnalysis
+        hits: List[DetectedCell], luma: np.ndarray, prep: PreprocessedImage, grid: GridAnalysis, params: DetectionParams
     ) -> List[DetectedCell]:
         """Remove hits on a ruling that stand out no more than the same place of the ruling one square further."""
-        if not hits:
+        if not hits or grid.rulings is None:
             return hits
         scale = prep.scale_factor
         um = grid.calibration.px_per_micron * scale
-        if BODY_BLUR_UM * um > min(luma.shape) * 0.25:
+        blur_um = BODY_BLUR_UM * CellDetector._body_scale(params)
+        if blur_um * um > min(luma.shape) * 0.25:
             return hits
-        body = ndimage.gaussian_filter(np.minimum(np.abs(luma - 1.0), 0.4) * prep.fov_mask, BODY_BLUR_UM * um)
+        body = ndimage.gaussian_filter(np.minimum(np.abs(luma - 1.0), 0.4) * prep.fov_mask, blur_um * um)
         h, w = luma.shape
         rows = np.clip(np.rint([c.y * scale for c in hits]), 0, h - 1).astype(int)
         cols = np.clip(np.rint([c.x * scale for c in hits]), 0, w - 1).astype(int)
@@ -1052,8 +1154,14 @@ class CellDetector:
         return [c for c, drop in zip(hits, weak) if not drop]
 
     @staticmethod
+    def _body_scale(params: DetectionParams) -> float:
+        """Size of the discs in which whole cells are judged, relative to those tuned for cells of the default size."""
+        return float(np.clip(params.expected_diameter_um / STAIN_DEFAULTS.expected_diameter_um, *BODY_SCALE_RANGE))
+
+    @staticmethod
     def _split_peaks(
-        rows: np.ndarray, cols: np.ndarray, hits: List[DetectedCell], deviation: np.ndarray, scale: float, um: float
+        rows: np.ndarray, cols: np.ndarray, hits: List[DetectedCell], deviation: np.ndarray, scale: float, um: float,
+        separate_um: float = SEPARATE_UM,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Centers of all objects (x, y): the peaks, but where an elongated object holds several hits, those hits.
         The second array has the strongest hit on each object, or its center again if there is none.
@@ -1080,7 +1188,7 @@ class CellDetector:
             for i in sorted(members.get(k, []), key=lambda i: -abs(hits[i].core_contrast)):
                 if np.hypot(*(at[i] - peak)) > 14.0 * um:
                     continue
-                if all(np.hypot(*(at[i] - at[j])) >= max(SEPARATE_UM * um, SEPARATE_RADII * (size[i] + size[j])) for j in apart):
+                if all(np.hypot(*(at[i] - at[j])) >= max(separate_um * um, SEPARATE_RADII * (size[i] + size[j])) for j in apart):
                     apart.append(i)
             if len(apart) >= 2:
                 patch = padded[rows[k]:rows[k] + 2 * n + 1, cols[k]:cols[k] + 2 * n + 1]
@@ -1110,22 +1218,28 @@ class CellDetector:
         grid: GridAnalysis,
         params: DetectionParams,
         dead_calls: List[bool],
+        size_ratio: float = 1.0,
     ) -> List[DetectedCell]:
-        """One detection per cell on a ruled slide, live or dead by the look of the whole cell."""
+        """One detection per cell, live or dead by the look of the whole cell."""
         scale = prep.scale_factor
         um = grid.calibration.px_per_micron * scale
-        if BODY_RING_UM[1] * um > min(luma.shape) * 0.35:
+        separation = SEPARATE_FREE_UM if params.grid_mode == GridMode.FREE_FOV else SEPARATE_UM
+        blur_um, core_um, body_um, separate_um = (
+            v * size_ratio for v in (BODY_BLUR_UM, BODY_CORE_UM, BODY_UM, separation)
+        )
+        ring_um = tuple(v * size_ratio for v in BODY_RING_UM)
+        if ring_um[1] * um > min(luma.shape) * 0.35:
             return []
         hsv_h, hsv_s, hsv_v = hsv
         lab_l, lab_a, lab_b = lab
         deviation = np.minimum(np.abs(luma - 1.0), 0.4) * prep.fov_mask
-        body = ndimage.gaussian_filter(deviation, BODY_BLUR_UM * um)
-        size = max(3, int(BODY_UM * um) | 1)
+        body = ndimage.gaussian_filter(deviation, blur_um * um)
+        size = max(3, int(body_um * um) | 1)
         inside = ndimage.distance_transform_edt(np.pad(prep.fov_mask, 1))[1:-1, 1:-1] > 0.5 * params.min_cell_diameter_um * um
         # Blur takes contrast from cells of only a few pixels
         gain = float(np.clip(TYPICAL_CELL_UM * um / FULL_CONTRAST_PX, 0.5, 1.0))
         rows, cols = np.nonzero((body == ndimage.maximum_filter(body, size=size)) & (body >= gain * BODY_PEAK_MIN) & inside)
-        centers, strongest = CellDetector._split_peaks(rows, cols, hits, deviation, scale, um)
+        centers, strongest = CellDetector._split_peaks(rows, cols, hits, deviation, scale, um, separate_um)
         # Faint stain barely changes the brightness, so it gets candidates of its own
         tint_map = ndimage.gaussian_filter(excess, 4.5 * um)
         tint_map -= ndimage.gaussian_filter(excess, 12.0 * um)
@@ -1142,14 +1256,17 @@ class CellDetector:
         centers, strongest = np.vstack([centers, pale]), np.vstack([strongest, pale])
         h, w = luma.shape
         near = np.clip(np.stack([centers, strongest]), 0, (w - 1, h - 1)).astype(int)
-        nulls = [GridDetector.repeated_level(body, grid.rulings, xy[:, 1], xy[:, 0]) for xy in near]
+        nulls = [
+            np.zeros(len(xy)) if grid.rulings is None else GridDetector.repeated_level(body, grid.rulings, xy[:, 1], xy[:, 0])
+            for xy in near
+        ]
         neighbors = cKDTree(centers)
 
-        n = int(np.ceil(BODY_RING_UM[1] * um)) + 1
+        n = int(np.ceil(ring_um[1] * um)) + 1
         yy, xx = np.mgrid[-n:n + 1, -n:n + 1]
         dist = np.hypot(yy, xx) / um
-        core, disc = dist <= max(BODY_CORE_UM, 1.6 / um), dist <= max(BODY_UM, 2.3 / um)
-        ring = (dist >= BODY_RING_UM[0]) & (dist <= BODY_RING_UM[1])
+        core, disc = dist <= max(core_um, 1.6 / um), dist <= max(body_um, 2.3 / um)
+        ring = (dist >= ring_um[0]) & (dist <= ring_um[1])
         sector = np.floor(((np.arctan2(yy, xx) + np.pi) / (2.0 * np.pi)) * 8.0).astype(int) % 8
         core_sectors = [core & (sector == k) for k in range(8)]
         core_sectors = [m for m in core_sectors if m.any()]
@@ -1238,14 +1355,14 @@ class CellDetector:
             radius = min(max(radius, 0.5 * params.min_cell_diameter_um * um), 0.5 * params.max_cell_diameter_um * um)
 
             # Diagnostic values come from the strongest hit on this cell, or directly from core pixels if none
-            own = [hits[i] for i in tree.query_ball_point((col, row), max(radius, BODY_UM * um))] if tree else []
+            own = [hits[i] for i in tree.query_ball_point((col, row), max(radius, body_um * um))] if tree else []
             own = [c for c in own if c.is_live != stained] or own
             best = max(own, key=lambda c: abs(c.core_contrast), default=None)
             if best is not None:
                 c_hue, c_sat, c_val = best.hue, best.saturation, best.value
                 c_lab_l, c_lab_a, c_lab_b = best.lab_l, best.lab_a, best.lab_b
             else:
-                core_r = max(BODY_CORE_UM * um, 1.6)
+                core_r = max(core_um * um, 1.6)
                 ir = max(1, int(np.ceil(core_r)))
                 y0, y1 = max(0, row - ir), min(h, row + ir + 1)
                 x0, x1 = max(0, col - ir), min(w, col + ir + 1)
@@ -1261,7 +1378,7 @@ class CellDetector:
                 pb = lab_b[y0:y1, x0:x1][cm]
                 fin = np.isfinite(pb)
                 if not np.any(fin):
-                    disc_r = max(BODY_UM * um, 2.3)
+                    disc_r = max(body_um * um, 2.3)
                     dr = max(1, int(np.ceil(disc_r)))
                     dy0, dy1 = max(0, row - dr), min(h, row + dr + 1)
                     dx0, dx1 = max(0, col - dr), min(w, col + dr + 1)
@@ -1361,6 +1478,73 @@ class CellDetector:
         return float(np.count_nonzero(gap <= TYPICAL_CELL_UM * grid.calibration.px_per_micron)) > CLEAN_HIT_RATIO * len(whole)
 
     @staticmethod
+    def _beside_cells(hits: List[DetectedCell], whole: List[DetectedCell]) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Which hits lie inside which whole cell (hits x cells), which lie beside all of them, and the usual contrast inside."""
+        if not hits or not whole:
+            return np.zeros((len(hits), len(whole)), dtype=bool), np.ones(len(hits), dtype=bool), 0.0
+        at, centers = (np.array([(c.x, c.y) for c in group]) for group in (hits, whole))
+        size, radius = (np.array([max(c.radius_px, c.outer_radius_px) for c in group]) for group in (hits, whole))
+        gap = np.hypot(*(at[:, None, :] - centers[None, :, :]).transpose(2, 0, 1))
+        inside = gap < radius
+        beside = np.all(gap > FOOTPRINT_REACH * radius + 0.5 * np.minimum(size[:, None], radius), axis=1)
+        strength = np.abs([c.core_contrast for c in hits])[inside.any(axis=1)]
+        return inside, beside, float(np.median(strength)) if strength.size else 0.0
+
+    @staticmethod
+    def _hits_are_fragments(
+        hits: List[DetectedCell], whole: List[DetectedCell], prep: PreprocessedImage, grid: GridAnalysis
+    ) -> bool:
+        """True in a view without a grid if textured cells gave several hits each, or a halo of weak hits around them."""
+        if len(whole) < FRAGMENT_MIN_CELLS:
+            return False
+        view_um2 = max(np.count_nonzero(prep.fov_mask) / (grid.calibration.px_per_micron * prep.scale_factor) ** 2, 1.0)
+        if sum(np.pi * (0.5 * c.diameter_um) ** 2 for c in hits) > MAX_HIT_FILL * view_um2:
+            return False
+        inside, beside, usual = CellDetector._beside_cells(hits, whole)
+        weak = beside & (np.abs([c.core_contrast for c in hits]) < SMALL_CELL_CONTRAST * usual)
+        several = np.mean(np.count_nonzero(inside, axis=0) >= 2) >= FRAGMENT_SHARE
+        return bool(
+            (several and CellDetector._hits_crowd_cells(hits, whole, prep, grid)) or np.count_nonzero(weak) >= len(whole)
+        )
+
+    @staticmethod
+    def _small_cells_between(
+        hits: List[DetectedCell],
+        whole: List[DetectedCell],
+        prep: PreprocessedImage,
+        grid: GridAnalysis,
+        params: DetectionParams,
+    ) -> List[DetectedCell]:
+        """Lymphocytes and other small cells beside the whole cells, among which they mostly blur away.
+
+        Only hits clear of every whole cell and as distinct as those inside them are taken, one per cell. A few of
+        them are dirt, so they have to form a population of their own.
+        """
+        _, beside, usual = CellDetector._beside_cells(hits, whole)
+        floor = max(SMALL_CELL_CONTRAST_MIN, SMALL_CELL_CONTRAST * usual)
+        strongest = sorted((c for c, free in zip(hits, beside) if free), key=lambda c: -abs(c.core_contrast))
+        ppm = grid.calibration.px_per_micron
+        separate = SEPARATE_UM * CellDetector._body_scale(params)
+        small: List[DetectedCell] = []
+        for c in strongest:
+            if abs(c.core_contrast) < floor:
+                break
+            if c.diameter_um >= SMALL_CELL_UM or CellDetector._mostly_on_rulings([c], prep, grid):
+                continue
+            if all(
+                math.hypot(c.x - o.x, c.y - o.y) >= ppm * max(separate, 0.5 * SEPARATE_RADII * (c.diameter_um + o.diameter_um))
+                for o in small
+            ):
+                small.append(c)
+        # Only the counting box decides: the letters engraved beside a grid give many small hits too
+        n_small, n_whole = (
+            sum(CountingEngine.map_to_square(c.x, c.y, grid.calibration) is not None for c in group) for group in (small, whole)
+        )
+        expected = params.expected_diameter_um < SMALL_CELL_UM
+        ratio = SMALL_CELLS_RATIO_FREE if params.grid_mode == GridMode.FREE_FOV else SMALL_CELLS_RATIO
+        return small if n_small >= SMALL_CELLS_MIN and (expected or n_small >= ratio * n_whole) else []
+
+    @staticmethod
     def _mostly_on_rulings(cells: List[DetectedCell], prep: PreprocessedImage, grid: GridAnalysis) -> bool:
         h, w = grid.grid_mask.shape
         s = prep.scale_factor
@@ -1382,7 +1566,11 @@ class CellDetector:
     def _foreign_objects(
         luma: np.ndarray, excess: np.ndarray, prep: PreprocessedImage, grid: GridAnalysis, params: DetectionParams
     ) -> Tuple[np.ndarray, int]:
-        """Mask of lint fibers and of dark areas far larger than a cell, and the number of the latter."""
+        """Mask of lint fibers and of dark areas far larger than a cell, and the number of the latter.
+
+        Their share of the view is left on ``grid`` as ``large_blob_fov_fraction``.
+        """
+        grid.large_blob_fov_fraction = 0.0
         um = grid.calibration.px_per_micron * prep.scale_factor
         foreign = np.zeros(luma.shape, dtype=bool)
         if grid.grid_mask.any() and not params.enable_grid_suppression:
@@ -1405,6 +1593,7 @@ class CellDetector:
             return foreign, 0
         dark = ndimage.distance_transform_edt(np.pad(dark, 1))[1:-1, 1:-1] > reach
         count = 0
+        blobs = np.zeros(luma.shape, dtype=bool)
         if dark.any():
             distance = ndimage.distance_transform_edt(~dark)
             # Neighbors belong together: a shaded part of the view is cut into dark squares by the rulings
@@ -1423,8 +1612,71 @@ class CellDetector:
                 around = (gap > LARGE_AREA_MARGIN_UM) & (gap < 3.0 * LARGE_AREA_MARGIN_UM) & prep.fov_mask
                 if around.any() and np.median(raw[region]) < LARGE_AREA_CONTRAST * np.median(raw[around]):
                     foreign |= gap <= LARGE_AREA_MARGIN_UM
+                    blobs |= gap <= reach / um  # undoes the erosion by ``reach``
                     count += 1
+            grid.large_blob_fov_fraction = float(np.count_nonzero(blobs & prep.fov_mask) / np.count_nonzero(prep.fov_mask))
         return foreign, count
+
+    @staticmethod
+    def _foreground_pct(
+        luma: np.ndarray,
+        bg: float,
+        noise: float,
+        cells: List[DetectedCell],
+        foreign: np.ndarray,
+        prep: PreprocessedImage,
+        grid: GridAnalysis,
+    ) -> Tuple[float, float]:
+        """Share of the visible glass that shows anything at all, and the share that no detected cell explains (%).
+
+        Neither depends on the count being right: where cells merge into a carpet and the detector gives up, the
+        texture is still there. Rulings, lint and the rim of the view are left out of both.
+        """
+        h, w = luma.shape
+        scale = prep.scale_factor
+        side = max(2, int(round(TILE_UM * grid.calibration.px_per_micron * scale)))
+        rows, cols = h // side, w // side
+        if min(rows, cols) < 4:
+            return 0.0, 0.0
+
+        def tiles(a: np.ndarray) -> np.ndarray:
+            blocks = a[:rows * side, :cols * side].reshape(rows, side, cols, side)
+            return blocks.mean(axis=(1, 3), dtype=np.float64)
+
+        glass = ndimage.binary_erosion(prep.fov_mask, iterations=side)
+        if prep.vignette_detected:
+            rim = ndimage.distance_transform_edt(np.pad(prep.fov_mask, 1))[1:-1, 1:-1]
+            glass &= rim > TILE_RIM_UM * grid.calibration.px_per_micron * scale
+        if grid.grid_mask.any():
+            glass &= ~ndimage.binary_dilation(grid.grid_mask, iterations=2)
+        blob_share = getattr(grid, "large_blob_fov_fraction", 0.0)
+        usable = tiles(glass & ~foreign) > 0.999
+        if usable.sum() < 16:
+            return (100.0 * blob_share,) * 2
+        level = tiles(luma)
+        texture = np.sqrt(np.maximum(tiles(np.square(luma, dtype=np.float64)) - level ** 2, 0.0))
+        rough = texture > max(TILE_CONTRAST, TILE_NOISE * noise)
+        # Brightness drifts toward the rim of an eyepiece view, so each tile is compared with the smooth glass near it
+        smooth = (usable & ~rough).astype(np.float64)
+        nearby = [ndimage.gaussian_filter(a, TILE_BACKGROUND, mode="constant") for a in (smooth * level, smooth)]
+        background = (nearby[0] + 0.05 * bg) / (nearby[1] + 0.05)
+        shown = usable & (rough | (np.abs(level - background) > TILE_CONTRAST))
+
+        explained = np.zeros((h, w), dtype=bool)
+        for cell in cells:
+            cx, cy = cell.x * scale, cell.y * scale
+            reach = TILE_REACH * max(cell.outer_radius_px, cell.radius_px) * scale
+            y0, y1 = max(0, int(cy - reach)), min(h, int(cy + reach) + 2)
+            x0, x1 = max(0, int(cx - reach)), min(w, int(cx + reach) + 2)
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            explained[y0:y1, x0:x1] |= (xx - cx) ** 2 + (yy - cy) ** 2 <= reach * reach
+        unknown = shown & (tiles(explained) < TILE_SHARE)
+        open_share = 100.0 * (1.0 - blob_share) / usable.sum()
+        occupied = open_share * shown.sum() + 100.0 * blob_share
+        unexplained = open_share * unknown.sum() + 100.0 * blob_share
+        if blob_share >= LARGE_BLOB_SATURATED_FOV:
+            unexplained = max(unexplained, UNEXPLAINED_SATURATED_PCT)
+        return float(min(occupied, 100.0)), float(min(unexplained, 100.0))
 
     @staticmethod
     def _is_fiber(region: np.ndarray, um: float) -> bool:
@@ -1574,25 +1826,47 @@ class CellDetector:
         return kept
 
     @staticmethod
-    def _build_quality(
-        prep: PreprocessedImage,
-        params: DetectionParams,
-        count_warnings: List[str],
-    ) -> QualityMetrics:
-        warnings = list(count_warnings)
-        status = "pass"
-        if prep.focus_score < params.min_focus_score:
-            warnings.append(f"Low focus sharpness ({prep.focus_score:.0f} < {params.min_focus_score:.0f}); refocus microscope if counts look blurred.")
-            status = "warn"
+    def _focus(prep: PreprocessedImage, grid: GridAnalysis, cells: List[DetectedCell]) -> float:
+        """Sharpness of the counted cells, or of the rulings on a nearly empty slide."""
+        scale = prep.scale_factor
+        return ImagePreprocessor.focus_score(
+            prep, grid.grid_mask, grid.inpainted_luma, grid.calibration.px_per_micron * scale,
+            [(c.x * scale, c.y * scale) for c in cells if c.is_included],
+        )
+
+    @staticmethod
+    def _build_quality(prep: PreprocessedImage, params: DetectionParams, summary: CountSummary) -> QualityMetrics:
+        """Judge the photo. Its codes are added to those of the summary, which are the full list for this image."""
+        warnings = list(summary.warnings)
+        status = "warn" if SMALL_NUCLEI_WARNING in warnings else "pass"  # the other texts are judged by QualityMetrics
+
+        def warn(code: str, text: str, level: str = "warn") -> None:
+            nonlocal status
+            warnings.append(text)
+            if code not in summary.warning_codes:
+                summary.warning_codes.append(code)
+            status = "fail" if "fail" in (status, level) else level
+
+        if summary.range_status == "saturated":
+            warn(WARNING_CODES.CROWDING_SATURATED, summary.range_reason)
+        score, soft = prep.focus_score, params.min_focus_score
+        if score < soft:
+            failed = score < soft * FOCUS_FAIL_SHARE
+            warn(
+                WARNING_CODES.FOCUS_FAIL if failed else WARNING_CODES.FOCUS_SOFT,
+                f"Low focus sharpness ({score:.0f} < {soft:.0f}); refocus microscope if counts look blurred.",
+                "fail" if failed else "warn",
+            )
         if prep.glare_ratio > params.max_glare_ratio:
-            warnings.append(f"High glare/saturation ({prep.glare_ratio * 100:.1f}%); reduce condenser brightness.")
-            status = "warn"
-        if prep.illumination_uniformity < 0.65:
-            warnings.append(f"Uneven illumination ({prep.illumination_uniformity * 100:.0f}% uniformity); flat-field correction applied.")
-            if status == "pass":
-                status = "warn"
-        if prep.focus_score < params.min_focus_score * 0.35:
-            status = "fail"
+            warn(
+                WARNING_CODES.GLARE_HIGH,
+                f"High glare/saturation ({prep.glare_ratio * 100:.1f}%); reduce condenser brightness.",
+            )
+        if prep.illumination_uniformity < MIN_UNIFORMITY:
+            warn(
+                WARNING_CODES.UNEVEN_LIGHTING,
+                f"Uneven illumination ({prep.illumination_uniformity * 100:.0f}% uniformity); flat-field correction applied.",
+            )
         return QualityMetrics(
             focus_score=prep.focus_score,
             glare_ratio=prep.glare_ratio,

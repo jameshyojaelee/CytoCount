@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "description": "Shared constants of the JS, Python and Swift engines. An engine that disagrees with this file is wrong, or this file is changed first.",
+  "chambers": {
+    "neubauer_improved": {
+      "label": "Neubauer Improved",
+      "depth_mm": 0.1,
+      "ruling_um": [250.0],
+      "double_line_um": null,
+      "default_px_per_micron": null,
+      "default_image_size": null
+    },
+    "burker": {
+      "label": "Bürker",
+      "depth_mm": 0.1,
+      "ruling_um": [250.0],
+      "double_line_um": 50.0,
+      "default_px_per_micron": null,
+      "default_image_size": null
+    },
+    "burker_turk": {
+      "label": "Bürker-Türk",
+      "depth_mm": 0.1,
+      "ruling_um": [250.0],
+      "double_line_um": 50.0,
+      "default_px_per_micron": null,
+      "default_image_size": null
+    },
+    "fuchs_rosenthal": {
+      "label": "Fuchs-Rosenthal",
+      "depth_mm": 0.2,
+      "ruling_um": [250.0],
+      "double_line_um": null,
+      "default_px_per_micron": null,
+      "default_image_size": null
+    },
+    "malassez": {
+      "label": "Malassez",
+      "depth_mm": 0.2,
+      "ruling_um": [200.0, 250.0],
+      "double_line_um": null,
+      "default_px_per_micron": null,
+      "default_image_size": null
+    },
+    "makler": {
+      "label": "Makler",
+      "depth_mm": 0.01,
+      "ruling_um": [100.0],
+      "double_line_um": null,
+      "default_px_per_micron": null,
+      "default_image_size": null
+    },
+    "kova": {
+      "label": "KOVA Glasstic",
+      "depth_mm": 0.1,
+      "ruling_um": [333.3333333333333],
+      "double_line_um": null,
+      "default_px_per_micron": null,
+      "default_image_size": null
+    },
+    "countess_3": {
+      "label": "Countess 3 slide",
+      "depth_mm": 0.1,
+      "ruling_um": [],
+      "double_line_um": null,
+      "default_px_per_micron": 1.1481,
+      "default_image_size": [2592, 1944]
+    }
+  },
+  "grid_modes": {
+    "single_square_1mm": {"squares_per_side": 1, "square_um": 1000.0, "default_selected_squares": [0]},
+    "full_grid_3mm": {
+      "squares_per_side": 3,
+      "square_um": 1000.0,
+      "default_selected_squares": [0, 2, 6, 8]
+    },
+    "center_5x5_1mm": {
+      "squares_per_side": 5,
+      "square_um": 200.0,
+      "default_selected_squares": [0, 4, 12, 20, 24]
+    },
+    "free_fov": {"squares_per_side": 1, "square_um": 1000.0, "default_selected_squares": [0]}
+  },
+  "cell_profiles": {
+    "cell_line": {
+      "label": "Cell line",
+      "beta": false,
+      "min_cell_diameter_um": 6.0,
+      "max_cell_diameter_um": 34.0,
+      "expected_diameter_um": 14.0,
+      "min_circularity": 0.42,
+      "min_solidity": 0.68,
+      "max_aspect_ratio": 2.1,
+      "stain_semantics": "trypan_live_dead",
+      "viability_applicable": true
+    },
+    "pbmc_mixed": {
+      "label": "PBMC / mixed",
+      "beta": false,
+      "min_cell_diameter_um": 4.0,
+      "max_cell_diameter_um": 24.0,
+      "expected_diameter_um": 7.5,
+      "min_circularity": 0.42,
+      "min_solidity": 0.68,
+      "max_aspect_ratio": 2.1,
+      "stain_semantics": "trypan_live_dead",
+      "viability_applicable": true
+    },
+    "large_primary": {
+      "label": "Large / primary",
+      "beta": false,
+      "min_cell_diameter_um": 10.0,
+      "max_cell_diameter_um": 50.0,
+      "expected_diameter_um": 20.0,
+      "min_circularity": 0.3,
+      "min_solidity": 0.58,
+      "max_aspect_ratio": 2.8,
+      "stain_semantics": "trypan_live_dead",
+      "viability_applicable": true
+    },
+    "small_yeast": {
+      "label": "Small / yeast",
+      "beta": true,
+      "min_cell_diameter_um": 3.0,
+      "max_cell_diameter_um": 12.0,
+      "expected_diameter_um": 5.0,
+      "min_circularity": 0.42,
+      "min_solidity": 0.68,
+      "max_aspect_ratio": 2.1,
+      "stain_semantics": "trypan_live_dead",
+      "viability_applicable": true
+    },
+    "nuclei": {
+      "label": "Nuclei (total)",
+      "beta": false,
+      "min_cell_diameter_um": 4.0,
+      "max_cell_diameter_um": 16.0,
+      "expected_diameter_um": 8.0,
+      "min_circularity": 0.42,
+      "min_solidity": 0.68,
+      "max_aspect_ratio": 2.1,
+      "stain_semantics": "stained_is_target",
+      "viability_applicable": false
+    }
+  },
+  "warning_codes": [
+    "SCALE_ESTIMATED", "SCALE_AMBIGUOUS", "FOCUS_FAIL", "FOCUS_SOFT", "CROWDING_SATURATED", "CROWDING_CAUTION",
+    "PACKING_HIGH", "CLIPPED_GRID", "PARTIAL_GRID", "UNEVEN_SQUARES", "LOW_COUNT", "RULING_ARTIFACTS",
+    "LARGE_AREA_IGNORED", "SMALL_CELL_RES", "INVERTED_PHASE", "VIABILITY_UNAVAILABLE", "GLARE_HIGH", "UNEVEN_LIGHTING"
+  ],
+  "range_statuses": ["none", "low_severe", "low_caution", "optimal", "crowded", "saturated"],
+  "range_thresholds": {
+    "low_severe_n": 30,
+    "low_caution_n": 100,
+    "unexplained_caution_pct": 5.0,
+    "unexplained_saturated_pct": 10.0,
+    "occupied_caution_pct": 45.0,
+    "packing_caution": 0.15,
+    "packing_high": 0.25,
+    "large_blob_saturated_fov": 0.05
+  },
+  "focus_scale": {"min": 0.0, "max": 100.0, "soft_below": 25.0, "fail_below": 10.0},
+  "verdict_priority": [
+    "SCALE_ESTIMATED", "SCALE_AMBIGUOUS", "FOCUS_FAIL", "CROWDING_SATURATED", "FOCUS_SOFT", "CLIPPED_GRID",
+    "PACKING_HIGH", "CROWDING_CAUTION", "UNEVEN_SQUARES", "LOW_COUNT"
+  ],
+  "summary_csv_required_columns": [
+    "timestamp_utc", "sample_name", "project", "operator", "chamber_type", "chamber_depth_mm", "grid_mode",
+    "dilution_factor", "squares_counted", "counted_area_mm2", "is_partial_grid", "live_count", "dead_count",
+    "total_count", "viability_percent", "mean_per_large_square", "concentration_cells_per_ml", "ci95_low_cells_per_ml",
+    "ci95_high_cells_per_ml", "poisson_cv_percent", "px_per_micron", "focus_score", "glare_ratio", "qc_status",
+    "range_status", "range_reason", "unexplained_pct", "engine", "engine_version"
+  ],
+  "image_parity_tolerances": {
+    "count": {
+      "relative": 0.03,
+      "absolute_cells": 2,
+      "rule": "within the larger of the two"
+    },
+    "viability_pp": 2.0,
+    "counted_area_mm2": {"relative": 0.02},
+    "identical_fields": ["qc_status", "range_status"]
+  }
+}

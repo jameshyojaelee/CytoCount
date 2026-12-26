@@ -1,5 +1,5 @@
 // Bump on every release: installed files are served from this cache until the name changes.
-const CACHE_NAME = "cytocount-v2.7.2";
+const CACHE_NAME = "cytocount-v2.8.0";
 const CACHE_PREFIX = "cytocount-";
 const ASSETS = [
   "./",

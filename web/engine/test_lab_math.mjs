@@ -7,6 +7,8 @@ import {
   CHROMIUM_PRESETS,
   computeResuspensionPlan,
   computeSingleCellLoading,
+  computeLowCountAdvice,
+  computeChamberWorkingRange,
   normalizeCellLinePrefix,
   computeGrowthAnalytics,
   renderGrowthSparklineSVG,
@@ -676,6 +678,194 @@ test("renderGrowthSparklineSVG emits valid <svg> with zero NaN across multi, sin
   assert.ok(cases[0].includes("&amp;"), "XML escaping expected for '&' in label");
   assert.ok(cases[0].includes("<path ") && cases[0].includes("<circle "), "Multi-point SVG should include path and circles");
   assert.ok(cases[3].includes("No growth data"), "Empty SVG should render fallback text");
+});
+
+// ---------- 5. Nuclei Safety, Low-N Uncertainty, Low-Count Advisor & Working Range ----------
+
+test("Nuclei & viability_applicable=false: prevents 20x over-concentration trap and suppresses viability warnings", () => {
+  // 5% miscalled live on 1.0e6 nuclei/mL: with cell_line this would look like 50 nuclei/µL (20x spin-down trap!);
+  // with cell_profile="nuclei" OR viability_applicable=false, total count is forced so 1,000 nuclei/µL loads directly.
+  for (const opts of [
+    { cell_profile: "nuclei", viability_percent: 5, use_live_only: true },
+    { cell_profile: "nuclei", viability_percent: 0, use_live_only: true },
+    { cell_profile: "nuclei", viability_percent: null, use_live_only: true },
+    { cell_profile: "cell_line", viability_applicable: false, viability_percent: 5, use_live_only: true },
+  ]) {
+    const v31 = load({ preset: "3p_v3.1", concentration_per_ml: 1.0e6, target_recovery: 10000, ...opts });
+    assert.equal(v31.recommended_action, "ready", JSON.stringify(opts));
+    assert.equal(v31.cells_per_ul, 1000);
+    assert.equal(v31.cells_to_load, 16500);
+    assert.equal(v31.total_cells_to_load, 16500);
+    assert.equal(v31.cell_suspension_ul, 16.5);
+    assert.equal(v31.diluent_ul, 26.7);
+    assert.equal(v31.warnings.length, 0, `unexpected warnings: ${v31.warnings.join("; ")}`);
+
+    const v4 = load({ preset: "gem_x_v4", concentration_per_ml: 1.5e6, target_recovery: 20000, ...opts });
+    assert.equal(v4.recommended_action, "ready");
+    assert.equal(v4.cell_suspension_ul, 19.3);
+    assert.equal(v4.diluent_ul, 17.3);
+    assert.equal(v4.warnings.length, 0);
+
+    if (opts.cell_profile === "nuclei") {
+      assert.ok(v31.guidance.includes("nuclei"), v31.guidance);
+      assert.ok(v31.guidance.includes("nuclei suspension"), v31.guidance);
+    }
+  }
+
+  // Resuspension plan with nuclei / viability_applicable=false also ignores 5% miscalled viability
+  const resup = computeResuspensionPlan({
+    concentration_per_ml: 2.0e6,
+    current_volume_ml: 1.0,
+    viability_percent: 5,
+    use_live_only: true,
+    cell_profile: "nuclei",
+    target_concentration_per_ml: 1.0e6,
+  });
+  assertClose(resup.effective_concentration_per_ml, 2.0e6);
+  assertClose(resup.total_cells, 2.0e6);
+  assertClose(resup.resuspend_volume_ml, 2.0);
+  assert.equal(resup.can_dilute_directly, true);
+  assert.equal(resup.warnings.some((w) => /viability|dead-cell/i.test(w)), false);
+
+  const resupNa = computeResuspensionPlan({
+    concentration_per_ml: 2.0e6,
+    current_volume_ml: 1.0,
+    viability_percent: 0,
+    use_live_only: true,
+    viability_applicable: false,
+    target_concentration_per_ml: 1.0e6,
+  });
+  assertClose(resupNa.effective_concentration_per_ml, 2.0e6);
+  assert.equal(resupNa.warnings.length, 0);
+});
+
+test("10x Chromium low-N uncertainty propagation: N=50 at 10,000 target gives ~7,422 to 13,184", () => {
+  const lowN = load({ concentration_per_ml: 1.0e6, target_recovery: 10000, included_total: 50 });
+  assertClose(lowN.recovery_ci95_low, 7422, 10, "N=50 lower recovery");
+  assertClose(lowN.recovery_ci95_high, 13184, 10, "N=50 upper recovery");
+  assert.ok(lowN.recovery_uncertainty_note && lowN.recovery_uncertainty_note.includes("counting error only"));
+  assert.ok(lowN.warnings.includes(lowN.recovery_uncertainty_note));
+
+  // Explicit concentration_ci95_low/high override is honored directly
+  const explicit = load({
+    concentration_per_ml: 1.0e6,
+    target_recovery: 10000,
+    included_total: 40,
+    concentration_ci95_low: 7.1e5,
+    concentration_ci95_high: 1.36e6,
+  });
+  assert.equal(explicit.recovery_ci95_low, 7100);
+  assert.equal(explicit.recovery_ci95_high, 13600);
+
+  // N >= 100 adds no low-N uncertainty warning
+  const okN = load({ concentration_per_ml: 1.0e6, target_recovery: 10000, included_total: 120 });
+  assert.equal(okN.recovery_ci95_low, null);
+  assert.equal(okN.recovery_ci95_high, null);
+  assert.equal(okN.recovery_uncertainty_note, null);
+  assert.equal(okN.warnings.length, 0);
+
+  // Nuclei wording on low-N note
+  const nucLow = load({
+    concentration_per_ml: 1.0e6,
+    target_recovery: 10000,
+    included_total: 25,
+    cell_profile: "nuclei",
+  });
+  assert.ok(nucLow.recovery_uncertainty_note.includes("nuclei"));
+  assert.ok(nucLow.recovery_ci95_low > 6000 && nucLow.recovery_ci95_high > 14000);
+});
+
+test("Low-count bench advisor: cheapest-first squares, lower dilution, and spin-down fold", () => {
+  // N=25 in 1 mm^2 x 0.1 mm at 2x dilution => conc = 5.0e5 cells/mL, CV = 20%
+  const adv = computeLowCountAdvice({
+    included_total: 25,
+    squares_counted: 1,
+    counted_area_mm2: 1.0,
+    chamber_depth_mm: 0.1,
+    dilution_factor: 2.0,
+    concentration_per_ml: 5.0e5,
+    current_volume_ml: 1.0,
+  });
+  assert.equal(adv.needs_advice, true);
+  assertClose(adv.current_cv_percent, 20.0, 0.01);
+  assert.equal(adv.extra_equal_squares, 3); // Math.ceil(100 / 25) - 1 = 3
+  assertClose(adv.concentration_fold, 4.0, 1e-6); // 100 * 1000 * 2 / (1 * 0.1 * 5e5) = 4
+  assert.deepEqual(
+    adv.options.map((o) => o.kind),
+    ["count_more_squares", "lower_dilution", "spin_down"]
+  );
+  assert.ok(adv.options[0].summary.includes("counting error only"));
+  assert.equal(adv.lower_dilution.suggested_dilution_factor, 1.0);
+  assert.equal(adv.lower_dilution.expected_count, 50);
+  assert.ok(adv.spin_down.resuspension_plan);
+  assertClose(adv.spin_down.resuspension_plan.resuspend_volume_ul, 250, 1e-3);
+  assert.ok(adv.spin_down.note.includes("concentrated tube") && adv.spin_down.note.includes("loses some"));
+
+  // dilution_factor <= 1.25 omits lower_dilution step
+  const noDil = computeLowCountAdvice({
+    included_total: 50,
+    squares_counted: 1,
+    counted_area_mm2: 1.0,
+    chamber_depth_mm: 0.1,
+    dilution_factor: 1.2,
+    concentration_per_ml: 6.0e5,
+    current_volume_ml: 1.0,
+  });
+  assert.equal(noDil.extra_equal_squares, 1);
+  assert.equal(noDil.lower_dilution, null);
+  assert.deepEqual(
+    noDil.options.map((o) => o.kind),
+    ["count_more_squares", "spin_down"]
+  );
+
+  // N >= 100 needs no advice
+  const ok = computeLowCountAdvice({
+    included_total: 120,
+    squares_counted: 4,
+    counted_area_mm2: 4.0,
+    chamber_depth_mm: 0.1,
+    dilution_factor: 2.0,
+    concentration_per_ml: 6.0e5,
+  });
+  assert.equal(ok.needs_advice, false);
+  assert.equal(ok.extra_equal_squares, 0);
+  assert.equal(ok.options.length, 0);
+});
+
+test("Chamber working range calculator: exact N=30, N=100, and 15% packing upper caution", () => {
+  // Neubauer 1x1 mm square, depth 0.1 mm, 2x dilution, 14 µm cells
+  const r1 = computeChamberWorkingRange({
+    chamber_depth_mm: 0.1,
+    counted_area_mm2: 1.0,
+    dilution_factor: 2.0,
+    median_diameter_um: 14,
+  });
+  assertClose(r1.n30_cells_per_ml, 6.0e5, 0.1);
+  assertClose(r1.n100_cells_per_ml, 2.0e6, 0.1);
+  const expectedUpper = (0.15 / (Math.PI * (0.014 / 2) ** 2)) * (1000 / 0.1) * 2.0;
+  assertClose(r1.upper_caution_cells_per_ml, expectedUpper, 1.0);
+  assert.equal(r1.packing_caution, 0.15);
+  assert.equal(r1.note, "Estimated upper limit");
+
+  // 4 corners (4 mm^2) lowers N=30 and N=100 by 4x, while packing density limit stays invariant to counted area
+  const r4 = computeChamberWorkingRange({
+    chamber_depth_mm: 0.1,
+    counted_area_mm2: 4.0,
+    dilution_factor: 2.0,
+    median_diameter_um: 14,
+  });
+  assertClose(r4.n30_cells_per_ml, 1.5e5, 0.1);
+  assertClose(r4.n100_cells_per_ml, 5.0e5, 0.1);
+  assertClose(r4.upper_caution_cells_per_ml, expectedUpper, 1.0);
+
+  // Smaller 7 µm cells allow 4x higher upper packing concentration than 14 µm cells
+  const rSmall = computeChamberWorkingRange({
+    chamber_depth_mm: 0.1,
+    counted_area_mm2: 1.0,
+    dilution_factor: 2.0,
+    median_diameter_um: 7,
+  });
+  assertClose(rSmall.upper_caution_cells_per_ml, expectedUpper * 4, 2.0);
 });
 
 console.log(`\nAll ${passed} tests passed.`);

@@ -24,6 +24,11 @@ private enum ReviewTool: String, CaseIterable, Identifiable {
         case .lasso: return "scissors"
         }
     }
+
+    /// Without a viability there is no live or dead to choose, only what to count.
+    static func tools(for analysis: AnalysisResult) -> [ReviewTool] {
+        analysis.showsViability ? allCases : [.addLive, .lasso]
+    }
 }
 
 struct ReviewView: View {
@@ -39,6 +44,12 @@ struct ReviewView: View {
     @State private var lastPan: CGSize = .zero
     @State private var lassoPoints: [CGPoint] = []
     @State private var showResultsSheet = false
+    @State private var showsCalibration = false
+
+    /// Nil when the chosen tool does not apply to this result. Taps then do nothing until another one is chosen.
+    private var activeTool: ReviewTool? {
+        appState.analysis.flatMap { ReviewTool.tools(for: $0).contains(tool) ? tool : nil }
+    }
 
     var body: some View {
         let p = theme.palette
@@ -47,8 +58,8 @@ struct ReviewView: View {
 
             if let image = appState.workingImage, let analysis = appState.analysis {
                 VStack(spacing: 10) {
-                    if let alert = analysis.alertText {
-                        QCAlertBanner(message: alert).padding(.horizontal, 12)
+                    if let alert = analysis.alert {
+                        QCAlertBanner(alert: alert) { showsCalibration = true }.padding(.horizontal, 12)
                     }
 
                     // Compact Live Metric Header Bar
@@ -57,19 +68,22 @@ struct ReviewView: View {
                             Text(ScientificFormatter.concentration(analysis.summary.concentrationPerML))
                                 .font(.system(.headline, design: .monospaced).weight(.bold))
                                 .foregroundColor(p.textPrimary)
-                            Text("cells/mL · \(analysis.cvText) CV")
+                            Text("\(analysis.countsNuclei ? "nuclei" : "cells")/mL · \(analysis.cvText) CV")
                                 .font(.caption2)
                                 .foregroundColor(p.textSecondary)
                         }
                         Spacer()
                         HStack(spacing: 10) {
-                            Label("\(analysis.summary.includedLive)", systemImage: "circle.fill")
-                                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                                .foregroundColor(p.live)
-                            Label("\(analysis.summary.includedDead)", systemImage: "circle.fill")
-                                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                                .foregroundColor(p.dead)
-                            Text(analysis.summary.viabilityAvailable ? String(format: "%.1f%%", analysis.summary.viabilityPercent) : "N/A")
+                            if analysis.showsViability {
+                                Label("\(analysis.summary.includedLive)", systemImage: "circle.fill")
+                                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                                    .foregroundColor(p.live)
+                                Label("\(analysis.summary.includedDead)", systemImage: "circle.fill")
+                                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                                    .foregroundColor(p.dead)
+                            }
+                            Text(analysis.showsViability
+                                ? analysis.viabilityText : "\(analysis.summary.includedTotal) \(analysis.countsNuclei ? "nuclei" : "cells")")
                                 .font(.system(.subheadline, design: .monospaced).weight(.bold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
@@ -124,12 +138,13 @@ struct ReviewView: View {
 
                                 // Detections Overlay
                                 if showDetections {
+                                    let showsViability = analysis.showsViability
                                     for cell in analysis.cells {
                                         let vx = fit.minX + cell.x * scaleX
                                         let vy = fit.minY + cell.y * scaleY
                                         let vr = max(4.0, cell.radiusPx * scaleX)
                                         let rect = CGRect(x: vx - vr, y: vy - vr, width: vr * 2, height: vr * 2)
-                                        let col: Color = !cell.isIncluded ? .gray : (cell.isLive ? p.live : p.dead)
+                                        let col: Color = !cell.isIncluded ? .gray : !showsViability ? .teal : cell.isLive ? p.live : p.dead
                                         ctx.stroke(Path(ellipseIn: rect), with: .color(col), lineWidth: 1.8 / zoomScale)
                                         let dot = CGRect(x: vx - 1.5 / zoomScale, y: vy - 1.5 / zoomScale, width: 3 / zoomScale, height: 3 / zoomScale)
                                         ctx.fill(Path(ellipseIn: dot), with: .color(col))
@@ -165,7 +180,7 @@ struct ReviewView: View {
                             DragGesture(minimumDistance: 0)
                                 .onChanged { val in
                                     let localPt = unproject(val.location, containerSize: geo.size)
-                                    if tool == .lasso {
+                                    if activeTool == .lasso {
                                         lassoPoints.append(localPt)
                                     } else if zoomScale > 1.05 && hypot(val.translation.width, val.translation.height) > 6 {
                                         panOffset = CGSize(width: lastPan.width + val.translation.width, height: lastPan.height + val.translation.height)
@@ -173,7 +188,7 @@ struct ReviewView: View {
                                 }
                                 .onEnded { val in
                                     let dist = hypot(val.translation.width, val.translation.height)
-                                    if tool == .lasso {
+                                    if activeTool == .lasso {
                                         handleLassoEnd(fit: fit, imageSize: image.size, analysis: analysis)
                                         lassoPoints.removeAll()
                                     } else if dist <= 8 {
@@ -197,9 +212,13 @@ struct ReviewView: View {
                     // Floating Tactile Tool Dock
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(ReviewTool.allCases) { item in
+                            ForEach(ReviewTool.tools(for: analysis)) { item in
                                 Button { tool = item } label: {
-                                    Label(item.label, systemImage: item.icon)
+                                    Label(
+                                        item == .addLive && !analysis.showsViability
+                                            ? (analysis.countsNuclei ? "+ Nucleus" : "+ Cell") : item.label,
+                                        systemImage: item.icon
+                                    )
                                         .font(.caption.weight(.semibold))
                                         .padding(.horizontal, 11)
                                         .padding(.vertical, 8)
@@ -291,6 +310,7 @@ struct ReviewView: View {
         }
         .navigationTitle(appState.sampleName)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: $showsCalibration) { CalibrateView() }
         .sheet(isPresented: $showResultsSheet) {
             NavigationStack {
                 ResultsView()
@@ -310,7 +330,7 @@ struct ReviewView: View {
     private static let hitRadiusPoints: CGFloat = 22
 
     private func handleTap(at imgPt: CGPoint, hitRadiusPx: CGFloat, analysis: AnalysisResult) {
-        switch tool {
+        switch activeTool {
         case .toggle:
             if let hit = ImageBridge.nearestCell(to: imgPt, in: analysis.cells, minRadiusPx: hitRadiusPx) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -326,6 +346,8 @@ struct ReviewView: View {
             if let hit = ImageBridge.nearestCell(to: imgPt, in: analysis.cells, minRadiusPx: hitRadiusPx) {
                 appState.removeCells(ids: [hit.id])
             }
+        case nil:
+            break
         }
     }
 
