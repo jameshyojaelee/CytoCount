@@ -215,9 +215,16 @@ public actor StorageService {
         return try await database().read { db in
             var request = SampleRecord.order(Column("createdAt").desc, Column("id"))
             if !q.isEmpty {
-                let like = "%\(q)%"
+                // SQLite reads wildcards even inside composed characters. Escape "!" first.
+                let literal = q.replacingOccurrences(of: "!", with: "!!", options: .literal)
+                    .replacingOccurrences(of: "%", with: "!%", options: .literal)
+                    .replacingOccurrences(of: "_", with: "!_", options: .literal)
+                let like = "%\(literal)%"
                 request = request.filter(
-                    sql: "name LIKE ? OR project LIKE ? OR operatorName LIKE ? OR notes LIKE ?",
+                    sql: """
+                        name LIKE ? ESCAPE '!' OR project LIKE ? ESCAPE '!'
+                        OR operatorName LIKE ? ESCAPE '!' OR notes LIKE ? ESCAPE '!'
+                        """,
                     arguments: [like, like, like, like]
                 )
             }

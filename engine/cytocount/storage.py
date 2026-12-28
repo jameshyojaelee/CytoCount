@@ -110,9 +110,12 @@ class SampleStore:
         return self.get_sample(sample_id)  # type: ignore[return-value]
 
     def list_samples(self, query: str = "", limit: int = 100) -> List[Dict[str, Any]]:
+        query = query.strip()
         with self._connect() as conn:
-            if query.strip():
-                like = f"%{query.strip()}%"
+            if query:
+                # History searches for literal text. Escape the escape character first.
+                literal = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                like = f"%{literal}%"
                 rows = conn.execute(
                     """
                     SELECT id, created_at, name, project, operator, notes,
@@ -121,7 +124,8 @@ class SampleStore:
                            viability_percent, concentration_per_ml, mean_per_square,
                            poisson_cv_percent, qc_status, image_width, image_height, thumbnail_b64
                     FROM samples
-                    WHERE name LIKE ? OR project LIKE ? OR operator LIKE ? OR notes LIKE ?
+                    WHERE name LIKE ? ESCAPE '!' OR project LIKE ? ESCAPE '!'
+                       OR operator LIKE ? ESCAPE '!' OR notes LIKE ? ESCAPE '!'
                     ORDER BY created_at DESC LIMIT ?
                     """,
                     (like, like, like, like, limit),
