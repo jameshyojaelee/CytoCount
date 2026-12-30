@@ -32,6 +32,33 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
+      - name: Inject Cloudflare Web Analytics (GitHub Pages only)
+        if: ${{ vars.CF_WEB_ANALYTICS_TOKEN != '' }}
+        env:
+          CF_TOKEN: ${{ vars.CF_WEB_ANALYTICS_TOKEN }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+          const token = (process.env.CF_TOKEN || "").trim();
+          if (!/^[a-f0-9]{16,64}$/i.test(token)) {
+            throw new Error("CF_WEB_ANALYTICS_TOKEN must be a 16-64 character hex token");
+          }
+          const beacon = `    <script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "${token}"}'></script>\n  </head>`;
+          for (const file of ["web/index.html"]) {
+            if (!fs.existsSync(file)) continue;
+            let html = fs.readFileSync(file, "utf8");
+            if (html.includes("static.cloudflareinsights.com/beacon.min.js")) continue;
+            if (!html.includes("</head>")) {
+              throw new Error(`Missing </head> tag in ${file}`);
+            }
+            html = html
+              .replace("script-src 'self';", "script-src 'self' https://static.cloudflareinsights.com;")
+              .replace("connect-src 'self' https://openscienceinfra.com;", "connect-src 'self' https://openscienceinfra.com https://cloudflareinsights.com;");
+            fs.writeFileSync(file, html.replace("</head>", beacon), "utf8");
+            console.log(`Injected Cloudflare Web Analytics into ${file}`);
+          }
+          EOF
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
