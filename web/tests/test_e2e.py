@@ -1,6 +1,6 @@
 """Headless Chromium Playwright E2E harness for CytoCount v2.8 Web UX acceptance gates.
 
-Serves web/ on an ephemeral localhost port and verifies all 7 Wave 2 Web UX gates:
+Serves web/ on an ephemeral localhost port and verifies the Web UX acceptance gates:
   1. Mobile (390x844, 320x568) & desktop (1440x900) in dark & light themes: zero console/page
      errors, zero horizontal overflow, concentration + Verdict Line + sticky mobile bottom bar
      (Recipe | Share | Save) above the fold at 390x844, touch targets >= 44x44 px.
@@ -17,7 +17,7 @@ Serves web/ on an ephemeral localhost port and verifies all 7 Wave 2 Web UX gate
   7. Worker stage cache & lazy debug layers: sensitivity recount is faster than fresh with
      zero grid-origin drift across 3 recounts, and debug underlay loads lazily with loading state.
 
-Use --smoke-current to run a safe baseline check against pre-Wave-2 web/ right now.
+Use --smoke-current to run a safe baseline load/layout/overflow check against web/.
 """
 
 from __future__ import annotations
@@ -284,7 +284,7 @@ def _find_cell_screen_point(page: Page) -> Tuple[float, float]:
 
 
 def run_smoke_current(browser: Browser, url: str) -> Dict[str, Any]:
-    """Safe smoke check that works against pre-Wave-2 web/ right now."""
+    """Safe baseline load, layout, and overflow smoke check against web/."""
     checks: List[Dict[str, Any]] = []
     for label, w, h, touch, theme in [
         ("desktop_dark", 1440, 900, False, "dark"),
@@ -310,7 +310,7 @@ def run_smoke_current(browser: Browser, url: str) -> Dict[str, Any]:
     return {"mode": "smoke_current", "passed": True, "checks": checks}
 
 
-# --------------------------------------------------------------------------- Gate 1..7 (Wave 2 v2.8 UX)
+# --------------------------------------------------------------------------- Gate 1..7 (v2.8 Web UX)
 
 
 def gate_1_viewports_and_touch(browser: Browser, url: str, screenshots_dir: Optional[Path]) -> Dict[str, Any]:
@@ -943,7 +943,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--smoke-current",
         action="store_true",
-        help="Run safe baseline load/layout/overflow smoke check against current pre-Wave-2 web/.",
+        help="Run safe baseline load/layout/overflow smoke check against web/.",
     )
     parser.add_argument(
         "--gates",
